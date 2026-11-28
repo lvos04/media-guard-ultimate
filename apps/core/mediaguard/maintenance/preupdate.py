@@ -277,6 +277,20 @@ def claim_snapshot(core_dir: Path, archive: Path) -> bool:
     return name == archive.name
 
 
+def _restrict(entry: Path, root: Path) -> None:
+    info = entry.lstat()
+    if stat.S_ISLNK(info.st_mode):
+        return  # nooit een koppeling volgen; de toegangscontrole weigert haar daarna
+    mode = 0o700 if stat.S_ISDIR(info.st_mode) else 0o600
+    try:
+        entry.chmod(mode)
+    except OSError as exc:
+        raise SetError(f"de toegangsrechten van de herstelset konden niet worden gezet: "
+                       f"{entry.relative_to(root.parent)} blijft "
+                       f"{stat.S_IMODE(info.st_mode):04o}, verwacht {mode:04o} "
+                       f"({exc.strerror})") from exc
+
+
 def _check_archive_access(path: Path, owner: tuple[int, int] | None = None) -> None:
     expected = owner or (os.geteuid(), os.getegid())
     for entry in (path, *path.rglob("*")):
@@ -284,7 +298,10 @@ def _check_archive_access(path: Path, owner: tuple[int, int] | None = None) -> N
         mode = 0o700 if stat.S_ISDIR(info.st_mode) else 0o600
         if ((info.st_uid, info.st_gid) != expected or stat.S_IMODE(info.st_mode) != mode
                 or (mode == 0o600 and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1))):
-            raise SetError("de eigenaar of toegangsrechten van de herstelset kloppen niet")
+            raise SetError("de eigenaar of toegangsrechten van de herstelset kloppen niet: "
+                           f"{entry.relative_to(path.parent)} heeft "
+                           f"{stat.S_IMODE(info.st_mode):04o} {info.st_uid}:{info.st_gid}, "
+                           f"verwacht {mode:04o} {expected[0]}:{expected[1]}")
 
 
 def matches_sources(path: Path, core_db: Path, current: str | None, target: str | None) -> bool:
@@ -367,8 +384,10 @@ def _make_set(folder: Path, core_db: Path, *, encode_dir: Path | None,
         manifest = LEGACY_KEY_META if any("legacy_cursor_key" in f for f in files) else "meta.json"
         (work / manifest).write_text(json.dumps(meta, indent=2), encoding="utf-8")
         if reason == "update":
-            for entry in work.rglob("*"):
-                entry.chmod(0o700 if entry.is_dir() else 0o600)
+            # Ook de setmap zelf: een geërfde ACL (ZFS aclinherit=passthrough, TrueNAS-preset
+            # Apps) negeert de aanmaakmodus van mkdir en open.
+            for entry in (work, *work.rglob("*")):
+                _restrict(entry, work)
             _chown([work, *work.rglob("*")], owner)
             _check_archive_access(work, owner)
             if encoder_problem or _read_meta(work) != meta:
@@ -1794,6 +1813,13 @@ def _verify_successor(core: Path, work: Path, old: dict, new: dict) -> None:
 def _verify_progress(core: Path, previous: list[dict], databases: list[dict], *,
                      work: Path | None = None) -> None:
     actual = {db["bestand"]: db for db in databases}
+    for old in _advanced(previous, actual):
+        _verify_successor(core, work or core, old, actual[old["bestand"]])
+
+
+def _advanced(previous: list[dict], actual: dict[str, dict]) -> list[dict]:
+    """Geef de gewijzigde databases; weiger als een eerder bewezen volgnummer of rij ontbreekt."""
+    changed = []
     for old in previous:
         new = actual.get(old["bestand"])
         if not new:
@@ -1809,7 +1835,8 @@ def _verify_progress(core: Path, previous: list[dict], databases: list[dict], *,
                     (position["hoogste"] is not None and
                      (now["hoogste"] is None or now["hoogste"] < position["hoogste"]))):
                 raise SetError("een eerder bewezen rij of event ontbreekt")
-        _verify_successor(core, work or core, old, new)
+        changed.append(old)
+    return changed
 
 
 def _check_preparation(core: Path, attempt: str | None, *, work: Path | None = None) -> dict:
@@ -1962,6 +1989,35 @@ def _legacy_original(core: Path, archive: Path, entries: dict) -> bool:
     return True
 
 
+def _unpublished_attempt(core: Path, archive: Path, marker: str, origin: dict,
+                         current: list[dict]) -> bool:
+    """Een archiveerpoging zonder gepubliceerde set, markering of commitstap, waarna de vorige
+    versie met hetzelfde schema alleen voortgang toevoegde (zoals na de mislukte 1.3.0-start
+    op een TrueNAS-preset Apps en het terugzetten van 1.2.2)."""
+    expected, now = _stands(origin["databases"]), _stands(current)
+    if (marker or os.path.lexists(archive) or os.path.lexists(core / COMMIT_STEP)
+            or expected.keys() != now.keys()):
+        return False
+    for rel, old in expected.items():
+        tables = now[rel]["tabellen"]
+        if old["tabellen"].keys() != tables.keys() or any(
+            old["tabellen"][t] != tables[t] for t in ("schema_migrations", "schema_versie")
+            if t in tables
+        ):
+            return False
+    actual = {db["bestand"]: db for db in current}
+    try:
+        for old in _advanced(origin["databases"], actual):
+            # Onveranderd hoofdbestand: de wijziging zit alleen in de WAL, die moet de bewezen
+            # commit dan nog bevatten (een weggeraakte WAL is nooit voortgang). Een gewijzigd
+            # hoofdbestand is door een latere schrijver gecheckpoint, zoals 1.2.2 na terugzetten.
+            if old["wal_frames"] and old["kern"] == actual[old["bestand"]]["kern"]:
+                _verify_successor(core, core, old, actual[old["bestand"]])
+    except (SetError, OSError, sqlite3.Error):
+        return False  # de stand ging terug of is onbewezen: nooit overslaan
+    return True
+
+
 def _interrupted_commit(core: Path, *, finish: bool = True) -> Path | None:
     marker = core / COMMIT_MARKER
     origin = _read_proof(core / COMMIT_ORIGIN)
@@ -2001,8 +2057,15 @@ def _interrupted_commit(core: Path, *, finish: bool = True) -> Path | None:
         paths = [f"{core.name}/mediaguard.db",
                  *(f"encode/{p.name}" for p in sorted(schema.encoder_dir(core).glob("*.db")))]
         expected = _stands(origin["databases"])
-        if _stands([_source_state(core, rel) for rel in paths]) != expected:
-            raise SetError("de onderbroken update heeft een onbewezen oorspronkelijke stand")
+        current = [_source_state(core, rel) for rel in paths]
+        if _stands(current) != expected:
+            if not _unpublished_attempt(core, archive, name, origin, current):
+                raise SetError("de onderbroken update heeft een onbewezen oorspronkelijke stand")
+            # De poging stopte vóór de publicatie van haar set, dus vóór iedere migratie. De
+            # vorige versie mocht daarna gewoon doorwerken; de nieuwe poging archiveert die stand.
+            if finish:
+                _forget(core / COMMIT_ORIGIN)
+            return None
         if archive.exists():
             _verify_archived_stands(core, _update_entries(core, archive), expected)
         return None

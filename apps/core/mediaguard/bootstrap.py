@@ -79,8 +79,9 @@ def run(secrets_dir: Path, app_dirs: list[Path], data_dirs: list[Path]) -> list[
         core = next((p for p in app_dirs if p.name == "core"), secrets_dir.parent / "core")
         event_keys.prepare_for_start(core / "mediaguard.db", secrets_dir / event_keys.KEY_REF,
                                      (uid, gid))
-    except (OSError, ValueError):
-        log.append("Cursorsleutel onbruikbaar. Controleer eigenaar en rechten van de geheimenmap.")
+    except (OSError, ValueError) as exc:
+        log.append("Cursorsleutel onbruikbaar. Controleer eigenaar en rechten van de geheimenmap "
+                   f"{secrets_dir / event_keys.KEY_REF}: {exc}")
     _ensure_dir(secrets_dir / "internal", uid, gid)
     if _write_secret(secrets_dir / "internal" / "token", secrets.token_hex(32), uid, gid):
         log.append("interne token gegenereerd")

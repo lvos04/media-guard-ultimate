@@ -25,16 +25,29 @@ def key_path(core_dir: Path) -> Path:
 
 def _permissions(fd: int, mode: int, owner: tuple[int, int], *, repair: bool) -> None:
     info = os.fstat(fd)
+    found = f"{stat.S_IMODE(info.st_mode):04o} {info.st_uid}:{info.st_gid}"
+    wanted = f"{mode:04o} {owner[0]}:{owner[1]}"
     if mode == 0o600 and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
         raise PermissionError("de cursorsleutel is geen zelfstandig regulier bestand")
+    if info.st_uid != owner[0] and info.st_mode & 0o007:
+        # Voor iedereen toegankelijk bij een andere eigenaar: mogelijk uitgelekt, nooit overnemen.
+        raise PermissionError(f"de geheime opslag is onveilig ({found}, verwacht {wanted}): "
+                              "voor iedereen toegankelijk bij een andere eigenaar")
     if (info.st_uid, info.st_gid) != owner:
         if not repair or os.geteuid() != 0:
-            raise PermissionError("de eigenaar van de geheime opslag klopt niet")
+            raise PermissionError(f"de eigenaar van de geheime opslag klopt niet ({found}, "
+                                  f"verwacht {wanted})")
         os.fchown(fd, *owner)
     if stat.S_IMODE(info.st_mode) != mode:
         if not repair:
-            raise PermissionError("de toegangsrechten van de geheime opslag kloppen niet")
-        os.fchmod(fd, mode)
+            raise PermissionError(f"de toegangsrechten van de geheime opslag kloppen niet "
+                                  f"({found}, verwacht {wanted})")
+        try:
+            os.fchmod(fd, mode)
+        except OSError as exc:
+            raise PermissionError(f"de toegangsrechten van de geheime opslag konden niet "
+                                  f"worden hersteld ({found}, verwacht {wanted}): "
+                                  f"{exc.strerror}") from exc
 
 
 @contextmanager
@@ -91,6 +104,9 @@ def _store(path: Path, owner: tuple[int, int], value: bytes | None = None,
                     part.flush()
                     if os.geteuid() == 0:
                         os.fchown(part.fileno(), *owner)
+                    # Een geërfde ACL (ZFS aclinherit=passthrough, TrueNAS-preset Apps)
+                    # negeert de aanmaakmodus; zet de rechten daarom altijd expliciet.
+                    os.fchmod(part.fileno(), 0o600)
                     os.fsync(part.fileno())
                     os.replace(temporary.name, path.name,
                                src_dir_fd=directory, dst_dir_fd=directory)
