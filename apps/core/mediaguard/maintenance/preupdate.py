@@ -161,8 +161,66 @@ def _chown(paths: list[Path], owner: tuple[int, int] | None) -> None:
     if owner is None or os.geteuid() != 0:
         return
     for p in paths:
-        with contextlib.suppress(OSError):
-            os.chown(p, owner[0], owner[1])
+        with contextlib.suppress(OSError), _opened(p.parent, p.name) as found:
+            if found:
+                os.fchown(found[0], owner[0], owner[1])
+
+
+@contextlib.contextmanager
+def _opened(parent: int | Path, name: str) -> Iterator[tuple[int, os.stat_result] | None]:
+    """Open een ingang zonder koppelingen te volgen; None als het geen eigen map of bestand is
+    of als zij tussen meting en openen werd verwisseld."""
+    own = isinstance(parent, Path)
+    parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC) if own else parent
+    try:
+        before = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        if not (stat.S_ISDIR(before.st_mode) or stat.S_ISREG(before.st_mode)):
+            yield None
+            return
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+        try:
+            fd = os.open(name, flags | (os.O_DIRECTORY if stat.S_ISDIR(before.st_mode) else 0),
+                         dir_fd=parent_fd)
+        except OSError:
+            yield None  # intussen een koppeling of iets anders: de toegangscontrole weigert
+            return
+        try:
+            info = os.fstat(fd)
+            same = (info.st_dev, info.st_ino) == (before.st_dev, before.st_ino)
+            yield (fd, info) if same else None
+        finally:
+            os.close(fd)
+    finally:
+        if own:
+            os.close(parent_fd)
+
+
+def _secure_tree(root: Path, owner: tuple[int, int] | None, *, restrict: bool) -> None:
+    """Zet rechten (0700/0600) en eigenaar van de eigen set via fd's, relatief aan de
+    bovenliggende map-fd; koppelingen en verwisselde ingangen worden nooit gevolgd."""
+    chown = owner is not None and os.geteuid() == 0
+
+    def walk(parent: int | Path, name: str, rel: Path) -> None:
+        with _opened(parent, name) as found:
+            if not found:
+                return
+            fd, info = found
+            if restrict:
+                mode = 0o700 if stat.S_ISDIR(info.st_mode) else 0o600
+                try:
+                    os.fchmod(fd, mode)
+                except OSError as exc:
+                    raise SetError(f"de toegangsrechten van de herstelset konden niet worden "
+                                   f"gezet: {rel} blijft {stat.S_IMODE(info.st_mode):04o}, "
+                                   f"verwacht {mode:04o} ({exc.strerror})") from exc
+            if chown:
+                with contextlib.suppress(OSError):
+                    os.fchown(fd, owner[0], owner[1])
+            if stat.S_ISDIR(info.st_mode):
+                for child in sorted(os.listdir(fd)):
+                    walk(fd, child, rel / child)
+
+    walk(root.parent, root.name, Path(root.name))
 
 
 def _cursor_value(db: sqlite3.Connection) -> object:
@@ -277,20 +335,6 @@ def claim_snapshot(core_dir: Path, archive: Path) -> bool:
     return name == archive.name
 
 
-def _restrict(entry: Path, root: Path) -> None:
-    info = entry.lstat()
-    if stat.S_ISLNK(info.st_mode):
-        return  # nooit een koppeling volgen; de toegangscontrole weigert haar daarna
-    mode = 0o700 if stat.S_ISDIR(info.st_mode) else 0o600
-    try:
-        entry.chmod(mode)
-    except OSError as exc:
-        raise SetError(f"de toegangsrechten van de herstelset konden niet worden gezet: "
-                       f"{entry.relative_to(root.parent)} blijft "
-                       f"{stat.S_IMODE(info.st_mode):04o}, verwacht {mode:04o} "
-                       f"({exc.strerror})") from exc
-
-
 def _check_archive_access(path: Path, owner: tuple[int, int] | None = None) -> None:
     expected = owner or (os.geteuid(), os.getegid())
     for entry in (path, *path.rglob("*")):
@@ -386,9 +430,7 @@ def _make_set(folder: Path, core_db: Path, *, encode_dir: Path | None,
         if reason == "update":
             # Ook de setmap zelf: een geërfde ACL (ZFS aclinherit=passthrough, TrueNAS-preset
             # Apps) negeert de aanmaakmodus van mkdir en open.
-            for entry in (work, *work.rglob("*")):
-                _restrict(entry, work)
-            _chown([work, *work.rglob("*")], owner)
+            _secure_tree(work, owner, restrict=True)
             _check_archive_access(work, owner)
             if encoder_problem or _read_meta(work) != meta:
                 raise SetError("de herstelset voor de update is onvolledig")
@@ -406,7 +448,7 @@ def _make_set(folder: Path, core_db: Path, *, encode_dir: Path | None,
         raise
     done = folder / name
     if reason != "update":
-        _chown([done, *done.rglob("*")], owner)
+        _secure_tree(done, owner, restrict=False)
     protected = {done}
     if preserve is not None:
         protected.add(preserve)
@@ -2006,16 +2048,41 @@ def _unpublished_attempt(core: Path, archive: Path, marker: str, origin: dict,
         ):
             return False
     actual = {db["bestand"]: db for db in current}
+    lost = None
     try:
         for old in _advanced(origin["databases"], actual):
             # Onveranderd hoofdbestand: de wijziging zit alleen in de WAL, die moet de bewezen
             # commit dan nog bevatten (een weggeraakte WAL is nooit voortgang). Een gewijzigd
-            # hoofdbestand is door een latere schrijver gecheckpoint, zoals 1.2.2 na terugzetten.
+            # hoofdbestand is door een latere schrijver gecheckpoint, zoals 1.2.2 na terugzetten:
+            # dan moet elke bewezen taak er nog zijn, met minstens haar bewezen voortgang.
             if old["wal_frames"] and old["kern"] == actual[old["bestand"]]["kern"]:
                 _verify_successor(core, core, old, actual[old["bestand"]])
+            else:
+                lost = lost or _lost_progress(core, old)
     except (SetError, OSError, sqlite3.Error):
         return False  # de stand ging terug of is onbewezen: nooit overslaan
+    if lost:
+        raise SetError("de onderbroken update heeft een onbewezen oorspronkelijke stand: de "
+                       f"bewezen voortgang ontbreekt ({lost}). Zet de snapshot van vóór de "
+                       "update terug of bewaar deze logregel")
     return True
+
+
+def _lost_progress(core: Path, old: dict) -> str | None:
+    """Noem de eerste bewezen taak die ontbreekt of minder voortgang heeft dan bewezen."""
+    before = old.get("opvolging", {}).get("tabellen", {})
+    with copied_family(core, database_files(core.parent / old["bestand"])) as family, \
+            checked_database(core, family) as (db, _):
+        now = content_proof(db, old["stand"]["tabellen"])["tabellen"]
+    for name, proof in before.items():
+        for key, (_, progress) in proof.get("taken", {}).items():
+            task = now.get(name, {}).get("taken", {}).get(key)
+            if task is None:
+                return f"{old['bestand']} {name} {key} ontbreekt"
+            numbers = type(progress) in (int, float) and type(task[1]) in (int, float)
+            if numbers and task[1] < progress:
+                return f"{old['bestand']} {name} {key} staat op {task[1]}, bewezen was {progress}"
+    return None
 
 
 def _interrupted_commit(core: Path, *, finish: bool = True) -> Path | None:

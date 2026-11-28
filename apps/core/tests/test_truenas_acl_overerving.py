@@ -15,11 +15,14 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
+import test_herstartpunten as punten
+from test_herstelfasen import gevulde_installatie, schrijf_en_stop  # noqa: F401
 from test_upgradebewijs import ub
 
 from mediaguard import aio, event_keys
 from mediaguard.maintenance import preupdate
 
+installatie = gevulde_installatie
 VOORTGANG = ("jobs", "replacement_transactions", "replacement_journal", "quarantine_items",
              "audit_events")
 
@@ -112,10 +115,10 @@ def test_geweigerde_chmod_laat_122_ongemoeid_met_exacte_oorzaak(appdata_122, mon
     event_keys.ensure_key(event_keys.key_path(kern.parent))
     voor, oude_versies = ub.meet_db(kern), _versies(kern)
 
-    def geweigerd(self, *_args, **_kwargs):
-        raise PermissionError(1, "Operation not permitted", str(self))
+    def fchmod_geweigerd(fd, _mode):
+        raise PermissionError(1, "Operation not permitted")
 
-    monkeypatch.setattr(Path, "chmod", geweigerd)
+    monkeypatch.setattr(preupdate.os, "fchmod", fchmod_geweigerd)
     env: dict[str, str] = {}
     with pytest.raises(RuntimeError) as fout:
         aio.before_services(env, appdata_122, None, migrate_core=True)
@@ -202,3 +205,63 @@ def test_herstelset_met_te_ruime_rechten_noemt_bestand_en_rechten(tmp_path):
     (archief / "mediaguard.db").chmod(0o640)
     with pytest.raises(preupdate.SetError, match=r"mediaguard\.db heeft 0640 .*verwacht 0600"):
         preupdate._check_archive_access(archief)
+
+
+@pytest.mark.parametrize("wissel", ["bestand", "map"])
+def test_verwisseling_door_koppeling_laat_bestand_buiten_de_set_ongemoeid(tmp_path, monkeypatch,
+                                                                         wissel):
+    """TOCTOU: een ingang wordt tussen meting en openen door een koppeling naar buiten vervangen."""
+    root = tmp_path / "set"
+    (root / "encode").mkdir(parents=True)
+    (root / "meta.json").write_text("{}")
+    (root / "encode" / "app.db").write_text("x")
+    buiten = tmp_path / "buiten"
+    buiten.mkdir()
+    (buiten / "app.db").write_text("y")
+    for pad in (buiten, buiten / "app.db"):
+        pad.chmod(0o755 if pad.is_dir() else 0o644)
+    naam, doel = ("meta.json", buiten / "app.db") if wissel == "bestand" else ("encode", buiten)
+    echt = os.stat
+
+    def meet_dan_wissel(pad, *args, **kwargs):
+        info = echt(pad, *args, **kwargs)
+        if pad == naam and kwargs.get("dir_fd") is not None:
+            ingang = root / naam
+            if ingang.is_dir() and not ingang.is_symlink():
+                (ingang / "app.db").unlink()
+                ingang.rmdir()
+            elif not ingang.is_symlink():
+                ingang.unlink()
+            ingang.symlink_to(doel)
+        return info
+
+    monkeypatch.setattr(preupdate.os, "stat", meet_dan_wissel)
+    preupdate._secure_tree(root, None, restrict=True)
+    monkeypatch.undo()
+    assert _rechten(buiten) == 0o755 and _rechten(buiten / "app.db") == 0o644
+    assert _rechten(root) == 0o700
+    with pytest.raises(preupdate.SetError, match="kloppen niet"):
+        preupdate._check_archive_access(root)
+
+
+@pytest.mark.parametrize("na", ["gecheckpoint", "doorgewerkt"])
+def test_verloren_wal_daarna_checkpoint_weigert_bij_lagere_voortgang(tmp_path, installatie, na):
+    """Bewezen voortgang 90 staat in de WAL van de onderbroken poging; die WAL raakt weg en een
+    latere schrijver checkpoint. Lagere voortgang (80) wordt geweigerd, hogere (95) niet."""
+    core, enc = tmp_path / "core", tmp_path / "encode/app.db"
+    schrijf_en_stop(enc, "db.execute('UPDATE job SET percent=90')\ndb.commit()")
+    punten.onderbreek(tmp_path, "update", "voor-archief")
+    enc.with_name("app.db-wal").rename(tmp_path / "wal")
+    with closing(sqlite3.connect(enc)) as conn, conn:
+        conn.execute("UPDATE job SET percent=?", (80 if na == "gecheckpoint" else 95,))
+    with closing(sqlite3.connect(enc)) as conn:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    if na == "doorgewerkt":
+        punten.herstart(tmp_path)
+        assert punten.stand(core / "mediaguard.db", enc)[3] == [(95,)]
+        return
+    voor = punten.bestandsinhoud(tmp_path)
+    with pytest.raises(RuntimeError, match="bewezen voortgang ontbreekt.*staat op 80.*was 90"):
+        punten.herstart(tmp_path)
+    assert punten.bestandsinhoud(tmp_path) == voor
+    assert (core / preupdate.COMMIT_ORIGIN).exists()
