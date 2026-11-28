@@ -70,9 +70,63 @@ Een eerdere stockpoging stopte bij een te strikte vergelijking in B2 (16 → 16 
 
 De eerste stockpoging in ronde 2 bereikte B2. De vorige release stopte normaal. De hulpcontainer voor de nulmeting kon onder de testgebruiker de bovenliggende privémap niet doorlopen. De kandidaat was nog niet gestart. Na 16 groene tests stopte pytest met exitcode 1. De hulpcontainer koppelt nu dezelfde `config`-map op hetzelfde pad als de draaiende applicatie. De database wordt in beide gevallen alleen-lezen geopend. Bij de volgende poging kon de hulpcontainer de nulmeting lezen. De kandidaat op `a35172e` kreeg bij het importeren van `mediaguard.settings_registry` een `PermissionError` onder de applicatiegebruiker. De kandidaatbouw had de bestandsrechten van de privécheckout overgenomen. De bouwstap maakt nu de meegeleverde kern, encoder en het manifest leesbaar en controleert de import onder die gebruiker.
 
+### Stock en nieuwe Jelly Leon-image na het herstel (ronde 2)
+
+Beide runs gebruikten dezelfde kandidaat `sha256:1d67bfcf6d5fb6d495e9cc4251f21fced28e99f1587f560b023ad89076553830`, gebouwd op `92891e4` met `deploy/upgradebewijs/Dockerfile.kandidaat`, en de vorige release `1.3.0-aio@sha256:47e6f0373b64…` uit `deploy/upgradebewijs/vorige-release.json`. Emby was in beide runs `emby/embyserver:4.10.2.0@sha256:7082c63b10a2…`. De stockrun gebruikte `jellyfin/jellyfin:12.4@sha256:fea863d0cd9e…`. De Jelly Leon-run gebruikte niet `jelly-leon:p6`: de review van S-P6-31 houdt die image tegen. In plaats daarvan is een nieuwe lokale image gebouwd van jelly-leon `24cb7b85cc8e` (met `89878b58b1` en `d60a1263b5`), webcommit `5ced8a24601e`, versie `12.4.0-jl.1`, image-ID `sha256:8013754f56764b61adc2c6d6529cb4ddca24796eb1fdb356895b0227b28780f8`. Voor die bouw stond in de SBOM-fase van `deploy/allinone/Dockerfile` lokaal `USER 0:0` (het herstel daarvan loopt in jelly-leon zelf). De servercontainer meldde de Jelly Leon-entrypoint (uid 568, zonder capabilities). Versie in `/System/Info/Public`: 12.4.0.
+
+Beide runs eindigden met pytest-exitcode 0: 25 tests, 132 van 132 controles (stock 907,9 s, Jelly Leon 873,1 s). Per testgeval waren de uitkomsten en de aantallen controles gelijk.
+
+| Testgeval | Stock | Jelly Leon (nieuwe image) |
+|---|---|---|
+| `a1_openbare_info_en_soort[emby]` | goed (4/4) | goed (4/4) |
+| `a1_openbare_info_en_soort[jellyfin]` | goed (4/4) | goed (4/4) |
+| `a2_sleutel_alleen_in_de_kop_van_die_server[emby]` | goed (3/3) | goed (3/3) |
+| `a2_sleutel_alleen_in_de_kop_van_die_server[jellyfin]` | goed (3/3) | goed (3/3) |
+| `a3_verkeerde_sleutel_geeft_een_duidelijke_fout[emby]` | goed (1/1) | goed (1/1) |
+| `a3_verkeerde_sleutel_geeft_een_duidelijke_fout[jellyfin]` | goed (1/1) | goed (1/1) |
+| `a4_jellyfin_weigert_de_oude_vormen_en_emby_houdt_de_zijne` | goed (6/6) | goed (6/6) |
+| `a5_sessies_lezen[emby]` | goed (4/4) | goed (4/4) |
+| `a5_sessies_lezen[jellyfin]` | goed (4/4) | goed (4/4) |
+| `a6_bibliotheek_verversen[emby]` | goed (1/1) | goed (1/1) |
+| `a6_bibliotheek_verversen[jellyfin]` | goed (1/1) | goed (1/1) |
+| `a7_afspeeltest_en_nederlandse_ondertitels[emby]` | goed (4/4) | goed (4/4) |
+| `a7_afspeeltest_en_nederlandse_ondertitels[jellyfin]` | goed (4/4) | goed (4/4) |
+| `a8_encoder_kiest_dezelfde_kop[emby]` | goed (4/4) | goed (4/4) |
+| `a8_encoder_kiest_dezelfde_kop[jellyfin]` | goed (4/4) | goed (4/4) |
+| `b1_vorige_release_volgt_emby` | goed (8/8) | goed (8/8) |
+| `b2_upgrade_emby_blijft_gevolgd_zonder_handeling` | goed (18/18) | goed (18/18) |
+| `b3_zoeken_vindt_beide_en_jellyfin_komt_erbij` | goed (10/10) | goed (10/10) |
+| `b4_kijken_op_emby_pauzeert` | goed (4/4) | goed (4/4) |
+| `b5_kijken_op_jellyfin_pauzeert` | goed (4/4) | goed (4/4) |
+| `b6_jellyfin_valt_weg_emby_blijft_gevolgd` | goed (6/6) | goed (6/6) |
+| `b7_emby_losmaken_volgt_alleen_jellyfin` | goed (10/10) | goed (10/10) |
+| `b8_emby_weer_koppelen_zonder_sleutel_opnieuw` | goed (8/8) | goed (8/8) |
+| `b8b_jellyfin_weigert_sleutel_emby_blijft_gevolgd` | goed (5/5) | goed (5/5) |
+| `b9_niets_gelekt_en_nette_stop` | goed (11/11) | goed (11/11) |
+
+| MediaGuard-voortgang (jobs / regels jobgeschiedenis) | Stock vóór → na | Jelly Leon vóór → na |
+|---|---:|---:|
+| B2 · upgrade (elke bestaande rij; de werkerstart mag een historieregel toevoegen) | 16 / 6 → 16 / 7 | 16 / 6 → 16 / 7 |
+| B7 · Emby losmaken | 77 / 72 → 77 / 72 | 72 / 67 → 72 / 67 |
+| B8 · Emby weer koppelen | 77 / 72 → 77 / 72 | 72 / 67 → 72 / 67 |
+
+In B2, B7 en B8 ontbrak of wijzigde in beide runs geen enkele bestaande job of historieregel. Vóór B7 waren de vier Arr-testinstanties gearchiveerd: nul actieve plandoelen en nul open jobs, vóór en na losmaken en na herkoppelen. Het verschil in totalen tussen de runs (77 tegenover 72) komt uit de plannerjobs van vóór die archivering (`imports.stuck_check` 44 / 40, `library.sync` 24 / 23, `backfill.run` 4 / 4). Dat hangt af van de looptijd tot B7 en is geen verschil tussen de servers.
+
+| Emby-verkeer (proxylog `emby.jsonl`) | Stock | Jelly Leon |
+|---|---:|---:|
+| Verzoeken tot het losmaken | 33 | 31 |
+| Verzoeken tijdens de ontkoppeling (meetvenster 88,0 / 81,7 s) | 0 | 0 |
+| Verzoeken in de hele run, alle GET met HTTP 200 | 38 | 36 |
+| Sessiepolls van de kandidaat tot het losmaken | 21 | 19 |
+| Langste tijd tussen twee polls | 30,2 s | 30,2 s |
+
+Het verschil van twee Emby-verzoeken zijn twee extra periodieke sessiepolls in de langere stockrun. Op de tweede server gaf het proxylog in beide runs precies de twee verwachte 401-antwoorden van B8b en drie 404-antwoorden van de openbare detectie met het Emby-voorvoegsel. B6 (tweede server valt weg, Emby blijft gevolgd) en B9 (niets gelekt, nette stop) slaagden in beide runs. Het aantal kernmigraties ging in beide runs van 49 naar 52 (`158_hub_poolbron`, `159_hub_poolrevisie`, `160_encoding_job_revision`).
+
+De CI-run op `92891e4` meldde in de upgradejob ‘Upgrade: niets verloren’ en ‘terugzetten: niets verloren’. Beide hervatproeven met encoder 1.2.2 hergebruikten 60 van 144 beelden en controleerden 144 van 144 beeldtijden. [Forgejo-run 132](https://git.medialeon.nl/leon/media-guard-ultimate/actions/runs/132)
+
 ### Opnieuw meten
 
-Gebruik een eigen compose-project met `MGMS_BASIS=laatste`, `MGMS_INTERN=true`, `MGMS_KANDIDAAT=<image-ID>` en `MGMS_BEWIJS=<eigen bewijsmap>`. Voer `tests/contract/mediaserver/run.sh` via het gedeelde testslot uit. De stockrun gebruikt de standaardimage. Na een groene referentierun krijgt de run met `JELLYFIN_IMAGE=jelly-leon:p6` een eigen bewijsmap. Voor dit P6-artefact is image-ID `sha256:87a5e00d59597f60ab37a1822bf9f84d8394048845e85a7152d0c8a7f5594417` vastgesteld.
+Gebruik een eigen compose-project met `MGMS_BASIS=laatste`, `MGMS_INTERN=true`, `MGMS_KANDIDAAT=<image-ID>` en `MGMS_BEWIJS=<eigen bewijsmap>`. Voer `tests/contract/mediaserver/run.sh` via het gedeelde testslot uit. De stockrun gebruikt de standaardimage. Na een groene referentierun krijgt de run met `JELLYFIN_IMAGE=<Jelly Leon-image>` een eigen bewijsmap. `jelly-leon:p6` (`sha256:87a5e00d5959…`) is niet gebruikt, omdat de review van S-P6-31 die image tegenhoudt.
 
 ### Webinterface voor S-P6-50 en S-P6-51
 
@@ -251,7 +305,8 @@ lokale run.
 
 - **NIET GEVALIDEERD (echte NAS).** De bestaande installatie, de bibliotheek en echte spelers vragen de NAS-proef.
   De meting van 11 november gebruikte stock Jellyfin 12.4. Op 27 november is ook de lokale Jelly Leon-image uit
-  S-P40-20 gemeten. Voor de P6-image stopte de referentierun op 28 november bij B7.
+  S-P40-20 gemeten. Op 28 november is een nieuwe lokale Jelly Leon-image van `24cb7b85cc8e` gemeten; dat is
+  nog niet de uitgebrachte eindimage. Welke Jelly Leon-modules in die run aan stonden, is niet vastgesteld.
 - **Sessies zijn nagebootst** met de sessie-API van de servers; er speelde geen echte client een film af.
 - **Afspeeltest en Nederlandse ondertitels** zijn in deel A bewezen op clientniveau (de client vraagt de echte server
   om de afspeelinformatie). De hele keten in de achtergrondlus — een overdracht van een echte import, per server een
