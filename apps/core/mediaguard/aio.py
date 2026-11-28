@@ -1173,7 +1173,9 @@ def _run_services(env: dict[str, str], config: Path, stop: threading.Event,
         if fallback is not None:
             fallback.body = problem_page(warnings or ["De appdata-map (/config) is niet "
                                                       "schrijfbaar voor gebruiker apps (568)."])
-        print("[mediaguard] wacht op schrijfrechten; nieuwe poging over 30s", flush=True)
+        reden = ("een geldige schemavoorcontrole" if env.get("MG_AIO_SCHEMA_CHECK_FAILED")
+                 else "schrijfrechten")
+        print(f"[mediaguard] wacht op {reden}; nieuwe poging over 30s", flush=True)
         if stop.wait(30):
             break
         warnings = None
