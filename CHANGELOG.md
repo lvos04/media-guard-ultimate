@@ -1,6 +1,22 @@
 # Changelog
 
-## 1.3.0 (releasevoorbereiding)
+## 1.3.1 (hotfix)
+
+Herstelt de update vanaf 1.2.2 op TrueNAS-datasets met de preset **Apps**. Daar gaf
+1.3.0 nieuwe mappen en bestanden de geërfde ACL en weigerde het daarna zijn eigen nieuwe
+sleutel en herstelset ("Cursorsleutel onbruikbaar", "de eigenaar of toegangsrechten van
+de herstelset kloppen niet"). 1.3.1 zet de rechten van zijn eigen sleutel- en
+herstelmappen zelf goed, via geopende bestandsdescriptors zonder koppelingen te volgen.
+Rechten op de datasets zelf wijzigt het niet.
+
+Een onderbroken poging van 1.3.0 ruimt 1.3.1 zelf op, zolang 1.2.2 daarna alleen
+voortgang heeft toegevoegd. De herstart van taken door 1.2.2 telt daarbij niet als
+verlies. Ontbreekt eerder bewezen voortgang wel, dan weigert 1.3.1 de update en blijven
+alle bestanden ongewijzigd. De eventsleutel wordt bij het lezen niet meer aangemaakt.
+Het upgradebewijs begint nu bij de gepubliceerde 1.3.0-aio op registerdigest. Het
+schema is gelijk aan dat van 1.3.0. Bijwerken: [updatedraaiboek](deploy/truenas/BIJWERKEN.md).
+
+## 1.3.0
 
 De standaard Custom App bundelt de kern, webinterface, encoder en beide forks in
 `ghcr.io/lvos04/mediaguard-core:1.3.0-aio`. De releasebijlage `digests.json` koppelt
