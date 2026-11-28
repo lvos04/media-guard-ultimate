@@ -265,3 +265,29 @@ def test_verloren_wal_daarna_checkpoint_weigert_bij_lagere_voortgang(tmp_path, i
         punten.herstart(tmp_path)
     assert punten.bestandsinhoud(tmp_path) == voor
     assert (core / preupdate.COMMIT_ORIGIN).exists()
+
+
+HERSTART_122 = {  # de resets uit planner.py van 1.2.2 bij de backendstart
+    "herstart": "UPDATE job SET status='wacht',worker_id=NULL,proces_pid=NULL,cache_reservering=0,"
+                "percent=0,fout='hersteld na backendherstart'",
+    "deelbestand": "UPDATE job SET status='wacht'; UPDATE job SET proces_pid=NULL,worker_id=NULL,"
+                   "cache_reservering=0,percent=0 WHERE status='wacht'",
+}
+
+
+@pytest.mark.parametrize("wal", ["behouden", "kwijt"])
+@pytest.mark.parametrize("reset", sorted(HERSTART_122))
+def test_herstart_van_122_na_terugzetten_wordt_aanvaard(tmp_path, installatie, wal, reset):
+    """Een job liep (90) tijdens de 1.3.0-poging; 1.2.2 zet hem na het terugzetten op wacht/0."""
+    core, enc = tmp_path / "core", tmp_path / "encode/app.db"
+    schrijf_en_stop(enc, "db.execute('UPDATE job SET percent=90')\ndb.commit()")
+    punten.onderbreek(tmp_path, "update", "voor-archief")
+    if wal == "kwijt":
+        enc.with_name("app.db-wal").rename(tmp_path / "wal")
+    with closing(sqlite3.connect(enc)) as conn, conn:
+        conn.executescript(HERSTART_122[reset])
+    with closing(sqlite3.connect(enc)) as conn:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    punten.herstart(tmp_path)
+    assert punten.stand(core / "mediaguard.db", enc)[3] == [(0,)]
+    assert not (core / preupdate.COMMIT_ORIGIN).exists()

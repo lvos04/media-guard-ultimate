@@ -2125,24 +2125,32 @@ def _unpublished_attempt(core: Path, archive: Path, marker: str, origin: dict,
         return False  # de stand ging terug of is onbewezen: nooit overslaan
     if lost:
         raise SetError("de onderbroken update heeft een onbewezen oorspronkelijke stand: de "
-                       f"bewezen voortgang ontbreekt ({lost}). Zet de snapshot van vóór de "
-                       "update terug of bewaar deze logregel")
+                       f"bewezen voortgang ontbreekt ({lost}). De gegevens zijn niet gewijzigd. "
+                       "Zet de vorige tag terug en bewaar deze logregel; zet geen snapshot "
+                       "terug, want dat wist de voortgang van daarna")
     return True
 
 
 def _lost_progress(core: Path, old: dict) -> str | None:
-    """Noem de eerste bewezen taak die ontbreekt of minder voortgang heeft dan bewezen."""
+    """Noem de eerste bewezen taak die verder ongewijzigd is maar minder voortgang heeft: het
+    spoor van een verloren commit. Een latere schrijver die de taak zelf bijwerkt (andere
+    status, fout of worker) of de herstart van 1.2.2 (planner.py: status 'wacht', percent 0)
+    is geen verlies."""
     before = old.get("opvolging", {}).get("tabellen", {})
     with copied_family(core, database_files(core.parent / old["bestand"])) as family, \
             checked_database(core, family) as (db, _):
         now = content_proof(db, old["stand"]["tabellen"])["tabellen"]
-    for name, proof in before.items():
-        for key, (_, progress) in proof.get("taken", {}).items():
-            task = now.get(name, {}).get("taken", {}).get(key)
-            if task is None:
-                return f"{old['bestand']} {name} {key} ontbreekt"
-            numbers = type(progress) in (int, float) and type(task[1]) in (int, float)
-            if numbers and task[1] < progress:
+        for name, proof in before.items():
+            for key, (identity, progress) in proof.get("taken", {}).items():
+                task = now.get(name, {}).get("taken", {}).get(key)
+                if (task is None or task[0] != identity
+                        or not (type(progress) in (int, float) and type(task[1]) in (int, float))
+                        or task[1] >= progress):
+                    continue  # ontbrekende rijen toetst _advanced al op aantal en volgnummer
+                if name == "job" and task[1] == 0 and db.execute(
+                        "SELECT 1 FROM job WHERE rowid=? AND status='wacht'", (int(key),)
+                ).fetchone():
+                    continue  # 1.2.2 zet een wachtende job met een deelbestand terug op 0
                 return f"{old['bestand']} {name} {key} staat op {task[1]}, bewezen was {progress}"
     return None
 
