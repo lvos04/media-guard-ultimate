@@ -108,15 +108,17 @@ def _store(path: Path, owner: tuple[int, int], value: bytes | None = None,
             with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as part:
                 temporary = Path(part.name)
                 try:
-                    part.write(value if value is not None else os.urandom(32))
-                    part.flush()
                     if os.geteuid() == 0:
                         os.fchown(part.fileno(), *owner)
                     # Een geërfde ACL (ZFS aclinherit=passthrough, TrueNAS-preset Apps)
                     # negeert de aanmaakmodus; zet de rechten daarom altijd expliciet. Bij
-                    # aclmode=restricted weigert ZFS dat; _read toetst dan de ACL.
+                    # aclmode=restricted weigert ZFS dat; dan beslist de ACL. Toets vóór het
+                    # schrijven: een geweigerde sleutel komt zo nooit op schijf.
                     with suppress(PermissionError):
                         os.fchmod(part.fileno(), 0o600)
+                    _permissions(part.fileno(), 0o600, owner, repair=False)
+                    part.write(value if value is not None else os.urandom(32))
+                    part.flush()
                     os.fsync(part.fileno())
                     os.replace(temporary.name, path.name,
                                src_dir_fd=directory, dst_dir_fd=directory)

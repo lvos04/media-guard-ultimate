@@ -39,7 +39,7 @@ import tempfile
 import time
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -48,7 +48,14 @@ from uuid import uuid4
 from mediaguard import event_keys, nfs4_acl, schema
 from mediaguard.db import MIGRATIONS_DIR, Database, check_schema_versions
 from mediaguard.maintenance import restore_trial
-from mediaguard.maintenance.sqlite_progress import contains_commit, content_proof, row_bytes
+from mediaguard.maintenance.sqlite_progress import (
+    _digest,
+    _table_proof,
+    _table_rows,
+    contains_commit,
+    content_proof,
+    row_bytes,
+)
 from mediaguard.maintenance.sqlite_recovery import (
     checked_database,
     copied_family,
@@ -1919,11 +1926,10 @@ def _advanced(previous: list[dict], actual: dict[str, dict], *,
               later_writer: bool = False) -> list[dict]:
     """Geef de gewijzigde databases; weiger als een eerder bewezen volgnummer of rij ontbreekt.
 
-    ``later_writer``: de vorige versie werkte na een ongepubliceerde poging gewoon door. Haar
-    eigen opruiming (bewaartermijnen in housekeeping.prune, metingen en logregels van de
-    encoder, afmelden) verwijdert oudere rijen; dat mag. Het hoogste rijnummer en de
-    SQLite-volgnummers mogen niet dalen: een verloren WAL of teruggezette snapshot verliest
-    juist de nieuwste rijen."""
+    ``later_writer``: de vorige versie werkte na een ongepubliceerde poging gewoon door en
+    mag minder rijen hebben; ``_vanished_rows`` toetst daarna elke verdwenen rij tegen de
+    opschoonregels van 1.2.2. Het hoogste rijnummer en de SQLite-volgnummers mogen niet
+    dalen: een verloren WAL of teruggezette snapshot verliest juist de nieuwste rijen."""
     changed = []
     for old in previous:
         new = actual.get(old["bestand"])
@@ -1936,8 +1942,10 @@ def _advanced(previous: list[dict], actual: dict[str, dict], *,
             raise SetError("een eerder bewezen SQLite-volgnummer ontbreekt")
         for table, position in old["stand"]["tabellen"].items():
             now = new["stand"]["tabellen"].get(table)
-            if now and later_writer and table in _RUNTIME_TABLES:
-                continue
+            per_row = table == "outbox_events" and "rijen" in old.get(
+                "opvolging", {}).get("tabellen", {}).get(table, {})
+            if now and later_writer and (table in _RUNTIME_TABLES or per_row):
+                continue  # events: _vanished_rows toetst elke rij, ook de nieuwste
             fewer = now and now["rijen"] < position["rijen"] and not (
                 later_writer and position["hoogste"] is not None)
             if (not now or fewer or
@@ -2157,11 +2165,15 @@ def _unpublished_attempt(core: Path, archive: Path, marker: str, origin: dict,
                 _verify_successor(core, core, old, actual[old["bestand"]])
             else:
                 lost = lost or _lost_progress(core, old)
+            lost = lost or _vanished_rows(core, old, _stamp(origin.get("set", "")))
     except (SetError, OSError, sqlite3.Error) as exc:
         lost = str(exc)  # de stand ging terug of is onbewezen: nooit overslaan
     if lost:
         raise SetError("de onderbroken update heeft een onbewezen oorspronkelijke stand: de "
-                       f"bewezen voortgang ontbreekt ({lost}). {_KEEP_DATA}")
+                       f"bewezen voortgang ontbreekt ({lost}). {_KEEP_DATA}. Kloppen in "
+                       "1.2.2 de taken, de kijkgeschiedenis en de gebruikers, verwijder dan "
+                       f"alleen {core.name}/{COMMIT_ORIGIN} in de configmap en start de "
+                       "update opnieuw; die maakt eerst een nieuwe herstelset")
     return True
 
 
@@ -2186,6 +2198,199 @@ def _lost_progress(core: Path, old: dict) -> str | None:
                 ).fetchone():
                     continue  # 1.2.2 zet een wachtende job met een deelbestand terug op 0
                 return f"{old['bestand']} {name} {key} staat op {task[1]}, bewezen was {progress}"
+    return None
+
+
+
+_STAMP = re.compile(r"\d{8}T\d{6}Z")
+
+
+def _stamp(name: str) -> str:
+    found = _STAMP.search(name)
+    return found.group() if found else "99999999T999999Z"  # onbekend: geen latere kopie
+
+
+def _ago(days: int) -> str:
+    # shortcut: grens vanaf nu, niet vanaf het opruimmoment van 1.2.2 (dat ligt eerder, dus
+    # dit aanvaardt hooguit een rij die pas na het opruimen oud genoeg werd); bewijs in de
+    # rij zelf ontbreekt, upgrade als 1.2.2 haar opruimmoment vastlegt.
+    return (datetime.now(UTC) - timedelta(days=days)).isoformat(timespec="seconds")
+
+
+def _setting_days(db: sqlite3.Connection, key: str, default: int) -> int:
+    try:
+        row = db.execute("SELECT value_json FROM settings_values WHERE scope_type='global' "
+                         "AND scope_id='' AND key=?", (key,)).fetchone()
+        return int(json.loads(row[0])) if row else default
+    except (sqlite3.Error, ValueError, TypeError):
+        return default
+
+
+def _prune_rules_122(db: sqlite3.Connection) -> dict[tuple[str, str], tuple[str, tuple]]:
+    """Wat 1.2.2 uit zichzelf verwijdert, met dezelfde voorwaarden: housekeeping.prune,
+    storage_ledger, mediaserver/service, delivery/store, ai/service en in de encoder
+    metingen, onderhoud, uitvoerder en backups. ``{weg}`` is de verdwenen rij, ``{alle}``
+    de huidige plus de verdwenen rijen. Sessies, aanmeldstappen en sloten: ``_RUNTIME_TABLES``."""
+    def days(key: str, default: int) -> int:
+        return _setting_days(db, f"maintenance.retention_days_{key}", default)
+
+    jobs, history = days("jobs", 30), _ago(days("history", 180))
+    core, enc = "core/mediaguard.db", "encode/app.db"
+    newest = "{weg}.id NOT IN (SELECT MAX(id) FROM {alle} GROUP BY %s)"
+    return {
+        (core, "jobs"): (
+            "(COALESCE(finished_at, created_at)<? AND (status IN ('succeeded','cancelled') "
+            "OR (status='failed' AND resolved_at IS NOT NULL))) OR (status='failed' AND "
+            "COALESCE(finished_at, created_at)<?)", (_ago(jobs), _ago(max(90, jobs)))),
+        (core, "job_logs"): ("job_id NOT IN (SELECT id FROM main.jobs)", ()),  # cascade
+        (core, "outbox_events"): ("ts<?", (_ago(days("events", 14)),)),
+        (core, "hook_decisions"): ("ts<?", (_ago(days("hooks", 30)),)),
+        (core, "notifications"): ("read=1 AND ts<?", (_ago(days("notifications", 90)),)),
+        (core, "library_sync_runs"): (
+            "(SELECT COUNT(*) FROM {alle} r WHERE r.instance_id={weg}.instance_id "
+            "AND r.id>{weg}.id)>=50", ()),
+        (core, "backfill_attempts"): ("status!='pending' AND COALESCE(finished_at, ts)<?",
+                                      (_ago(90),)),
+        (core, "audit_events"): ("ts<?", (_ago(days("audit", 365)),)),
+        (core, "login_history"): ("ts<?", (history,)),
+        (core, "import_events"): ("received_at<?", (history,)),
+        (core, "delivery_events"): ("ts<? AND " + newest % "item_id", (history,)),
+        (core, "missing_diagnostics"): ("ts<? AND " + newest % "wanted_id", (history,)),
+        (core, "backfill_runs"): ("started_at<? AND status!='running'", (history,)),
+        (core, "provisioning_runs"): (
+            "started_at<? AND status!='running' AND (SELECT COUNT(*) FROM {alle} r "
+            "WHERE r.id>{weg}.id)>=50", (history,)),
+        (core, "download_janitor_runs"): (
+            "started_at<? AND {weg}.id<(SELECT MAX(id) FROM {alle})", (history,)),
+        (core, "subtitle_downloads"): ("ts<?", (history,)),
+        (core, "offsite_copies"): ("created_at<?", (history,)),
+        (core, "notify_outbox"): ("status IN ('sent','failed','dropped') AND created_at<?",
+                                  (_ago(30),)),
+        (core, "notify_digest_items"): ("created_at<?", (_ago(60),)),
+        (core, "notify_digests"): ("created_at<?", (history,)),
+        (core, "ai_usage"): ("ts<? AND status!='reserved'", (_ago(400),)),
+        (core, "encoding_autopilot_skips"): ("retry_after<?", (_ago(30),)),
+        (core, "storage_ledger_events"): ("at<?", (_ago(40),)),
+        (core, "mediaserver_actions"): (
+            "(SELECT COUNT(*) FROM {alle} r WHERE r.id>{weg}.id)>=500", ()),
+        (core, "delivery_searches"): ("ts<?", (_ago(7),)),
+        (core, "ai_cases"): ("updated_at<? AND status NOT IN ('awaiting_approval','deferred')",
+                             (_ago(_setting_days(db, "ai.retention_days", 90)),)),
+        (enc, "systeem_meting"): ("gemeten_op<?", (_ago(7),)),
+        (enc, "logregel"): ("(SELECT COUNT(*) FROM {alle} r WHERE r.job_id={weg}.job_id "
+                            "AND r.id>{weg}.id)>=500", ()),
+        (enc, "job_poging"): ("status='bezig'", ()),  # herstart van een onderbroken poging
+        (enc, "backup_status"): ("(SELECT COUNT(*) FROM {alle} r "
+                                 "WHERE r.gemaakt_op>{weg}.gemaakt_op)>=8", ()),
+    }
+
+
+def _copies(core: Path, rel: str) -> list[tuple[str, Path]]:
+    """Back-ups en herstelsets met deze database, oudste eerst."""
+    backups, name = core / "backups", Path(rel).name
+    if rel == f"{core.name}/mediaguard.db":
+        found = [p for p in backups.glob("mediaguard-*.db") if ".encode-" not in p.name]
+        found += backups.glob(f"{FOLDER}/{SET_PREFIX}*/mediaguard.db")
+    else:
+        found = [*backups.glob(f"mediaguard-*.encode-{name}"),
+                 *backups.glob(f"{FOLDER}/{SET_PREFIX}*/encode/{name}")]
+    return sorted((_stamp(p.relative_to(backups).as_posix()), p)
+                  for p in found if p.is_file() and not p.is_symlink())
+
+
+def _collect_rows(conn: sqlite3.Connection, stamp: str, origin_stamp: str, todo: dict) -> None:
+    """Verzamel uit één back-up de verdwenen rijen zoals de poging ze zag. Per rij bewezen
+    (taken, events): de back-up-rij heeft hetzelfde kenmerk. Anders tellen alleen back-ups
+    ná de poging (1.2.2 maakt haar nachtelijke back-up vóór het opruimen); de tabelhash
+    toetst ze daarna in ``_vanished_rows``."""
+    for name, (_, pos, proof, columns, present, gone) in todo.items():
+        keyed = proof.get("taken") or proof.get("rijen")
+        if not (keyed or stamp > origin_stamp) or not conn.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (name,)).fetchone():
+            continue
+        found, rows = _table_rows(conn, name, 0, pos)
+        if found != columns:
+            continue
+        rows = {r[0]: r for r in rows if r[0] not in present and r[0] not in gone}
+        if not keyed:
+            gone.update(rows)
+            continue
+        theirs = _table_proof(conn, name, 0, pos, False)  # zoals het bewijs van de poging
+        theirs = theirs.get("taken") or theirs.get("rijen") or {}
+        for key, row in rows.items():
+            mine, seen = keyed.get(str(key)), theirs.get(str(key))
+            if mine is not None and seen is not None and (
+                    mine[0] == seen[0] if "taken" in proof else mine == seen):
+                gone[key] = row
+
+
+def _vanished_rows(core: Path, old: dict, origin_stamp: str) -> str | None:
+    """Noem de eerste tabel waarin sinds de poging een rij verdween die niet bewezen onder een
+    opschoonregel van 1.2.2 valt (een lopende taak, een gebruiker, voortgang)."""
+    rel = old["bestand"]
+    proofs = old.get("opvolging", {}).get("tabellen", {})
+    with copied_family(core, database_files(core.parent / rel)) as family, \
+            checked_database(core, family) as (db, _):
+        todo = {}
+        for name, pos in old["stand"]["tabellen"].items():
+            if name in _RUNTIME_TABLES or name == "sqlite_sequence" or not pos["rijen"]:
+                continue
+            if pos["hoogste"] is None:
+                count = db.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0]  # noqa: S608
+                if count < pos["rijen"]:
+                    return f"{rel} {name}: rijen zonder rij-identiteit verdwenen"
+                continue
+            columns, rows = _table_rows(db, name, 0, pos)
+            present, proof = {r[0]: r for r in rows}, proofs.get(name) or {}
+            if name == "outbox_events" and "rijen" in proof:
+                # 1.2.2 wijzigt events nooit; ook de nieuwste mag weg en een hergebruikt
+                # rijnummer is dan een andere rij.
+                changed = {int(k) for k, d in proof["rijen"].items()
+                           if int(k) not in present or _digest(present[int(k)]) != d}
+                if changed:
+                    present = {k: r for k, r in present.items() if k not in changed}
+                    todo[name] = (len(changed), pos, proof, columns, present, {})
+                continue
+            if len(present) > pos["rijen"]:
+                return f"{rel} {name}: onverklaarde rijen onder de bewezen hoogste rij"
+            if len(present) < pos["rijen"]:
+                todo[name] = (pos["rijen"] - len(present), pos, proof, columns, present, {})
+        if not todo:
+            return None
+        rules = _prune_rules_122(db)
+        for name, (lost, *_) in todo.items():
+            if (rel, name) not in rules:
+                return f"{rel} {name}: {lost} rij(en) verdwenen die 1.2.2 niet zelf opruimt"
+        for stamp, path in _copies(core, rel):
+            try:  # alleen lezen, zonder kopie: een back-up verandert niet
+                with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1",
+                                             uri=True)) as conn:
+                    _collect_rows(conn, stamp, origin_stamp, todo)
+            except sqlite3.Error:
+                continue  # een onleesbare back-up bewijst niets
+        for name, (lost, _, proof, columns, present, gone) in todo.items():
+            if not (proof.get("taken") or proof.get("rijen")):
+                digest = hashlib.sha256()
+                for key in sorted({*present, *gone}):
+                    digest.update(row_bytes(present.get(key) or gone[key]))
+                if "hash" not in proof or digest.hexdigest() != proof["hash"]:
+                    gone = {}
+            if len(gone) != lost:
+                return (f"{rel} {name}: {lost} verdwenen rij(en) staan niet bewezen in een "
+                        "back-up")
+            sql, params = rules[(rel, name)]
+            quoted = '"' + name.replace('"', '""') + '"'
+            db.execute("DROP TABLE IF EXISTS temp._weg")
+            db.execute(f"CREATE TEMP TABLE _weg AS SELECT * FROM main.{quoted} WHERE 0")  # noqa: S608
+            db.executemany(f"INSERT INTO temp._weg VALUES ({','.join('?' * (len(columns) - 1))})",  # noqa: S608
+                           [row[1:] for row in gone.values()])
+            where = sql.format(weg="weg", alle=f"(SELECT * FROM main.{quoted} UNION ALL "
+                                               "SELECT * FROM temp._weg)")
+            outside = db.execute(f"SELECT COUNT(*) FROM temp._weg AS weg "  # noqa: S608
+                                 f"WHERE NOT COALESCE(({where}), 0)", params).fetchone()[0]
+            if outside:
+                return (f"{rel} {name}: {outside} verdwenen rij(en) vallen niet onder de "
+                        "opschoonregel van 1.2.2")
     return None
 
 

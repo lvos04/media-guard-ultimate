@@ -15,14 +15,17 @@ voor de app-gebruiker, root of de TrueNAS-beheerdersgroep ``builtin_administrato
 - een benoemde gebruiker: de app-gebruiker of root;
 - een benoemde groep: de app-groep, root of 544.
 
-``everyone@`` en iedere andere partij mogen alleen metadata lezen. DENY-regels en regels die
-alleen overerven (``INHERIT_ONLY``) geven het object zelf geen rechten.
+``everyone@`` en iedere andere partij mogen alleen metadata lezen. DENY-regels geven geen
+rechten. Een regel die alleen overerft (``INHERIT_ONLY``) slaat ZFS alleen op een map over
+(zfs_acl.c, ``zfs_zaccess_aces_check``); op een bestand telt hij gewoon mee. Een onbekende
+soort, vlag of partij wordt geweigerd.
 """
 
 from __future__ import annotations
 
 import errno
 import os
+import stat
 import struct
 
 XATTR = "system.nfs4_acl_xdr"
@@ -30,7 +33,7 @@ ADMIN_GID = 544  # builtin_administrators op TrueNAS
 _ALLOW, _DENY = 0, 1
 _INHERIT_ONLY, _IDENTIFIER_GROUP = 0x08, 0x40
 _KNOWN_FLAGS = 0x01 | 0x02 | 0x04 | 0x08 | 0x40 | 0x80
-_SPECIAL_WHO = 1
+_NAMED_WHO, _SPECIAL_WHO = 0, 1
 _OWNER, _GROUP, _EVERYONE = 1, 2, 3
 # READ_NAMED_ATTRS, READ_ATTRIBUTES, READ_ACL, SYNCHRONIZE: ook de triviale everyone@ van ZFS.
 _METADATA = 0x00000008 | 0x00000080 | 0x00020000 | 0x00100000
@@ -70,6 +73,8 @@ def _entries(data: bytes):
 def _who(flags: int, special: int, ident: int) -> str:
     if special == _SPECIAL_WHO:
         return {_OWNER: "owner@", _GROUP: "group@", _EVERYONE: "everyone@"}.get(ident, "?")
+    if special != _NAMED_WHO:
+        return "?"
     return f"{'groep' if flags & _IDENTIFIER_GROUP else 'gebruiker'} {ident}"
 
 
@@ -86,7 +91,8 @@ def check(target: int | str | os.PathLike, info: os.stat_result,
             who = _who(flags, special, ident)
             if kind not in (_ALLOW, _DENY) or flags & ~_KNOWN_FLAGS or who == "?":
                 raise ValueError(f"onbekende regel voor {who}")
-            if kind == _DENY or flags & _INHERIT_ONLY or not mask & ~_METADATA:
+            if (kind == _DENY or not mask & ~_METADATA
+                    or flags & _INHERIT_ONLY and stat.S_ISDIR(info.st_mode)):
                 continue
             if mask & ~_KNOWN_RIGHTS:
                 raise ValueError(f"onbekende rechten voor {who}")
