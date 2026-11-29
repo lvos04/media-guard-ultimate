@@ -9,10 +9,10 @@ import re
 import stat
 import tempfile
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
-from mediaguard import schema
+from mediaguard import nfs4_acl, schema
 
 KEY_REF = "core/outbox.key"
 LEGACY_PREFIX = "outbox-historisch-"
@@ -36,18 +36,26 @@ def _permissions(fd: int, mode: int, owner: tuple[int, int], *, repair: bool) ->
     if (info.st_uid, info.st_gid) != owner:
         if not repair or os.geteuid() != 0:
             raise PermissionError(f"de eigenaar van de geheime opslag klopt niet ({found}, "
-                                  f"verwacht {wanted})")
+                                  f"verwacht {wanted}). Herstel: chown {owner[0]}:{owner[1]}")
         os.fchown(fd, *owner)
+        info = os.fstat(fd)
+    # Op een TrueNAS-dataset met NFSv4-ACL beslist de ACL, niet de modusbits.
+    acl = nfs4_acl.check(fd, info, owner)
     if stat.S_IMODE(info.st_mode) != mode:
         if not repair:
+            if acl:
+                return
             raise PermissionError(f"de toegangsrechten van de geheime opslag kloppen niet "
-                                  f"({found}, verwacht {wanted})")
+                                  f"({found}, verwacht {wanted}). Herstel: chmod {mode:o}")
         try:
             os.fchmod(fd, mode)
         except OSError as exc:
+            if acl:
+                return  # aclmode=restricted: de afschermende ACL is al bewezen
             raise PermissionError(f"de toegangsrechten van de geheime opslag konden niet "
                                   f"worden hersteld ({found}, verwacht {wanted}): "
-                                  f"{exc.strerror}") from exc
+                                  f"{exc.strerror}. Herstel: chmod {mode:o} met eigenaar "
+                                  f"{owner[0]}:{owner[1]}, of {nfs4_acl.FIX}") from exc
 
 
 @contextmanager
@@ -105,8 +113,10 @@ def _store(path: Path, owner: tuple[int, int], value: bytes | None = None,
                     if os.geteuid() == 0:
                         os.fchown(part.fileno(), *owner)
                     # Een geërfde ACL (ZFS aclinherit=passthrough, TrueNAS-preset Apps)
-                    # negeert de aanmaakmodus; zet de rechten daarom altijd expliciet.
-                    os.fchmod(part.fileno(), 0o600)
+                    # negeert de aanmaakmodus; zet de rechten daarom altijd expliciet. Bij
+                    # aclmode=restricted weigert ZFS dat; _read toetst dan de ACL.
+                    with suppress(PermissionError):
+                        os.fchmod(part.fileno(), 0o600)
                     os.fsync(part.fileno())
                     os.replace(temporary.name, path.name,
                                src_dir_fd=directory, dst_dir_fd=directory)

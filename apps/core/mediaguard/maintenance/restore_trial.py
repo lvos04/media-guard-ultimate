@@ -15,7 +15,7 @@ from pathlib import Path
 
 from cryptography.fernet import Fernet, InvalidToken
 
-from mediaguard import event_keys, schema
+from mediaguard import event_keys, nfs4_acl, schema
 from mediaguard.db import check_schema_versions
 
 # Eén uitpak- en SQLite-proef tegelijk per proces, ook bij gelijktijdige HTTP-verzoeken.
@@ -48,7 +48,12 @@ def copy_cursor_key(core: Path, target: Path) -> None:
         raise ValueError("de cursorsleutel heeft een ongeldige lengte")
     target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
     target.write_bytes(data)
-    target.chmod(0o600)
+    try:
+        target.chmod(0o600)
+    except PermissionError:
+        # aclmode=restricted: alleen een afschermende NFSv4-ACL maakt de kopie aanvaardbaar.
+        if not nfs4_acl.check(target, target.lstat(), (os.geteuid(), os.getegid())):
+            raise
 
 
 @contextmanager
