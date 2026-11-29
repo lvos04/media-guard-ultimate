@@ -45,7 +45,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from mediaguard import event_keys, schema
+from mediaguard import event_keys, nfs4_acl, schema
 from mediaguard.db import MIGRATIONS_DIR, Database, check_schema_versions
 from mediaguard.maintenance import restore_trial
 from mediaguard.maintenance.sqlite_progress import contains_commit, content_proof, row_bytes
@@ -205,17 +205,20 @@ def _secure_tree(root: Path, owner: tuple[int, int] | None, *, restrict: bool) -
             if not found:
                 return
             fd, info = found
+            if chown:
+                with contextlib.suppress(OSError):
+                    os.fchown(fd, owner[0], owner[1])
             if restrict:
                 mode = 0o700 if stat.S_ISDIR(info.st_mode) else 0o600
                 try:
                     os.fchmod(fd, mode)
                 except OSError as exc:
-                    raise SetError(f"de toegangsrechten van de herstelset konden niet worden "
-                                   f"gezet: {rel} blijft {stat.S_IMODE(info.st_mode):04o}, "
-                                   f"verwacht {mode:04o} ({exc.strerror})") from exc
-            if chown:
-                with contextlib.suppress(OSError):
-                    os.fchown(fd, owner[0], owner[1])
+                    # aclmode=restricted weigert chmod; een afschermende NFSv4-ACL volstaat.
+                    if not _private_acl(fd, os.fstat(fd), owner, rel):
+                        raise SetError(f"de toegangsrechten van de herstelset konden niet worden "
+                                       f"gezet: {rel} blijft {stat.S_IMODE(info.st_mode):04o}, "
+                                       f"verwacht {mode:04o} ({exc.strerror}). Herstel: chmod "
+                                       f"{mode:o} of {nfs4_acl.FIX}") from exc
             if stat.S_ISDIR(info.st_mode):
                 for child in sorted(os.listdir(fd)):
                     walk(fd, child, rel / child)
@@ -335,17 +338,29 @@ def claim_snapshot(core_dir: Path, archive: Path) -> bool:
     return name == archive.name
 
 
+def _private_acl(target: int | Path, info: os.stat_result, owner: tuple[int, int] | None,
+                 rel: Path) -> bool:
+    try:
+        return nfs4_acl.check(target, info, owner or (os.geteuid(), os.getegid()))
+    except nfs4_acl.AclError as exc:
+        raise SetError(f"de herstelset is niet afgeschermd: {rel}: {exc}") from exc
+
+
 def _check_archive_access(path: Path, owner: tuple[int, int] | None = None) -> None:
     expected = owner or (os.geteuid(), os.getegid())
     for entry in (path, *path.rglob("*")):
         info = entry.lstat()
         mode = 0o700 if stat.S_ISDIR(info.st_mode) else 0o600
-        if ((info.st_uid, info.st_gid) != expected or stat.S_IMODE(info.st_mode) != mode
+        rel = entry.relative_to(path.parent)
+        acl = not stat.S_ISLNK(info.st_mode) and _private_acl(entry, info, expected, rel)
+        if ((info.st_uid, info.st_gid) != expected
+                or (stat.S_IMODE(info.st_mode) != mode and not acl)
                 or (mode == 0o600 and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1))):
             raise SetError("de eigenaar of toegangsrechten van de herstelset kloppen niet: "
                            f"{entry.relative_to(path.parent)} heeft "
                            f"{stat.S_IMODE(info.st_mode):04o} {info.st_uid}:{info.st_gid}, "
-                           f"verwacht {mode:04o} {expected[0]}:{expected[1]}")
+                           f"verwacht {mode:04o} {expected[0]}:{expected[1]}. Herstel: chown "
+                           f"{expected[0]}:{expected[1]} en chmod {mode:o}, of {nfs4_acl.FIX}")
 
 
 def matches_sources(path: Path, core_db: Path, current: str | None, target: str | None) -> bool:
@@ -1859,8 +1874,20 @@ def _verify_progress(core: Path, previous: list[dict], databases: list[dict], *,
         _verify_successor(core, work or core, old, actual[old["bestand"]])
 
 
-def _advanced(previous: list[dict], actual: dict[str, dict]) -> list[dict]:
-    """Geef de gewijzigde databases; weiger als een eerder bewezen volgnummer of rij ontbreekt."""
+# Aanmeldsessies, aanmeldstappen en sloten: geen voortgang. 1.2.2 verwijdert hier ook de
+# nieuwste rij (afmelden, verlopen stap, slot vrijgeven).
+_RUNTIME_TABLES = frozenset({"sessions", "login_challenges", "locks"})
+
+
+def _advanced(previous: list[dict], actual: dict[str, dict], *,
+              later_writer: bool = False) -> list[dict]:
+    """Geef de gewijzigde databases; weiger als een eerder bewezen volgnummer of rij ontbreekt.
+
+    ``later_writer``: de vorige versie werkte na een ongepubliceerde poging gewoon door. Haar
+    eigen opruiming (bewaartermijnen in housekeeping.prune, metingen en logregels van de
+    encoder, afmelden) verwijdert oudere rijen; dat mag. Het hoogste rijnummer en de
+    SQLite-volgnummers mogen niet dalen: een verloren WAL of teruggezette snapshot verliest
+    juist de nieuwste rijen."""
     changed = []
     for old in previous:
         new = actual.get(old["bestand"])
@@ -1873,10 +1900,15 @@ def _advanced(previous: list[dict], actual: dict[str, dict]) -> list[dict]:
             raise SetError("een eerder bewezen SQLite-volgnummer ontbreekt")
         for table, position in old["stand"]["tabellen"].items():
             now = new["stand"]["tabellen"].get(table)
-            if (not now or now["rijen"] < position["rijen"] or
+            if now and later_writer and table in _RUNTIME_TABLES:
+                continue
+            fewer = now and now["rijen"] < position["rijen"] and not (
+                later_writer and position["hoogste"] is not None)
+            if (not now or fewer or
                     (position["hoogste"] is not None and
                      (now["hoogste"] is None or now["hoogste"] < position["hoogste"]))):
-                raise SetError("een eerder bewezen rij of event ontbreekt")
+                raise SetError(f"een eerder bewezen rij of event ontbreekt "
+                               f"({old['bestand']} {table})")
         changed.append(old)
     return changed
 
@@ -2031,6 +2063,10 @@ def _legacy_original(core: Path, archive: Path, entries: dict) -> bool:
     return True
 
 
+_KEEP_DATA = ("De gegevens zijn niet gewijzigd. Herstel: zet de vorige tag terug en bewaar "
+              "deze logregel; zet geen snapshot terug, want dat wist de voortgang van daarna")
+
+
 def _unpublished_attempt(core: Path, archive: Path, marker: str, origin: dict,
                          current: list[dict]) -> bool:
     """Een archiveerpoging zonder gepubliceerde set, markering of commitstap, waarna de vorige
@@ -2050,7 +2086,7 @@ def _unpublished_attempt(core: Path, archive: Path, marker: str, origin: dict,
     actual = {db["bestand"]: db for db in current}
     lost = None
     try:
-        for old in _advanced(origin["databases"], actual):
+        for old in _advanced(origin["databases"], actual, later_writer=True):
             # Onveranderd hoofdbestand: de wijziging zit alleen in de WAL, die moet de bewezen
             # commit dan nog bevatten (een weggeraakte WAL is nooit voortgang). Een gewijzigd
             # hoofdbestand is door een latere schrijver gecheckpoint, zoals 1.2.2 na terugzetten:
@@ -2059,13 +2095,11 @@ def _unpublished_attempt(core: Path, archive: Path, marker: str, origin: dict,
                 _verify_successor(core, core, old, actual[old["bestand"]])
             else:
                 lost = lost or _lost_progress(core, old)
-    except (SetError, OSError, sqlite3.Error):
-        return False  # de stand ging terug of is onbewezen: nooit overslaan
+    except (SetError, OSError, sqlite3.Error) as exc:
+        lost = str(exc)  # de stand ging terug of is onbewezen: nooit overslaan
     if lost:
         raise SetError("de onderbroken update heeft een onbewezen oorspronkelijke stand: de "
-                       f"bewezen voortgang ontbreekt ({lost}). De gegevens zijn niet gewijzigd. "
-                       "Zet de vorige tag terug en bewaar deze logregel; zet geen snapshot "
-                       "terug, want dat wist de voortgang van daarna")
+                       f"bewezen voortgang ontbreekt ({lost}). {_KEEP_DATA}")
     return True
 
 
@@ -2084,7 +2118,7 @@ def _lost_progress(core: Path, old: dict) -> str | None:
                 if (task is None or task[0] != identity
                         or not (type(progress) in (int, float) and type(task[1]) in (int, float))
                         or task[1] >= progress):
-                    continue  # ontbrekende rijen toetst _advanced al op aantal en volgnummer
+                    continue  # ontbrekende rijen toetst _advanced al op hoogste rij en volgnummer
                 if name == "job" and task[1] == 0 and db.execute(
                         "SELECT 1 FROM job WHERE rowid=? AND status='wacht'", (int(key),)
                 ).fetchone():
@@ -2135,7 +2169,9 @@ def _interrupted_commit(core: Path, *, finish: bool = True) -> Path | None:
         current = [_source_state(core, rel) for rel in paths]
         if _stands(current) != expected:
             if not _unpublished_attempt(core, archive, name, origin, current):
-                raise SetError("de onderbroken update heeft een onbewezen oorspronkelijke stand")
+                raise SetError("de onderbroken update heeft een onbewezen oorspronkelijke stand: "
+                               "de poging heeft al een set, markering of schemawijziging. "
+                               f"{_KEEP_DATA}")
             # De poging stopte vóór de publicatie van haar set, dus vóór iedere migratie. De
             # vorige versie mocht daarna gewoon doorwerken; de nieuwe poging archiveert die stand.
             if finish:
