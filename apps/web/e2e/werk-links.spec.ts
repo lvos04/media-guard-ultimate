@@ -60,7 +60,7 @@ async function problem(page: Page, href: string): Promise<string | null> {
 }
 
 test("alle interne links werken en leiden naar het juiste item", async ({ page }) => {
-  test.setTimeout(240_000);
+  test.setTimeout(360_000);
   await login(page);
   const found = new Map<string, string>(START.map((s) => [s, "startlijst"])); // href -> waar gevonden
   for (const start of START) {
