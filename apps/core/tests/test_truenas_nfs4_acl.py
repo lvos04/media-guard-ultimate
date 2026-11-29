@@ -404,6 +404,8 @@ EXTRA = ("INSERT INTO jobs(job_type,status,progress,created_at) "
     "jonge-afgeronde-taak",  # afgerond, maar jonger dan de bewaartermijn
     "oude-audit-zonder-back-up",  # wel onder de regel, maar niet bewezen
     "nieuwste-gebruiker",  # review R-TECH-1: weigeren met een uitweg
+    "bibliotheekrij-zonder-back-up",  # wel onder de syncregel, maar niet bewezen
+    "lopend-optimalisatieplan",  # housekeeping laat lopende plannen staan
 ])
 def test_verdwenen_rij_buiten_de_opschoonregels_van_122_wordt_geweigerd(tmp_path, installatie,
                                                                       verlies):
@@ -412,9 +414,12 @@ def test_verdwenen_rij_buiten_de_opschoonregels_van_122_wordt_geweigerd(tmp_path
     kern = core / "mediaguard.db"
     _sql(kern, EXTRA + "INSERT INTO users(username,password_hash,role,created_at) SELECT "
                "'proef2',password_hash,role,created_at FROM users LIMIT 1;"
-               + OPRUIMING_122["audit_events"][0])
+               + OPRUIMING_122["audit_events"][0]
+               + "; UPDATE optimization_plans SET status='running' WHERE id=1"
+               "; INSERT INTO lib_files(instance_id,kind,provider_id,owner_provider_id,"
+               "synced_at) VALUES ('proef','movie',900,9,'2026-11-28')")  # in geen back-up
     punten.onderbreek(tmp_path, "update", "voor-archief")
-    if verlies != "oude-audit-zonder-back-up":
+    if verlies not in ("oude-audit-zonder-back-up", "bibliotheekrij-zonder-back-up"):
         _nachtbackup(kern, 1)
     _sql(kern, {
         "lopende-taak-midden": "DELETE FROM jobs WHERE progress=60 AND status='running'",
@@ -426,6 +431,10 @@ def test_verdwenen_rij_buiten_de_opschoonregels_van_122_wordt_geweigerd(tmp_path
         "oude-audit-zonder-back-up": OPRUIMING_122["audit_events"][1],
         "nieuwste-gebruiker": "PRAGMA foreign_keys=OFF; "
                               "DELETE FROM users WHERE username='proef2'",
+        "bibliotheekrij-zonder-back-up": "DELETE FROM lib_files WHERE provider_id=900",
+        "lopend-optimalisatieplan": "PRAGMA foreign_keys=OFF; "
+                                    "DELETE FROM optimization_items WHERE plan_id=1; "
+                                    "DELETE FROM optimization_plans WHERE id=1",
     }[verlies])
     voor = punten.bestandsinhoud(tmp_path)
     with pytest.raises(RuntimeError, match="onbewezen oorspronkelijke stand.*Herstel:.*"
@@ -437,6 +446,56 @@ def test_verdwenen_rij_buiten_de_opschoonregels_van_122_wordt_geweigerd(tmp_path
         (core / preupdate.COMMIT_ORIGIN).unlink()
         punten.herstart(tmp_path)
         assert not (core / preupdate.COMMIT_ORIGIN).exists()
+
+
+def _bestanden(map_: Path) -> dict[str, bytes]:
+    return {p.relative_to(map_).as_posix(): p.read_bytes() for p in map_.rglob("*")
+            if p.is_file()}
+
+
+@pytest.mark.parametrize("geval", ["bibliotheek-sync-vervangt-bestand", "oud-optimalisatieplan",
+                                   "sync-voor-de-nachtback-up", "sync-werkte-ook-andere-rijen-bij"])
+def test_automatische_opruiming_door_122_na_de_poging_wordt_afgemaakt(tmp_path, installatie,
+                                                                     geval):
+    """Review R-TECH-3 (proef van de reviewer): 1.2.2 doet dit zonder handeling van de
+    gebruiker (library.sync elk uur, housekeeping.prune). De afronding mag niet hangen."""
+    core = tmp_path / "core"
+    kern = core / "mediaguard.db"
+    if geval == "oud-optimalisatieplan":  # 2 fixtureplannen -> 6, waarvan 3 te oud
+        with closing(sqlite3.connect(kern)) as c:
+            rest = ",".join(f'"{r[1]}"' for r in c.execute(
+                "PRAGMA table_info(optimization_plans)").fetchall()[1:])
+        _sql(kern, f"INSERT INTO optimization_plans SELECT id+10,{rest} FROM optimization_plans;"
+                   f"INSERT INTO optimization_plans SELECT id+20,{rest} FROM optimization_plans "
+                   "WHERE id<10")
+    if geval == "sync-werkte-ook-andere-rijen-bij":  # geen back-up met de tabelhash van de poging
+        _sql(kern, "UPDATE lib_files SET size=size+1")
+    punten.onderbreek(tmp_path, "update", "voor-archief")
+    if geval == "sync-werkte-ook-andere-rijen-bij":
+        _sql(kern, "UPDATE lib_files SET size=size+1 WHERE id=2")
+    elif geval != "sync-voor-de-nachtback-up":  # anders bewijst een set met dezelfde tabelhash
+        _nachtbackup(kern, 1)
+    if geval != "oud-optimalisatieplan":
+        # library/sync.py: nieuw bestands-id in Radarr -> oude rij weg, nieuwe rij erbij
+        _sql(kern, "PRAGMA foreign_keys=OFF; INSERT INTO lib_files SELECT 100,instance_id,kind,"
+                   "provider_id+100,owner_provider_id,path,relative_path,size,quality,"
+                   "quality_cutoff_not_met,languages_json,release_group,media_info_json,"
+                   "date_added,synced_at FROM lib_files WHERE id=1; "
+                   "DELETE FROM lib_files WHERE id=1")
+    else:
+        # housekeeping.prune: alles behalve de laatste 3 en lopende plannen
+        _sql(kern, "PRAGMA foreign_keys=OFF; DELETE FROM optimization_items WHERE plan_id IN "
+                   "(SELECT id FROM optimization_plans WHERE status NOT IN ('running','paused') "
+                   "AND id NOT IN (SELECT id FROM optimization_plans ORDER BY id DESC LIMIT 3)); "
+                   "DELETE FROM optimization_plans WHERE status NOT IN ('running','paused') AND "
+                   "id NOT IN (SELECT id FROM optimization_plans ORDER BY id DESC LIMIT 3)")
+    back_ups = _bestanden(core / "backups")
+    voor = punten.stand(kern, tmp_path / "encode/app.db")
+    punten.herstart(tmp_path)
+    assert not (core / preupdate.COMMIT_ORIGIN).exists()
+    na = _bestanden(core / "backups")
+    assert {k: v for k, v in na.items() if k in back_ups} == back_ups  # niets weg of anders
+    assert punten.stand(kern, tmp_path / "encode/app.db") == voor
 
 
 @pytest.mark.parametrize("verlies", ["nieuwste-taak", "alle-events", "volgnummer"])
