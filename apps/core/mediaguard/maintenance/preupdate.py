@@ -1920,6 +1920,13 @@ def _verify_progress(core: Path, previous: list[dict], databases: list[dict], *,
 # Aanmeldsessies, aanmeldstappen en sloten: geen voortgang. 1.2.2 verwijdert hier ook de
 # nieuwste rij (afmelden, verlopen stap, slot vrijgeven).
 _RUNTIME_TABLES = frozenset({"sessions", "login_challenges", "locks"})
+# 1.2.2 ruimt hier ook de nieuwste rij op (library/sync.py, housekeeping.prune old_plans);
+# _vanished_rows toetst elke verdwenen rij tegen back-up en regel.
+_NEWEST_PRUNED_122 = frozenset({"lib_files", "lib_episodes", "lib_seasons",
+                                "optimization_plans", "optimization_items"})
+# De syncregel leest alleen de sleutel, en die wijzigt 1.2.2 nooit (upsert op de sleutel):
+# elke back-up met de rij bewijst haar, ook als de sync andere rijen al bijwerkte.
+_KEY_RULES_122 = frozenset({"lib_files", "lib_episodes", "lib_seasons"})
 
 
 def _advanced(previous: list[dict], actual: dict[str, dict], *,
@@ -1944,7 +1951,8 @@ def _advanced(previous: list[dict], actual: dict[str, dict], *,
             now = new["stand"]["tabellen"].get(table)
             per_row = table == "outbox_events" and "rijen" in old.get(
                 "opvolging", {}).get("tabellen", {}).get(table, {})
-            if now and later_writer and (table in _RUNTIME_TABLES or per_row):
+            if now and later_writer and (table in _RUNTIME_TABLES | _NEWEST_PRUNED_122
+                                         or per_row):
                 continue  # events: _vanished_rows toetst elke rij, ook de nieuwste
             fewer = now and now["rijen"] < position["rijen"] and not (
                 later_writer and position["hoogste"] is not None)
@@ -2237,6 +2245,10 @@ def _prune_rules_122(db: sqlite3.Connection) -> dict[tuple[str, str], tuple[str,
     jobs, history = days("jobs", 30), _ago(days("history", 180))
     core, enc = "core/mediaguard.db", "encode/app.db"
     newest = "{weg}.id NOT IN (SELECT MAX(id) FROM {alle} GROUP BY %s)"
+
+    def gone(table: str, *key: str) -> tuple[str, tuple]:
+        return (f"NOT EXISTS (SELECT 1 FROM main.{table} c WHERE "
+                + " AND ".join(f"c.{k}={{weg}}.{k}" for k in ("instance_id", *key)) + ")", ())
     return {
         (core, "jobs"): (
             "(COALESCE(finished_at, created_at)<? AND (status IN ('succeeded','cancelled') "
@@ -2274,6 +2286,18 @@ def _prune_rules_122(db: sqlite3.Connection) -> dict[tuple[str, str], tuple[str,
         (core, "mediaserver_actions"): (
             "(SELECT COUNT(*) FROM {alle} r WHERE r.id>{weg}.id)>=500", ()),
         (core, "delivery_searches"): ("ts<?", (_ago(7),)),
+        # library/sync.py (scheduler, elk uur): wat Sonarr/Radarr niet meer levert gaat weg,
+        # een vervangen bestand krijgt een nieuw provider-id. Bewijs: de sleutel is niet meer
+        # in de bibliotheek. Een kopie van Sonarr/Radarr, nooit voortgang of kijkgeschiedenis.
+        (core, "lib_files"): gone("lib_files", "kind", "provider_id"),
+        (core, "lib_episodes"): gone("lib_episodes", "provider_id"),
+        (core, "lib_seasons"): gone("lib_seasons", "series_provider_id", "season_number"),
+        # housekeeping.prune: oude plannen, behalve lopende en de laatste 3, met hun items
+        (core, "optimization_plans"): (
+            "status NOT IN ('running','paused') AND {weg}.id NOT IN "
+            "(SELECT id FROM {alle} ORDER BY id DESC LIMIT 3)", ()),
+        (core, "optimization_items"): (
+            "plan_id NOT IN (SELECT id FROM main.optimization_plans)", ()),
         (core, "ai_cases"): ("updated_at<? AND status NOT IN ('awaiting_approval','deferred')",
                              (_ago(_setting_days(db, "ai.retention_days", 90)),)),
         (enc, "systeem_meting"): ("gemeten_op<?", (_ago(7),)),
@@ -2298,23 +2322,35 @@ def _copies(core: Path, rel: str) -> list[tuple[str, Path]]:
                   for p in found if p.is_file() and not p.is_symlink())
 
 
-def _collect_rows(conn: sqlite3.Connection, stamp: str, origin_stamp: str, todo: dict) -> None:
+def _collect_rows(conn: sqlite3.Connection, stamp: str, origin_stamp: str, todo: dict,
+                  proven: set[str]) -> None:
     """Verzamel uit één back-up de verdwenen rijen zoals de poging ze zag. Per rij bewezen
-    (taken, events): de back-up-rij heeft hetzelfde kenmerk. Anders tellen alleen back-ups
-    ná de poging (1.2.2 maakt haar nachtelijke back-up vóór het opruimen); de tabelhash
-    toetst ze daarna in ``_vanished_rows``."""
+    (taken, events): de back-up-rij heeft hetzelfde kenmerk. Anders: een back-up waarvan de
+    tabelhash gelijk is aan het bewijs (de herstelset van de poging) bewijst elke rij; verder
+    tellen alleen back-ups ná de poging (1.2.2 maakt haar nachtelijke back-up vóór het
+    opruimen), en dan toetst de tabelhash ze daarna in ``_vanished_rows``. Een bewezen tabel
+    staat in ``proven``. Bij ``_KEY_RULES_122`` telt elke back-up met de rij."""
     for name, (_, pos, proof, columns, present, gone) in todo.items():
         keyed = proof.get("taken") or proof.get("rijen")
-        if not (keyed or stamp > origin_stamp) or not conn.execute(
+        if name in proven or not conn.execute(
                 "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (name,)).fetchone():
             continue
         found, rows = _table_rows(conn, name, 0, pos)
         if found != columns:
             continue
-        rows = {r[0]: r for r in rows if r[0] not in present and r[0] not in gone}
+        rows = {r[0]: r for r in rows}
         if not keyed:
-            gone.update(rows)
+            if name in _KEY_RULES_122:
+                gone.update({k: r for k, r in rows.items() if k not in present and k not in gone})
+            elif "hash" in proof and (_table_proof(conn, name, 0, pos, False).get("hash")
+                                    == proof["hash"]):
+                gone.clear()
+                gone.update({k: r for k, r in rows.items() if k not in present})
+                proven.add(name)
+            elif stamp > origin_stamp:
+                gone.update({k: r for k, r in rows.items() if k not in present and k not in gone})
             continue
+        rows = {k: r for k, r in rows.items() if k not in present and k not in gone}
         theirs = _table_proof(conn, name, 0, pos, False)  # zoals het bewijs van de poging
         theirs = theirs.get("taken") or theirs.get("rijen") or {}
         for key, row in rows.items():
@@ -2361,15 +2397,17 @@ def _vanished_rows(core: Path, old: dict, origin_stamp: str) -> str | None:
         for name, (lost, *_) in todo.items():
             if (rel, name) not in rules:
                 return f"{rel} {name}: {lost} rij(en) verdwenen die 1.2.2 niet zelf opruimt"
+        proven: set[str] = set()
         for stamp, path in _copies(core, rel):
             try:  # alleen lezen, zonder kopie: een back-up verandert niet
                 with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1",
                                              uri=True)) as conn:
-                    _collect_rows(conn, stamp, origin_stamp, todo)
+                    _collect_rows(conn, stamp, origin_stamp, todo, proven)
             except sqlite3.Error:
                 continue  # een onleesbare back-up bewijst niets
         for name, (lost, _, proof, columns, present, gone) in todo.items():
-            if not (proof.get("taken") or proof.get("rijen")):
+            if not (proof.get("taken") or proof.get("rijen") or name in proven
+                    or name in _KEY_RULES_122):
                 digest = hashlib.sha256()
                 for key in sorted({*present, *gone}):
                     digest.update(row_bytes(present.get(key) or gone[key]))
