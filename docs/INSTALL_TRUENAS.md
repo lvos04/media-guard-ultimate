@@ -1,7 +1,7 @@
 # Installatie op TrueNAS SCALE — technische referentie
 
 > Gebruik voor TrueNAS uitsluitend het [standaard Custom App-formulier](../deploy/truenas/CUSTOM_APP.md)
-> met het alles-in-één-image `ghcr.io/lvos04/mediaguard-core:1.3.1-aio@sha256:e14a785ee2c8d82f5eb00601fc34814efde9205429717092f462620fe7e9e8d7`.
+> met het alles-in-één-image `ghcr.io/lvos04/mediaguard-core:1.3.2-aio@sha256:b0ff5be465ae1b06654332645fc977d63ae055fc0030e9f91e31e1303ecb8075`.
 > De gids bevat de stappen voor installatie, upgrade en terugzetten via de TrueNAS-webinterface.
 
 Deze pagina beschrijft de indeling en onderdelen van de afzonderlijke containers voor
