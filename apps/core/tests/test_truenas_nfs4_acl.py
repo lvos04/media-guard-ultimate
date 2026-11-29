@@ -14,6 +14,7 @@ import sqlite3
 import stat
 import struct
 from contextlib import closing
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -123,8 +124,8 @@ def _rechten(p: Path) -> int:
     return stat.S_IMODE(p.lstat().st_mode)
 
 
-def _info(uid: int = UID, gid: int = GID) -> os.stat_result:
-    waarden = [0o100770, 0, 0, 1, uid, gid, 32, 0, 0, 0]
+def _info(uid: int = UID, gid: int = GID, mode: int = 0o100770) -> os.stat_result:
+    waarden = [mode, 0, 0, 1, uid, gid, 32, 0, 0, 0]
     return os.stat_result(waarden)
 
 
@@ -146,11 +147,33 @@ def _met(data: bytes, info: os.stat_result | None) -> bool:
     pytest.param(xdr(ace("owner@", FULL), ace("everyone@", METADATA)), id="triviaal-0600"),
     pytest.param(xdr(ace("owner@", FULL), ace(0, FULL), ace(0, FULL, group=True),
                      ace(nfs4_acl.ADMIN_GID, MODIFY, group=True)), id="root-en-beheerders"),
-    pytest.param(xdr(ace("owner@", FULL), ace("everyone@", READ, deny=True),
-                     ace(4242, READ, flags=INHERIT | 0x08)), id="deny-en-alleen-overerven"),
+    pytest.param(xdr(ace("owner@", FULL), ace("everyone@", READ, deny=True)), id="deny"),
 ])
 def test_afschermende_acl_wordt_aanvaard(acl):
     assert _met(acl, None) is True
+
+
+@pytest.mark.parametrize("regel", [
+    ace(4242, READ, flags=INHERIT | 0x08),
+    ace("everyone@", READ, flags=0x01 | 0x08),
+    ace(1001, FULL, flags=0x08),
+], ids=["gebruiker-4242", "everyone-file-inherit", "gebruiker-1001-full"])
+def test_alleen_overerven_geldt_op_een_map_niet_op_een_bestand(regel):
+    """Review R-VEILIG-2: ZFS slaat INHERIT_ONLY alleen bij mappen over."""
+    acl = xdr(ace("owner@", FULL), ace("everyone@", READ, deny=True), regel)
+    assert _met(acl, _info(mode=0o40770)) is True
+    with pytest.raises(nfs4_acl.AclError, match="toegang.*Herstel:"):
+        _met(acl, None)
+
+
+@pytest.mark.parametrize("regel", [
+    (2, 0, 0, READ, 1001), (3, 0, 0, READ, 1001), (5, 0, 0, READ, 1001),  # audit, alarm, object
+    (0, 0x10, 0, READ, 0), (0, 0x20, 0, READ, 0),  # onbekende vlaggen
+    (0, 0, 7, FULL, 0), (0, 0, 2, FULL, 0),  # review R-TECH-2: onbekende partijsoort
+], ids=["audit", "alarm", "object", "vlag-10", "vlag-20", "partijsoort-7", "partijsoort-2"])
+def test_onbekende_soort_vlag_of_partij_wordt_geweigerd(regel):
+    with pytest.raises(nfs4_acl.AclError, match="onbekend of beschadigd.*Herstel:"):
+        _met(xdr(ace("owner@", FULL), regel), None)
 
 
 @pytest.mark.parametrize("gid", [0, nfs4_acl.ADMIN_GID])
@@ -248,6 +271,31 @@ def test_te_ruime_acl_op_de_sleutel_wordt_geweigerd(tmp_path, nfs4):
         event_keys.ensure_key(sleutel)
 
 
+def test_geweigerde_sleutel_blijft_niet_leesbaar_achter(tmp_path, nfs4):
+    """Review R-VEILIG-1: de map erft everyone@ READ alleen naar bestanden (INHERIT_ONLY op
+    de map); het nieuwe sleutelbestand krijgt die regel. Weigeren, en geen sleutel op schijf."""
+    def acl(isdir):
+        if isdir:
+            return xdr(ace("owner@", FULL), ace("everyone@", READ, flags=0x01 | 0x08))
+        return xdr(ace("owner@", FULL), ace("everyone@", READ, flags=INHERITED))
+    nfs4["acl"] = acl
+    sleutel = tmp_path / "secrets" / event_keys.KEY_REF
+    with pytest.raises(PermissionError, match="everyone@.*Herstel:"):
+        event_keys.ensure_key(sleutel)
+    assert not sleutel.exists()
+    assert [p.name for p in sleutel.parent.iterdir()] == []
+
+
+def test_bestaande_sleutel_blijft_bij_een_te_ruime_acl(tmp_path, nfs4):
+    sleutel = tmp_path / "secrets" / event_keys.KEY_REF
+    nfs4["acl"] = apps
+    waarde = event_keys.ensure_key(sleutel)
+    nfs4["acl"] = lambda isdir: xdr(ace("owner@", FULL), ace("everyone@", READ))
+    with pytest.raises(PermissionError, match="everyone@"):
+        event_keys.ensure_key(sleutel)
+    assert sleutel.read_bytes() == waarde  # weigeren vernietigt niets
+
+
 def test_herstelset_op_restricted_dataset_en_te_ruime_acl(tmp_path, nfs4):
     kern = tmp_path / "core" / "mediaguard.db"
     ub.herstel(ub.FIXTURES / "core-1.2.2.sql", kern)
@@ -262,12 +310,22 @@ def test_herstelset_op_restricted_dataset_en_te_ruime_acl(tmp_path, nfs4):
 
 # --- Onderbroken 1.3.0-update, daarna 1.2.2 met haar eigen opruiming --------------------------
 
-OPRUIMING_122 = {  # de oudste rij, zoals housekeeping.prune, en een afmelding
-    "jobs": "DELETE FROM jobs WHERE id=(SELECT min(id) FROM jobs)",
-    "outbox_events": "DELETE FROM outbox_events WHERE id=(SELECT min(id) FROM outbox_events)",
-    "audit_events": "DELETE FROM audit_events WHERE id=(SELECT min(id) FROM audit_events)",
-    "sessions": "DELETE FROM sessions WHERE rowid=(SELECT max(rowid) FROM sessions)",
+OUD = "2020-01-01T00:00:00+00:00"
+# De oudste rij zoals housekeeping.prune van 1.2.2 haar wist: eerst oud genoeg en afgerond.
+OPRUIMING_122 = {
+    "jobs": (f"UPDATE jobs SET status='succeeded', finished_at='{OUD}' "
+             "WHERE id=(SELECT min(id) FROM jobs)",
+             "DELETE FROM jobs WHERE id=(SELECT min(id) FROM jobs)"),
+    "outbox_events": (f"UPDATE outbox_events SET ts='{OUD}' "
+                      "WHERE id=(SELECT min(id) FROM outbox_events)",
+                      "DELETE FROM outbox_events WHERE id=(SELECT min(id) FROM outbox_events)"),
+    "audit_events": (f"UPDATE audit_events SET ts='{OUD}' "
+                     "WHERE id=(SELECT min(id) FROM audit_events)",
+                     "DELETE FROM audit_events WHERE id=(SELECT min(id) FROM audit_events)"),
+    "sessions": ("", "DELETE FROM sessions WHERE rowid=(SELECT max(rowid) FROM sessions)"),
 }
+ALLE_OUDE_EVENTS = (f"UPDATE outbox_events SET ts='{OUD}'",  # ook de nieuwste: 1.2.2-schema
+                    f"DELETE FROM outbox_events WHERE ts<='{OUD}'")
 
 
 def _met_rijen(kern: Path, tabel: str) -> None:
@@ -275,26 +333,40 @@ def _met_rijen(kern: Path, tabel: str) -> None:
         assert conn.execute(f"SELECT count(*) FROM {tabel}").fetchone()[0] >= 2  # noqa: S608
 
 
+def _sql(kern: Path, sql: str) -> None:
+    with closing(sqlite3.connect(kern)) as conn, conn:
+        conn.executescript(sql)
+    with closing(sqlite3.connect(kern)) as conn:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+
+def _nachtbackup(kern: Path, dagen: int) -> Path:
+    """Een back-up zoals 1.2.2 die 's nachts maakt, ``dagen`` na nu (negatief: ervoor)."""
+    stempel = datetime.now(UTC) + timedelta(days=dagen)
+    doel = kern.parent / "backups" / f"mediaguard-auto-{stempel:%Y%m%dT%H%M%SZ}.db"
+    doel.parent.mkdir(exist_ok=True)
+    with closing(sqlite3.connect(kern)) as bron, closing(sqlite3.connect(doel)) as kopie:
+        bron.backup(kopie)
+    return doel
+
+
 @pytest.mark.parametrize("opruiming", sorted(OPRUIMING_122))
 def test_onderbroken_130_daarna_opruiming_door_122_wordt_afgemaakt(tmp_path, installatie,
                                                                   opruiming):
     core, enc = tmp_path / "core", tmp_path / "encode/app.db"
     kern = core / "mediaguard.db"
+    klaar, wis = OPRUIMING_122[opruiming]
     if opruiming == "sessions":
-        with closing(sqlite3.connect(kern)) as conn, conn:
-            conn.execute("INSERT INTO sessions(token_hash,user_id,csrf_token,created_at,"
-                         "expires_at) "
-                         "SELECT 'proef',min(id),'proef','2026-11-28T10:00:00+00:00',"
-                         "'2026-12-28T10:00:00+00:00' FROM users")
+        _sql(kern, "INSERT INTO sessions(token_hash,user_id,csrf_token,created_at,expires_at) "
+                   "SELECT 'proef',min(id),'proef','2026-11-28T10:00:00+00:00',"
+                   "'2026-12-28T10:00:00+00:00' FROM users")
     else:
         _met_rijen(kern, opruiming)
+        _sql(kern, klaar)
     punten.onderbreek(tmp_path, "update", "voor-archief")
-    with closing(sqlite3.connect(kern)) as conn, conn:
-        conn.execute(OPRUIMING_122[opruiming])
-        conn.execute("INSERT INTO audit_events(ts, actor, action) "
-                     "VALUES ('2026-11-28T12:00:00+00:00', 'proef', 'na-terugzetten')")
-    with closing(sqlite3.connect(kern)) as conn:
-        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    _nachtbackup(kern, 1)  # 1.2.2: eerst de nachtelijke back-up, dan opruimen
+    _sql(kern, wis + "; INSERT INTO audit_events(ts, actor, action) "
+               "VALUES ('2026-11-28T12:00:00+00:00', 'proef', 'na-terugzetten')")
     voor = punten.stand(kern, enc)
     gemeten = ub.meet_db(kern)
     punten.herstart(tmp_path)
@@ -305,6 +377,66 @@ def test_onderbroken_130_daarna_opruiming_door_122_wordt_afgemaakt(tmp_path, ins
     fouten, _, _ = ub.vergelijk({"databases": {"k": gemeten}},
                                 {"databases": {"k": ub.meet_db(kern)}})
     assert fouten == []
+
+
+def test_opgeruimde_taak_bewezen_met_back_up_van_voor_de_poging(tmp_path, installatie):
+    """Taken en events hebben een kenmerk per rij: ook een oudere back-up bewijst de rij."""
+    core = tmp_path / "core"
+    kern = core / "mediaguard.db"
+    _sql(kern, OPRUIMING_122["jobs"][0])
+    _nachtbackup(kern, -1)
+    punten.onderbreek(tmp_path, "update", "voor-archief")
+    _sql(kern, OPRUIMING_122["jobs"][1])
+    punten.herstart(tmp_path)
+    assert not (core / preupdate.COMMIT_ORIGIN).exists()
+
+
+EXTRA = ("INSERT INTO jobs(job_type,status,progress,created_at) "
+         "VALUES ('proef','running',60,'2026-11-28');"
+         "INSERT INTO jobs(job_type,status,progress,created_at) "
+         "VALUES ('proef','running',10,'2026-11-28');")
+
+
+@pytest.mark.parametrize("verlies", [
+    "lopende-taak-midden",  # voortgang 60% van een lopende taak verdwijnt
+    "gebruiker-oudste",
+    "alles-behalve-nieuwste",
+    "jonge-afgeronde-taak",  # afgerond, maar jonger dan de bewaartermijn
+    "oude-audit-zonder-back-up",  # wel onder de regel, maar niet bewezen
+    "nieuwste-gebruiker",  # review R-TECH-1: weigeren met een uitweg
+])
+def test_verdwenen_rij_buiten_de_opschoonregels_van_122_wordt_geweigerd(tmp_path, installatie,
+                                                                      verlies):
+    """Review R-HARDE-EIS-1: op b376417 gingen deze verliezen als 'in orde' door."""
+    core = tmp_path / "core"
+    kern = core / "mediaguard.db"
+    _sql(kern, EXTRA + "INSERT INTO users(username,password_hash,role,created_at) SELECT "
+               "'proef2',password_hash,role,created_at FROM users LIMIT 1;"
+               + OPRUIMING_122["audit_events"][0])
+    punten.onderbreek(tmp_path, "update", "voor-archief")
+    if verlies != "oude-audit-zonder-back-up":
+        _nachtbackup(kern, 1)
+    _sql(kern, {
+        "lopende-taak-midden": "DELETE FROM jobs WHERE progress=60 AND status='running'",
+        "gebruiker-oudste": "PRAGMA foreign_keys=OFF; "
+                            "DELETE FROM users WHERE id=(SELECT min(id) FROM users)",
+        "alles-behalve-nieuwste": "DELETE FROM jobs WHERE id<(SELECT max(id) FROM jobs)",
+        "jonge-afgeronde-taak": "UPDATE jobs SET status='succeeded', finished_at=created_at "
+                                "WHERE progress=60; DELETE FROM jobs WHERE progress=60",
+        "oude-audit-zonder-back-up": OPRUIMING_122["audit_events"][1],
+        "nieuwste-gebruiker": "PRAGMA foreign_keys=OFF; "
+                              "DELETE FROM users WHERE username='proef2'",
+    }[verlies])
+    voor = punten.bestandsinhoud(tmp_path)
+    with pytest.raises(RuntimeError, match="onbewezen oorspronkelijke stand.*Herstel:.*"
+                                           "verwijder dan alleen core/update-oorsprong.json"):
+        punten.herstart(tmp_path)
+    assert punten.bestandsinhoud(tmp_path) == voor
+    assert (core / preupdate.COMMIT_ORIGIN).exists()
+    if verlies == "nieuwste-gebruiker":  # de uitweg: na controle alleen het bewijs weg
+        (core / preupdate.COMMIT_ORIGIN).unlink()
+        punten.herstart(tmp_path)
+        assert not (core / preupdate.COMMIT_ORIGIN).exists()
 
 
 @pytest.mark.parametrize("verlies", ["nieuwste-taak", "alle-events", "volgnummer"])
@@ -339,6 +471,8 @@ def test_volledige_route_restricted_mislukte_130_opruiming_en_terugweg(appdata_1
     ruimt op → 1.3.x op dezelfde dataset, zonder handmatige rechtenwijziging."""
     kern = appdata_122 / "core" / "mediaguard.db"
     fase = kern.parent / preupdate.COMMIT_ORIGIN
+    _met_rijen(kern, "outbox_events")
+    _sql(kern, OPRUIMING_122["jobs"][0] + ";" + ALLE_OUDE_EVENTS[0])
     with monkeypatch.context() as oud:  # 1.3.0 eiste 0600/0700 en weigerde de geërfde ACL
         def weiger(*_args, **_kwargs):
             raise preupdate.SetError("de toegangsrechten van de herstelset kloppen niet")
@@ -347,13 +481,16 @@ def test_volledige_route_restricted_mislukte_130_opruiming_en_terugweg(appdata_1
         with pytest.raises(RuntimeError, match="diensten en migratie zijn niet gestart"):
             aio.before_services({}, appdata_122, None, migrate_core=True)
     assert preupdate._read_proof(fase)["fase"] == "archiveren"
+    _nachtbackup(kern, 1)
     with closing(sqlite3.connect(kern)) as conn, conn:  # 1.2.2 draait weer en ruimt op
-        conn.execute(OPRUIMING_122["jobs"])
-        conn.execute(OPRUIMING_122["outbox_events"])
+        conn.execute(OPRUIMING_122["jobs"][1])
+        conn.execute(ALLE_OUDE_EVENTS[1])
         conn.execute("INSERT INTO audit_events(ts, actor, action) "
                      "VALUES ('2026-11-28T12:00:00+00:00', 'proef', 'na-terugzetten')")
     with closing(sqlite3.connect(kern)) as conn:
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    with closing(sqlite3.connect(kern)) as conn:
+        assert conn.execute("SELECT count(*) FROM outbox_events").fetchone() == (0,)
     voor = ub.meet_db(kern)
     env: dict[str, str] = {}
     regels = aio.before_services(env, appdata_122, None, migrate_core=True)
