@@ -156,8 +156,8 @@ def test_afschermende_acl_wordt_aanvaard(acl):
 @pytest.mark.parametrize("regel", [
     ace(4242, READ, flags=INHERIT | 0x08),
     ace("everyone@", READ, flags=0x01 | 0x08),
-    ace(1001, FULL, flags=0x08),
-], ids=["gebruiker-4242", "everyone-file-inherit", "gebruiker-1001-full"])
+    ace(4243, FULL, flags=0x08),
+], ids=["gebruiker-4242", "everyone-file-inherit", "gebruiker-4243-full"])
 def test_alleen_overerven_geldt_op_een_map_niet_op_een_bestand(regel):
     """Review R-VEILIG-2: ZFS slaat INHERIT_ONLY alleen bij mappen over."""
     acl = xdr(ace("owner@", FULL), ace("everyone@", READ, deny=True), regel)
