@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.3.2 (hotfix)
+
+Rondt de onderbroken update van 1.3.0 ook af als 1.2.2 daarna zelf rijen heeft opgeruimd.
+1.3.1 bleef in dat geval elke 30 s hangen op "Schemavoorcontrole mislukt: … onbewezen
+oorspronkelijke stand". 1.3.2 aanvaardt alleen verdwenen rijen die onder een
+opschoonregel van 1.2.2 vallen (huishouding, bibliotheeksync, oude optimalisatieplannen)
+en in een back-up of herstelset staan. Lopende taken, voortgang, kijkgeschiedenis en
+gebruikers vallen daar nooit onder. Elke andere verdwenen rij weigert de update met de
+tabel, de oorzaak en een herstelstap; de gegevens blijven dan ongewijzigd.
+
+Op datasets met de preset **Apps** leest 1.3.2 de NFSv4-ACL als chmod niet lukt, en
+aanvaardt die alleen als ze niemand anders dan de app-gebruiker, root of
+builtin_administrators toegang geeft. Een geweigerde sleutel wordt niet meer geschreven.
+Het schema is gelijk aan dat van 1.3.1. Bijwerken: [updatedraaiboek](deploy/truenas/BIJWERKEN.md).
+
 ## 1.3.1 (hotfix)
 
 Herstelt de update vanaf 1.2.2 op TrueNAS-datasets met de preset **Apps**. Daar gaf
