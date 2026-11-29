@@ -338,7 +338,7 @@ jobs:
     name: web (node 22, lint, typecheck, build, e2e)
     if: github.event_name != 'schedule' && format('{0}', inputs.dagproeven) != 'false'
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: https://code.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - name: Werkkopie voor deze job

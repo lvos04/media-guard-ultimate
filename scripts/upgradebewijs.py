@@ -976,6 +976,7 @@ print(json.dumps(controleer_bestanden(Path("/mnt"), sys.argv[1])))
         deadline = time.monotonic() + self.a.timeout
         waargenomen = None
         staat = "onbekend"
+        ontbrekend = 0
         while time.monotonic() < deadline:
             staat = _docker("inspect", "-f", "{{.State.Status}} {{.State.Health.Status}} "
                             "{{.RestartCount}}", self.naam)
@@ -992,33 +993,39 @@ print(json.dumps(controleer_bestanden(Path("/mnt"), sys.argv[1])))
                                   "except urllib.error.HTTPError as exc:\n"
                                   "    r = exc\n"
                                   "print(json.dumps([r.code, json.load(r)]))", check=False,
-                                  timeout=10)
+                                  # Op een drukke CI-buildengine duurt docker exec soms ruim 10 s.
+                                  # Met 20 s plus 5 s pauze valt nog elke bewakingsronde (30 s)
+                                  # een meting.
+                                  timeout=20)
                 except subprocess.TimeoutExpired:
-                    # Een ontbrekende meting telt niet mee voor de drie bewakingsrondes.
-                    # Begin de waarneming opnieuw binnen dezelfde totale tijdslimiet.
-                    waargenomen = None
                     uit = ""
-                if uit:
-                    code, body = json.loads(uit)
-                    if code == http_code:
-                        now = time.monotonic()
-                        if waargenomen is None:
-                            waargenomen = now
-                        if now - waargenomen >= bewaking_s:
-                            if bewaking_s and any(
-                                "herstart" in line.casefold()
-                                for line in self.logs(volledig=True).splitlines()
-                            ):
-                                raise RuntimeError(f"schemaproef {schema}: herstartregels gevonden")
-                            self.stop()
-                            return health, body, int(restarts)
-                        time.sleep(5)
-                        continue
+                if not uit:
+                    # Een ontbrekende meting telt niet mee voor de drie bewakingsrondes. Meet
+                    # opnieuw en begin de waarneming opnieuw binnen dezelfde totale tijdslimiet.
+                    ontbrekend += 1
+                    waargenomen = None
+                    time.sleep(2)
+                    continue
+                code, body = json.loads(uit)
+                if code == http_code:
+                    now = time.monotonic()
+                    if waargenomen is None:
+                        waargenomen = now
+                    if now - waargenomen >= bewaking_s:
+                        if bewaking_s and any(
+                            "herstart" in line.casefold()
+                            for line in self.logs(volledig=True).splitlines()
+                        ):
+                            raise RuntimeError(f"schemaproef {schema}: herstartregels gevonden")
+                        self.stop()
+                        return health, body, int(restarts)
+                    time.sleep(5)
+                    continue
             if waargenomen is not None:
                 break
             time.sleep(2)
         raise RuntimeError(f"schemaproef {schema}: verwachte toestand {verwacht} ontbreekt "
-                           f"({staat})\n{self.logs()}")
+                           f"({staat}); {ontbrekend} ontbrekende dockermetingen\n{self.logs()}")
 
     def schema_proeven(self) -> tuple[list[str], str]:
         fouten: list[str] = []
