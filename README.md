@@ -9,7 +9,7 @@ ondertitels) en je bibliotheek veilig naar AV1 omzet met behoud van HDR10, HDR10
 Dolby Vision. Alles bedien je vanuit de web-UI; je hoeft Sonarr/Radarr zelf niet meer te
 openen.
 
-> **Hotfix 1.3.1.** Herstelt de update vanaf 1.2.2 op datasets met de preset Apps. Voor een bestaande installatie staan de keuze van de image, opslag en terugweg in [Een bestaande MediaGuard bijwerken](deploy/truenas/BIJWERKEN.md).
+> **Hotfix 1.3.2.** Rondt de onderbroken 1.3.0-update ook af nadat 1.2.2 zelf heeft opgeruimd, en aanvaardt een afschermende NFSv4-ACL op datasets met de preset Apps. Voor een bestaande installatie staan de keuze van de image, opslag en terugweg in [Een bestaande MediaGuard bijwerken](deploy/truenas/BIJWERKEN.md).
 
 > **Eerdere release 1.2.2** — gebouwd en getest in containers (zie [Testresultaten](#8-testen)) én in zes
 > testrondes op een echte TrueNAS SCALE-installatie met Intel Arc A310, Emby en Sonarr/Radarr
