@@ -1,0 +1,2010 @@
+{
+ "app": "sonarr",
+ "migration": 217,
+ "quality_sizes": {
+  "0": [
+   1,
+   199.9,
+   95
+  ],
+  "1": [
+   2,
+   100,
+   95
+  ],
+  "10": [
+   4,
+   null,
+   95
+  ],
+  "12": [
+   2,
+   100,
+   95
+  ],
+  "13": [
+   2,
+   100,
+   95
+  ],
+  "14": [
+   3,
+   130,
+   95
+  ],
+  "15": [
+   4,
+   130,
+   95
+  ],
+  "16": [
+   35,
+   199.9,
+   95
+  ],
+  "17": [
+   35,
+   null,
+   95
+  ],
+  "18": [
+   35,
+   null,
+   95
+  ],
+  "19": [
+   35,
+   null,
+   95
+  ],
+  "2": [
+   2,
+   100,
+   95
+  ],
+  "20": [
+   35,
+   null,
+   95
+  ],
+  "21": [
+   35,
+   null,
+   95
+  ],
+  "22": [
+   2,
+   100,
+   95
+  ],
+  "3": [
+   4,
+   130,
+   95
+  ],
+  "4": [
+   3,
+   125,
+   95
+  ],
+  "5": [
+   3,
+   130,
+   95
+  ],
+  "6": [
+   4,
+   130,
+   95
+  ],
+  "7": [
+   4,
+   155,
+   95
+  ],
+  "8": [
+   2,
+   100,
+   95
+  ],
+  "9": [
+   4,
+   125,
+   95
+  ]
+ },
+ "tables": {
+  "AutoTagging": {
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Name": [
+    "TEXT",
+    1,
+    null
+   ],
+   "RemoveTagsAutomatically": [
+    "INTEGER",
+    1,
+    "0"
+   ],
+   "Specifications": [
+    "TEXT",
+    1,
+    "'[]'"
+   ],
+   "Tags": [
+    "TEXT",
+    1,
+    "'[]'"
+   ]
+  },
+  "Blocklist": {
+   "Date": [
+    "DATETIME",
+    1,
+    null
+   ],
+   "EpisodeIds": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Indexer": [
+    "TEXT",
+    0,
+    null
+   ],
+   "IndexerFlags": [
+    "INTEGER",
+    1,
+    "0"
+   ],
+   "Languages": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Message": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Protocol": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "PublishedDate": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "Quality": [
+    "TEXT",
+    1,
+    null
+   ],
+   "ReleaseType": [
+    "INTEGER",
+    1,
+    "0"
+   ],
+   "SeriesId": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Size": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "SourceTitle": [
+    "TEXT",
+    1,
+    null
+   ],
+   "TorrentInfoHash": [
+    "TEXT",
+    0,
+    null
+   ]
+  },
+  "Commands": {
+   "Body": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Duration": [
+    "TEXT",
+    0,
+    null
+   ],
+   "EndedAt": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "Exception": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Name": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Priority": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "QueuedAt": [
+    "DATETIME",
+    1,
+    null
+   ],
+   "Result": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "StartedAt": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "Status": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Trigger": [
+    "INTEGER",
+    1,
+    null
+   ]
+  },
+  "Config": {
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Key": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Value": [
+    "TEXT",
+    1,
+    null
+   ]
+  },
+  "CustomFilters": {
+   "Filters": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Label": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Type": [
+    "TEXT",
+    1,
+    null
+   ]
+  },
+  "CustomFormats": {
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "IncludeCustomFormatWhenRenaming": [
+    "INTEGER",
+    1,
+    "0"
+   ],
+   "Name": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Specifications": [
+    "TEXT",
+    1,
+    "'[]'"
+   ]
+  },
+  "DelayProfiles": {
+   "BypassIfAboveCustomFormatScore": [
+    "INTEGER",
+    1,
+    "0"
+   ],
+   "BypassIfHighestQuality": [
+    "INTEGER",
+    1,
+    "0"
+   ],
+   "EnableTorrent": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "EnableUsenet": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "MinimumCustomFormatScore": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "Order": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "PreferredProtocol": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Tags": [
+    "TEXT",
+    1,
+    null
+   ],
+   "TorrentDelay": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "UsenetDelay": [
+    "INTEGER",
+    1,
+    null
+   ]
+  },
+  "DownloadClientStatus": {
+   "DisabledTill": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "EscalationLevel": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "InitialFailure": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "MostRecentFailure": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "ProviderId": [
+    "INTEGER",
+    1,
+    null
+   ]
+  },
+  "DownloadClients": {
+   "ConfigContract": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Enable": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Implementation": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Name": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Priority": [
+    "INTEGER",
+    1,
+    "1"
+   ],
+   "RemoveCompletedDownloads": [
+    "INTEGER",
+    1,
+    "1"
+   ],
+   "RemoveFailedDownloads": [
+    "INTEGER",
+    1,
+    "1"
+   ],
+   "Settings": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Tags": [
+    "TEXT",
+    0,
+    null
+   ]
+  },
+  "DownloadHistory": {
+   "Data": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Date": [
+    "DATETIME",
+    1,
+    null
+   ],
+   "DownloadClientId": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "DownloadId": [
+    "TEXT",
+    1,
+    null
+   ],
+   "EventType": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "IndexerId": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "Protocol": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "Release": [
+    "TEXT",
+    0,
+    null
+   ],
+   "SeriesId": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "SourceTitle": [
+    "TEXT",
+    1,
+    null
+   ]
+  },
+  "EpisodeFiles": {
+   "DateAdded": [
+    "DATETIME",
+    1,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "IndexerFlags": [
+    "INTEGER",
+    1,
+    "0"
+   ],
+   "Languages": [
+    "TEXT",
+    1,
+    null
+   ],
+   "MediaInfo": [
+    "TEXT",
+    0,
+    null
+   ],
+   "OriginalFilePath": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Quality": [
+    "TEXT",
+    1,
+    null
+   ],
+   "RelativePath": [
+    "TEXT",
+    0,
+    null
+   ],
+   "ReleaseGroup": [
+    "TEXT",
+    0,
+    null
+   ],
+   "ReleaseHash": [
+    "TEXT",
+    0,
+    null
+   ],
+   "ReleaseType": [
+    "INTEGER",
+    1,
+    "0"
+   ],
+   "SceneName": [
+    "TEXT",
+    0,
+    null
+   ],
+   "SeasonNumber": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "SeriesId": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Size": [
+    "INTEGER",
+    1,
+    null
+   ]
+  },
+  "Episodes": {
+   "AbsoluteEpisodeNumber": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "AirDate": [
+    "TEXT",
+    0,
+    null
+   ],
+   "AirDateUtc": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "AiredAfterSeasonNumber": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "AiredBeforeEpisodeNumber": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "AiredBeforeSeasonNumber": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "EpisodeFileId": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "EpisodeNumber": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "FinaleType": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Images": [
+    "TEXT",
+    0,
+    null
+   ],
+   "LastSearchTime": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "Monitored": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "Overview": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Ratings": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Runtime": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "SceneAbsoluteEpisodeNumber": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "SceneEpisodeNumber": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "SceneSeasonNumber": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "SeasonNumber": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "SeriesId": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Title": [
+    "TEXT",
+    0,
+    null
+   ],
+   "TvdbId": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "UnverifiedSceneNumbering": [
+    "INTEGER",
+    1,
+    null
+   ]
+  },
+  "ExtraFiles": {
+   "Added": [
+    "DATETIME",
+    1,
+    null
+   ],
+   "EpisodeFileId": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Extension": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "LastUpdated": [
+    "DATETIME",
+    1,
+    null
+   ],
+   "RelativePath": [
+    "TEXT",
+    1,
+    null
+   ],
+   "SeasonNumber": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "SeriesId": [
+    "INTEGER",
+    1,
+    null
+   ]
+  },
+  "History": {
+   "Data": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Date": [
+    "DATETIME",
+    1,
+    null
+   ],
+   "DownloadId": [
+    "TEXT",
+    0,
+    null
+   ],
+   "EpisodeId": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "EventType": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Languages": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Quality": [
+    "TEXT",
+    1,
+    null
+   ],
+   "SeriesId": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "SourceTitle": [
+    "TEXT",
+    1,
+    null
+   ]
+  },
+  "ImportListExclusions": {
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Title": [
+    "TEXT",
+    1,
+    null
+   ],
+   "TvdbId": [
+    "INTEGER",
+    1,
+    null
+   ]
+  },
+  "ImportListItems": {
+   "AniListId": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "ImdbId": [
+    "TEXT",
+    0,
+    null
+   ],
+   "ImportListId": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "MalId": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "ReleaseDate": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "Title": [
+    "TEXT",
+    1,
+    null
+   ],
+   "TmdbId": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "TvdbId": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Year": [
+    "INTEGER",
+    0,
+    null
+   ]
+  },
+  "ImportListStatus": {
+   "DisabledTill": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "EscalationLevel": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "HasRemovedItemSinceLastClean": [
+    "INTEGER",
+    1,
+    "0"
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "InitialFailure": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "LastInfoSync": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "MostRecentFailure": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "ProviderId": [
+    "INTEGER",
+    1,
+    null
+   ]
+  },
+  "ImportLists": {
+   "ConfigContract": [
+    "TEXT",
+    0,
+    null
+   ],
+   "EnableAutomaticAdd": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Implementation": [
+    "TEXT",
+    1,
+    null
+   ],
+   "MonitorNewItems": [
+    "INTEGER",
+    1,
+    "0"
+   ],
+   "Name": [
+    "TEXT",
+    1,
+    null
+   ],
+   "QualityProfileId": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "RootFolderPath": [
+    "TEXT",
+    1,
+    null
+   ],
+   "SearchForMissingEpisodes": [
+    "INTEGER",
+    1,
+    "1"
+   ],
+   "SeasonFolder": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "SeriesType": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Settings": [
+    "TEXT",
+    0,
+    null
+   ],
+   "ShouldMonitor": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Tags": [
+    "TEXT",
+    0,
+    null
+   ]
+  },
+  "IndexerStatus": {
+   "DisabledTill": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "EscalationLevel": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "InitialFailure": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "LastRssSyncReleaseInfo": [
+    "TEXT",
+    0,
+    null
+   ],
+   "MostRecentFailure": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "ProviderId": [
+    "INTEGER",
+    1,
+    null
+   ]
+  },
+  "Indexers": {
+   "ConfigContract": [
+    "TEXT",
+    0,
+    null
+   ],
+   "DownloadClientId": [
+    "INTEGER",
+    1,
+    "0"
+   ],
+   "EnableAutomaticSearch": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "EnableInteractiveSearch": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "EnableRss": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Implementation": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Name": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Priority": [
+    "INTEGER",
+    1,
+    "25"
+   ],
+   "SeasonSearchMaximumSingleEpisodeAge": [
+    "INTEGER",
+    1,
+    "0"
+   ],
+   "Settings": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Tags": [
+    "TEXT",
+    0,
+    null
+   ]
+  },
+  "Metadata": {
+   "ConfigContract": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Enable": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Implementation": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Name": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Settings": [
+    "TEXT",
+    1,
+    null
+   ]
+  },
+  "MetadataFiles": {
+   "Added": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "Consumer": [
+    "TEXT",
+    1,
+    null
+   ],
+   "EpisodeFileId": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "Extension": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Hash": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "LastUpdated": [
+    "DATETIME",
+    1,
+    null
+   ],
+   "RelativePath": [
+    "TEXT",
+    1,
+    null
+   ],
+   "SeasonNumber": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "SeriesId": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Type": [
+    "INTEGER",
+    1,
+    null
+   ]
+  },
+  "NamingConfig": {
+   "AnimeEpisodeFormat": [
+    "TEXT",
+    0,
+    null
+   ],
+   "ColonReplacementFormat": [
+    "INTEGER",
+    1,
+    "4"
+   ],
+   "CustomColonReplacementFormat": [
+    "TEXT",
+    1,
+    "''"
+   ],
+   "DailyEpisodeFormat": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "MultiEpisodeStyle": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "RenameEpisodes": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "ReplaceIllegalCharacters": [
+    "INTEGER",
+    1,
+    "1"
+   ],
+   "SeasonFolderFormat": [
+    "TEXT",
+    0,
+    null
+   ],
+   "SeriesFolderFormat": [
+    "TEXT",
+    0,
+    null
+   ],
+   "SpecialsFolderFormat": [
+    "TEXT",
+    0,
+    null
+   ],
+   "StandardEpisodeFormat": [
+    "TEXT",
+    0,
+    null
+   ]
+  },
+  "NotificationStatus": {
+   "DisabledTill": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "EscalationLevel": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "InitialFailure": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "MostRecentFailure": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "ProviderId": [
+    "INTEGER",
+    1,
+    null
+   ]
+  },
+  "Notifications": {
+   "ConfigContract": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Implementation": [
+    "TEXT",
+    1,
+    null
+   ],
+   "IncludeHealthWarnings": [
+    "INTEGER",
+    1,
+    "0"
+   ],
+   "Name": [
+    "TEXT",
+    1,
+    null
+   ],
+   "OnApplicationUpdate": [
+    "INTEGER",
+    1,
+    "0"
+   ],
+   "OnDownload": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "OnEpisodeFileDelete": [
+    "INTEGER",
+    1,
+    "0"
+   ],
+   "OnEpisodeFileDeleteForUpgrade": [
+    "INTEGER",
+    1,
+    "1"
+   ],
+   "OnGrab": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "OnHealthIssue": [
+    "INTEGER",
+    1,
+    "0"
+   ],
+   "OnHealthRestored": [
+    "INTEGER",
+    1,
+    "0"
+   ],
+   "OnImportComplete": [
+    "INTEGER",
+    1,
+    "0"
+   ],
+   "OnManualInteractionRequired": [
+    "INTEGER",
+    1,
+    "0"
+   ],
+   "OnRename": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "OnSeriesAdd": [
+    "INTEGER",
+    1,
+    "0"
+   ],
+   "OnSeriesDelete": [
+    "INTEGER",
+    1,
+    "0"
+   ],
+   "OnUpgrade": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "Settings": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Tags": [
+    "TEXT",
+    0,
+    null
+   ]
+  },
+  "PendingReleases": {
+   "Added": [
+    "DATETIME",
+    1,
+    null
+   ],
+   "AdditionalInfo": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "ParsedEpisodeInfo": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Reason": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Release": [
+    "TEXT",
+    1,
+    null
+   ],
+   "SeriesId": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Title": [
+    "TEXT",
+    1,
+    null
+   ]
+  },
+  "QualityDefinitions": {
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "MaxSize": [
+    "NUMERIC",
+    0,
+    null
+   ],
+   "MinSize": [
+    "NUMERIC",
+    0,
+    null
+   ],
+   "PreferredSize": [
+    "NUMERIC",
+    0,
+    null
+   ],
+   "Quality": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Title": [
+    "TEXT",
+    1,
+    null
+   ]
+  },
+  "QualityProfiles": {
+   "Cutoff": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "CutoffFormatScore": [
+    "INTEGER",
+    1,
+    "0"
+   ],
+   "FormatItems": [
+    "TEXT",
+    1,
+    "'[]'"
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Items": [
+    "TEXT",
+    1,
+    null
+   ],
+   "MinFormatScore": [
+    "INTEGER",
+    1,
+    "0"
+   ],
+   "MinUpgradeFormatScore": [
+    "INTEGER",
+    1,
+    "1"
+   ],
+   "Name": [
+    "TEXT",
+    1,
+    null
+   ],
+   "UpgradeAllowed": [
+    "INTEGER",
+    0,
+    null
+   ]
+  },
+  "ReleaseProfiles": {
+   "Enabled": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Ignored": [
+    "TEXT",
+    0,
+    null
+   ],
+   "IndexerId": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Name": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Required": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Tags": [
+    "TEXT",
+    1,
+    null
+   ]
+  },
+  "RemotePathMappings": {
+   "Host": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "LocalPath": [
+    "TEXT",
+    1,
+    null
+   ],
+   "RemotePath": [
+    "TEXT",
+    1,
+    null
+   ]
+  },
+  "RootFolders": {
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Path": [
+    "TEXT",
+    1,
+    null
+   ]
+  },
+  "SceneMappings": {
+   "Comment": [
+    "TEXT",
+    0,
+    null
+   ],
+   "FilterRegex": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "ParseTerm": [
+    "TEXT",
+    1,
+    null
+   ],
+   "SceneOrigin": [
+    "TEXT",
+    0,
+    null
+   ],
+   "SceneSeasonNumber": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "SearchMode": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "SearchTerm": [
+    "TEXT",
+    1,
+    null
+   ],
+   "SeasonNumber": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "Title": [
+    "TEXT",
+    0,
+    null
+   ],
+   "TvdbId": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Type": [
+    "TEXT",
+    0,
+    null
+   ]
+  },
+  "ScheduledTasks": {
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Interval": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "LastExecution": [
+    "DATETIME",
+    1,
+    null
+   ],
+   "LastStartTime": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "TypeName": [
+    "TEXT",
+    1,
+    null
+   ]
+  },
+  "Series": {
+   "Actors": [
+    "TEXT",
+    0,
+    null
+   ],
+   "AddOptions": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Added": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "AirTime": [
+    "TEXT",
+    0,
+    null
+   ],
+   "AniListIds": [
+    "TEXT",
+    1,
+    "'[]'"
+   ],
+   "Certification": [
+    "TEXT",
+    0,
+    null
+   ],
+   "CleanTitle": [
+    "TEXT",
+    1,
+    null
+   ],
+   "FirstAired": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "Genres": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Images": [
+    "TEXT",
+    1,
+    null
+   ],
+   "ImdbId": [
+    "TEXT",
+    0,
+    null
+   ],
+   "LastAired": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "LastDiskSync": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "LastInfoSync": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "MalIds": [
+    "TEXT",
+    1,
+    "'[]'"
+   ],
+   "MonitorNewItems": [
+    "INTEGER",
+    1,
+    "0"
+   ],
+   "Monitored": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Network": [
+    "TEXT",
+    0,
+    null
+   ],
+   "NextAiring": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "OriginalLanguage": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Overview": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Path": [
+    "TEXT",
+    1,
+    null
+   ],
+   "QualityProfileId": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "Ratings": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Runtime": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "SeasonFolder": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Seasons": [
+    "TEXT",
+    0,
+    null
+   ],
+   "SeriesType": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "SortTitle": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Status": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Tags": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Title": [
+    "TEXT",
+    1,
+    null
+   ],
+   "TitleSlug": [
+    "TEXT",
+    0,
+    null
+   ],
+   "TmdbId": [
+    "INTEGER",
+    1,
+    "0"
+   ],
+   "TvMazeId": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "TvRageId": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "TvdbId": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "UseSceneNumbering": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Year": [
+    "INTEGER",
+    0,
+    null
+   ]
+  },
+  "SubtitleFiles": {
+   "Added": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "Copy": [
+    "INTEGER",
+    1,
+    "0"
+   ],
+   "EpisodeFileId": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Extension": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Language": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "LanguageTags": [
+    "TEXT",
+    0,
+    null
+   ],
+   "LastUpdated": [
+    "DATETIME",
+    1,
+    null
+   ],
+   "RelativePath": [
+    "TEXT",
+    1,
+    null
+   ],
+   "SeasonNumber": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "SeriesId": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Title": [
+    "TEXT",
+    0,
+    null
+   ]
+  },
+  "Tags": {
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Label": [
+    "TEXT",
+    1,
+    null
+   ]
+  },
+  "Users": {
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Identifier": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Iterations": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "Password": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Salt": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Username": [
+    "TEXT",
+    1,
+    null
+   ]
+  },
+  "VersionInfo": {
+   "AppliedOn": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "Description": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Version": [
+    "INTEGER",
+    1,
+    null
+   ]
+  }
+ },
+ "version": "4.0.20.3014"
+}

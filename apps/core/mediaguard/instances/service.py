@@ -6,7 +6,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 import secrets
+import sqlite3
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from mediaguard import taskwatch
@@ -86,6 +89,9 @@ async def check_instance(ctx: AppContext, instance_id: str, *, notify: bool = Tr
                 error = summarize(errors)
             else:
                 status, error = "healthy", None
+    problem = await asyncio.to_thread(bundled_problem, ctx, instance_id, inst.app)
+    if problem and status != "offline":
+        status, error = "degraded", f"{error}; {problem}" if status == "degraded" else problem
     previous = set_status(ctx, instance_id, status, error=error, version=version,
                           app_name=app_name, api_key_valid=api_key_valid, health=health)
     result.update(ok=status == "healthy", status=status, previous_status=previous,
@@ -98,6 +104,27 @@ async def check_instance(ctx: AppContext, instance_id: str, *, notify: bool = Tr
         _alert(ctx, inst.name, instance_id, status, previous, error,
                key_invalid=api_key_valid is False)
     return result
+
+
+def bundled_problem(ctx: AppContext, instance_id: str, app: str) -> str | None:
+    """Alleen voor een gebundelde fork (AIO): een herstartlus of een databaseschema dat niet
+    bij de meegeleverde binary past. Sonarr zelf blijft dan draaien en meldt niets."""
+    from mediaguard.arr import dbschema
+    from mediaguard.maintenance.status import supervisor_state
+
+    st = supervisor_state(ctx)
+    if instance_id not in st["services"]:
+        return None
+    for w in st["warnings"]:
+        if w["service"] == instance_id:
+            return (f"{w['label_nl']} herstart steeds opnieuw ({w['restarts_24h']}× in 24 "
+                    f"uur). {w['explanation_nl']}")
+    config = Path(os.environ.get("MG_AIO_CONFIG") or ctx.settings.data_dir.parent)
+    try:
+        plan = dbschema.check(config / instance_id / f"{app}.db", app)
+    except (OSError, sqlite3.Error, ValueError):
+        return None  # niet leesbaar is geen bewijs van een schemafout
+    return dbschema.problem_text(app, plan) if plan else None
 
 
 def _alert(ctx: AppContext, name: str, instance_id: str, status: str, previous: str,

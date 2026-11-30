@@ -1227,6 +1227,11 @@ def _run_services(env: dict[str, str], config: Path, stop: threading.Event,
             return 0
         for line in lines:
             print(f"[mediaguard] {line}", flush=True)
+        # de forks draaien nog niet: alleen nu mag hun database worden hersteld
+        from mediaguard.arr import dbschema
+
+        for line in dbschema.repair_bundled(config, FORKS):
+            print(f"[mediaguard] {line}", flush=True)
     if fallback is not None:
         fallback.close()
     recovering = bool(env.get(schema.AIO_RECOVERY_ENV))
