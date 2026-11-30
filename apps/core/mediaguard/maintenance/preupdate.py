@@ -223,8 +223,8 @@ def _secure_tree(root: Path, owner: tuple[int, int] | None, *, restrict: bool) -
                 except OSError as exc:
                     # aclmode=restricted weigert chmod; een afschermende NFSv4-ACL volstaat.
                     if not _private_acl(fd, os.fstat(fd), owner, rel):
-                        err = nfs4_acl.refusal(fd, os.fstat(fd), f"chmod {mode:04o} voor de "
-                                               f"herstelset mislukte ({exc.strerror})",
+                        err = nfs4_acl.refusal(fd, os.fstat(fd), f"verwacht {mode:04o}, maar chmod "
+                                               f"mislukte ({exc.strerror})",
                                                exc.errno or errno.EPERM)
                         raise SetError(f"de toegangsrechten van de herstelset konden niet "
                                        f"worden gezet: {err}") from err
@@ -365,7 +365,8 @@ def _check_archive_access(path: Path, owner: tuple[int, int] | None = None) -> N
         if ((info.st_uid, info.st_gid) != expected
                 or (stat.S_IMODE(info.st_mode) != mode and not acl)
                 or (mode == 0o600 and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1))):
-            err = nfs4_acl.refusal(entry, info, f"verwacht {mode:04o} "
+            err = nfs4_acl.refusal(entry, info, f"{rel} heeft {stat.S_IMODE(info.st_mode):04o} "
+                                   f"{info.st_uid}:{info.st_gid}, verwacht {mode:04o} "
                                    f"{expected[0]}:{expected[1]}")
             raise SetError("de eigenaar of toegangsrechten van de herstelset kloppen niet: "
                            f"{err}") from err
