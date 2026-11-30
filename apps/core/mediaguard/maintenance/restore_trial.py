@@ -50,10 +50,11 @@ def copy_cursor_key(core: Path, target: Path) -> None:
     target.write_bytes(data)
     try:
         target.chmod(0o600)
-    except PermissionError:
+    except PermissionError as exc:
         # aclmode=restricted: alleen een afschermende NFSv4-ACL maakt de kopie aanvaardbaar.
         if not nfs4_acl.check(target, target.lstat(), (os.geteuid(), os.getegid())):
-            raise
+            raise nfs4_acl.refusal(target, target.lstat(), f"chmod 0600 mislukte "
+                                   f"({exc.strerror})", exc.errno or errno.EPERM) from exc
 
 
 @contextmanager

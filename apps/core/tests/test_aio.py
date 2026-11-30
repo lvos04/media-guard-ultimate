@@ -279,11 +279,11 @@ def test_bewaker_wordt_ongezond_bij_schemawijziging_tijdens_bedrijf(tmp_path):
     body = json.dumps({"reason_code": "schema_nieuwer"}).encode()
     with patch("urllib.request.urlopen", side_effect=urllib.error.HTTPError(
         specs[-1].health, 503, "herstelweergave", {}, BytesIO(body),
-    )), patch.object(sup, "_terminate") as stop:
+    )), patch.object(sup, "_stop_writers") as stop:
         sup.write_state()
     assert sup.schema_recovery
     assert {s.name for s in sup.specs} == {"core", "web", "hookguard"}
-    assert stop.call_count == len(specs) - 3
+    assert stop.call_count == 1 and len(stop.call_args.args[0]) == len(specs) - 3
     assert state.read_text() == "voor de schemaverandering"
     assert health.read_text() == "fail schema_nieuwer\n"
 
@@ -665,3 +665,26 @@ def test_webbewaker_weigert_de_kerngeheimen_bij_rootstart(tmp_path, monkeypatch)
     monkeypatch.setattr(aio, "WebLauncher", probeer_web)
     assert aio._run(env, config) == 1
     assert codes == [0]
+
+
+def test_forks_stoppen_bij_schemaherstel_netjes_en_pas_daarna_hard(tmp_path):
+    """Onderzoek Sonarr (HERSTEL3): SIGKILL zonder wachttijd liet de fork-database half
+    achter. Eerst SIGTERM (de fork sluit zijn database), pas na de wachttijd SIGKILL."""
+    netjes = tmp_path / "netjes"
+    code = ("import signal,sys,time\n"
+            "def stop(*_):\n    open(sys.argv[1], 'w').write('dicht'); sys.exit(0)\n"
+            "signal.signal(signal.SIGTERM, stop)\nprint('ok', flush=True)\ntime.sleep(60)\n")
+    koppig = "import signal,time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n" \
+             "print('ok', flush=True)\ntime.sleep(60)\n"
+    procs = [subprocess.Popen([sys.executable, "-c", c, str(netjes)], stdout=subprocess.PIPE,
+                      start_new_session=True) for c in (code, koppig)]
+    for proc in procs:
+        assert proc.stdout.readline() == b"ok\n"
+    started = time.monotonic()
+    aio.Supervisor._stop_writers(procs, grace=1.0)
+    for proc in procs:
+        proc.wait(5)
+        proc.stdout.close()
+    assert netjes.read_text() == "dicht" and procs[0].returncode == 0
+    assert procs[1].returncode == -signal.SIGKILL
+    assert time.monotonic() - started < 5

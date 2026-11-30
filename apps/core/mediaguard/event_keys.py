@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import hashlib
 import os
@@ -52,10 +53,9 @@ def _permissions(fd: int, mode: int, owner: tuple[int, int], *, repair: bool) ->
         except OSError as exc:
             if acl:
                 return  # aclmode=restricted: de afschermende ACL is al bewezen
-            raise PermissionError(f"de toegangsrechten van de geheime opslag konden niet "
-                                  f"worden hersteld ({found}, verwacht {wanted}): "
-                                  f"{exc.strerror}. Herstel: chmod {mode:o} met eigenaar "
-                                  f"{owner[0]}:{owner[1]}, of {nfs4_acl.FIX}") from exc
+            raise nfs4_acl.refusal(fd, info, f"de toegangsrechten van de geheime opslag "
+                                             f"konden niet worden hersteld naar {wanted} "
+                                             f"({exc.strerror})", exc.errno or errno.EPERM) from exc
 
 
 @contextmanager

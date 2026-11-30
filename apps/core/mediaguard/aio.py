@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import errno
 import json
 import os
 import re
@@ -43,6 +44,8 @@ ENCODER_PORT = 38000
 # hookwacht tussen de forks en core: houdt de noodstop vast terwijl core herstart
 HOOKGUARD_PORT = 38102
 RECOVERY_SERVICES = frozenset({"core", "web", "hookguard"})
+# Sonarr/Radarr sluiten bij SIGTERM hun database; daarna pas SIGKILL
+FORK_STOP_GRACE = 15.0
 # de web-server draait als eigen gebruiker zonder toegang tot /config (sleutels, database)
 # en zonder de groepen van de app-gebruiker; standaard 'nobody'
 WEB_UID = 65534
@@ -733,14 +736,25 @@ class Supervisor:
                 self.specs = [s for s in previous if s.name in RECOVERY_SERVICES]
                 for reader in self.specs:
                     reader.env[schema.AIO_RECOVERY_ENV] = "1"
-                for writer in previous:
-                    if (writer.name not in RECOVERY_SERVICES and writer.proc is not None
-                            and writer.proc.poll() is None):
-                        # De forks hebben geen schemabewaking en schrijven bij een nette stop.
-                        grace = 0.0 if writer.name.startswith(("sonarr-", "radarr-")) else 2.0
-                        self._terminate(writer.proc, grace=grace)
+                self._stop_writers([w.proc for w in previous
+                                    if w.name not in RECOVERY_SERVICES and w.proc is not None
+                                    and w.proc.poll() is None])
                 self.log(schema.MESSAGE)
                 break
+
+    @staticmethod
+    def _stop_writers(procs: list, grace: float = FORK_STOP_GRACE) -> None:
+        """Alle schrijvers tegelijk SIGTERM, dan samen wachten en pas daarna SIGKILL. De forks
+        sluiten zo hun eigen SQLite-database netjes (SIGKILL liet Sonarr half achter)."""
+        for proc in procs:
+            _signal_group(proc, signal.SIGCONT)
+            _signal_group(proc, signal.SIGTERM)
+        deadline = time.monotonic() + grace
+        for proc in procs:
+            try:
+                proc.wait(max(0.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                _signal_group(proc, signal.SIGKILL)
 
     def check_health(self, now: float | None = None) -> list[str]:
         """Eén controleronde. Een dienst die ``max_fails`` keer achter elkaar niet antwoordt
@@ -1055,9 +1069,10 @@ def problem_page(warnings: list[str]) -> bytes:
         "<meta http-equiv=refresh content=15><title>MediaGuard start niet</title>"
         "<body style='font-family:system-ui;max-width:42rem;margin:2rem auto;padding:0 1rem;"
         "line-height:1.5'><h1>MediaGuard kan nog niet starten</h1><ul>" + items + "</ul>"
-        "<p>Los dit op in TrueNAS (bv. <b>Datasets → je dataset → Edit Permissions</b>: geef "
-        "gebruiker <b>apps</b> lees- en schrijfrechten). MediaGuard probeert het elke 30 seconden "
-        "opnieuw; deze pagina ververst vanzelf. Je hoeft de app niet opnieuw te installeren.</p>"
+        "<p>Los dit op in TrueNAS: <b>Datasets → je dataset → Edit Permissions → Strip ACL</b> "
+        "(recursief), met eigenaar en groep <b>apps</b> (568). MediaGuard probeert het elke 30 "
+        "seconden opnieuw en gaat daarna vanzelf verder; deze pagina ververst vanzelf. Je hoeft "
+        "de app niet opnieuw te installeren of te starten.</p>"
         "</body></html>").encode()
 
 
@@ -1200,9 +1215,9 @@ def _run_services(env: dict[str, str], config: Path, stop: threading.Event,
         if stop.wait(30):
             break
         warnings = None
-    if fallback is not None:
-        fallback.close()
     if stop.is_set():
+        if fallback is not None:
+            fallback.close()
         return 0
     # Ontbrekende kernelondersteuning moet vóór de eerste migratie blijken.
     probe = subprocess.run(
@@ -1213,13 +1228,28 @@ def _run_services(env: dict[str, str], config: Path, stop: threading.Event,
         print("[mediaguard] Procesafscherming voor de kernsleutels niet beschikbaar.", flush=True)
         return 1
     if not env.get(schema.AIO_RECOVERY_ENV):
+
+        def show(problem: str) -> None:
+            nonlocal fallback
+            if fallback is None:
+                with contextlib.suppress(OSError):
+                    fallback = _ProblemServer(_env_int(env, "MG_WEB_PORT", 30080))
+            if fallback is not None:
+                fallback.body = problem_page([problem])
+
         try:
-            lines = before_services(env, config, None, migrate_core=True)
+            lines = start_core(env, config, stop, show)
         except RuntimeError as exc:
             print(f"[mediaguard] {exc}", flush=True)
             return 1
+        if lines is None:  # gestopt tijdens het wachten op rechtenherstel
+            if fallback is not None:
+                fallback.close()
+            return 0
         for line in lines:
             print(f"[mediaguard] {line}", flush=True)
+    if fallback is not None:
+        fallback.close()
     recovering = bool(env.get(schema.AIO_RECOVERY_ENV))
     logs_dir = config / "logs"
     if not recovering:
@@ -1356,6 +1386,37 @@ def prepare_start(env: dict[str, str], config: Path,
         return [*out, *prepare(env)]
 
 
+class RightsWait(RuntimeError):
+    """Rechtenfout (EACCES/EPERM, te ruime ACL): wachten op herstel, niet crashen."""
+
+
+def _rights_error(exc: BaseException | None) -> bool:
+    seen: set[int] = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        if isinstance(exc, PermissionError) or (
+                isinstance(exc, OSError) and exc.errno in (errno.EPERM, errno.EACCES)):
+            return True
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
+def start_core(env: dict[str, str], config: Path, stop: threading.Event,
+               show) -> list[str] | None:
+    """Back-up vóór de update en migratie. Bij een rechtenfout blijft de app in 'wacht op
+    rechtenherstel' (geen gezondheidsbestand = unhealthy) en probeert ze het elke 30 s
+    opnieuw, tot de rechten kloppen. ``None``: gestopt tijdens het wachten."""
+    while True:
+        try:
+            return before_services(env, config, None, migrate_core=True)
+        except RightsWait as exc:
+            show(str(exc))
+            print(f"[mediaguard] LET OP: {exc}", flush=True)
+            print("[mediaguard] wacht op rechtenherstel; nieuwe poging over 30s", flush=True)
+            if stop.wait(30):
+                return None
+
+
 def before_services(env: dict[str, str], config: Path,
                     owner: tuple[int, int] | None, *, migrate_core: bool = False) -> list[str]:
     """Verwerk klaargezet herstel en maak zo nodig een set vlak vóór het starten."""
@@ -1371,8 +1432,9 @@ def before_services(env: dict[str, str], config: Path,
         env[schema.AIO_RECOVERY_ENV] = "1"
         return [*out, schema.MESSAGE]
     except Exception as exc:
-        raise RuntimeError("back-up vóór de update mislukt; diensten en migratie zijn "
-                           f"niet gestart: {exc}") from exc
+        kind = RightsWait if _rights_error(exc) else RuntimeError
+        raise kind("back-up vóór de update mislukt; diensten en migratie zijn "
+                   f"niet gestart: {exc}") from exc
     if made is not None:
         env["MG_PRE_UPDATE_SET"] = str(made)
         out.append(f"back-up vóór de update gemaakt: {made.name}")
