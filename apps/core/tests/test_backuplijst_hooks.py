@@ -30,21 +30,23 @@ def _wacht_op(client, naam: str, seconden: float = 120) -> dict:
 
 
 def test_lijst_van_1gb_backup_antwoordt_direct_en_controleert_op_de_achtergrond(client, ctx):
-    """Een echte back-up van ruim 1 GiB: de lijst antwoordt binnen 1 s met metadata; de
-    hersteltest loopt apart en zijn uitkomst komt daarna in de lijst."""
-    with closing(sqlite3.connect(ctx.db.path)) as live:
-        live.execute("CREATE TABLE IF NOT EXISTS ballast(b BLOB)")
-        live.executemany("INSERT INTO ballast VALUES (zeroblob(?))", [(GIB // 8,)] * 9)
-        live.commit()
+    """Een echte back-up krijgt op de achtergrond status ok. Daarna groeit hij tot 1 GiB (ijl
+    bestand, schrijft niets naar schijf): de lijst antwoordt binnen 1 s met metadata zonder het
+    bestand te lezen, en de nieuwe controle loopt apart (en faalt hier: andere sha256)."""
     meta = client.post("/api/v1/backups").json()
-    assert meta["size"] > GIB
+    assert _wacht_op(client, meta["file"])["verification"] == "ok"
 
+    db = ctx.settings.backup_dir / meta["file"]
+    with db.open("r+b") as f:
+        f.truncate(GIB + (1 << 20))
     poort = threading.Event()
+    gelezen = []
     echte = maint.verified
 
-    def trage_controle(db, row=None):  # de hersteltest duurt hier tot de poort opengaat
+    def trage_controle(pad, row=None):  # de hersteltest wacht tot de poort opengaat
+        gelezen.append(threading.current_thread().name)
         poort.wait(60)
-        return echte(db, row)
+        return echte(pad, row)
 
     maint.verified, oud = trage_controle, maint.verified
     try:
@@ -52,15 +54,20 @@ def test_lijst_van_1gb_backup_antwoordt_direct_en_controleert_op_de_achtergrond(
         rij = next(r for r in client.get("/api/v1/backups").json() if r["name"] == meta["file"])
         assert time.monotonic() - start < 1.0
         assert rij["verification"] == "bezig" and rij["verified"] is None
-        assert "achtergrond" in rij["verified_nl"] and rij["size"] == meta["size"]
+        assert "achtergrond" in rij["verified_nl"]
         start = time.monotonic()
         client.get("/api/v1/backups")  # tweede opvraag start geen tweede controle
         assert time.monotonic() - start < 1.0
+        eind = time.monotonic() + 10
+        while not gelezen and time.monotonic() < eind:  # de achtergrondthread is begonnen
+            time.sleep(0.05)
     finally:
         poort.set()
         maint.verified = oud
     rij = _wacht_op(client, meta["file"])
-    assert rij["verification"] == "ok" and rij["verified"] is True
+    assert rij["verification"] == "mislukt" and rij["verified"] is False
+    assert gelezen == ["backup-hersteltest"]
+    assert db.stat().st_blocks * 512 < 64 << 20  # echt ijl gebleven
 
 
 def test_lijst_met_1gb_herstelset_hasht_niet_in_het_verzoek(client, ctx, monkeypatch):
