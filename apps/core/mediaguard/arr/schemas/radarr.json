@@ -1,0 +1,1961 @@
+{
+ "app": "radarr",
+ "migration": 242,
+ "quality_sizes": {
+  "0": [
+   0,
+   100,
+   95
+  ],
+  "1": [
+   0,
+   100,
+   95
+  ],
+  "10": [
+   0,
+   null,
+   null
+  ],
+  "12": [
+   0,
+   100,
+   95
+  ],
+  "14": [
+   0,
+   100,
+   95
+  ],
+  "15": [
+   0,
+   100,
+   95
+  ],
+  "16": [
+   0,
+   null,
+   null
+  ],
+  "17": [
+   0,
+   null,
+   null
+  ],
+  "18": [
+   0,
+   null,
+   null
+  ],
+  "19": [
+   0,
+   null,
+   null
+  ],
+  "2": [
+   0,
+   100,
+   95
+  ],
+  "20": [
+   0,
+   100,
+   95
+  ],
+  "21": [
+   0,
+   100,
+   95
+  ],
+  "22": [
+   0,
+   null,
+   null
+  ],
+  "23": [
+   0,
+   100,
+   95
+  ],
+  "24": [
+   0,
+   100,
+   95
+  ],
+  "25": [
+   0,
+   100,
+   95
+  ],
+  "26": [
+   0,
+   100,
+   95
+  ],
+  "27": [
+   0,
+   100,
+   95
+  ],
+  "28": [
+   0,
+   100,
+   95
+  ],
+  "29": [
+   0,
+   100,
+   95
+  ],
+  "3": [
+   0,
+   100,
+   95
+  ],
+  "30": [
+   0,
+   null,
+   null
+  ],
+  "31": [
+   0,
+   null,
+   null
+  ],
+  "4": [
+   0,
+   100,
+   95
+  ],
+  "5": [
+   0,
+   100,
+   95
+  ],
+  "6": [
+   0,
+   100,
+   95
+  ],
+  "7": [
+   0,
+   null,
+   null
+  ],
+  "8": [
+   0,
+   100,
+   95
+  ],
+  "9": [
+   0,
+   100,
+   95
+  ]
+ },
+ "tables": {
+  "AlternativeTitles": {
+   "CleanTitle": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "MovieMetadataId": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "SourceType": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Title": [
+    "TEXT",
+    1,
+    null
+   ]
+  },
+  "AutoTagging": {
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Name": [
+    "TEXT",
+    1,
+    null
+   ],
+   "RemoveTagsAutomatically": [
+    "INTEGER",
+    1,
+    "0"
+   ],
+   "Specifications": [
+    "TEXT",
+    1,
+    "'[]'"
+   ],
+   "Tags": [
+    "TEXT",
+    1,
+    "'[]'"
+   ]
+  },
+  "Blocklist": {
+   "Date": [
+    "DATETIME",
+    1,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Indexer": [
+    "TEXT",
+    0,
+    null
+   ],
+   "IndexerFlags": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Languages": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Message": [
+    "TEXT",
+    0,
+    null
+   ],
+   "MovieId": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "Protocol": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "PublishedDate": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "Quality": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Size": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "SourceTitle": [
+    "TEXT",
+    1,
+    null
+   ],
+   "TorrentInfoHash": [
+    "TEXT",
+    0,
+    null
+   ]
+  },
+  "Collections": {
+   "Added": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "CleanTitle": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Images": [
+    "TEXT",
+    1,
+    null
+   ],
+   "LastInfoSync": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "MinimumAvailability": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Monitored": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Overview": [
+    "TEXT",
+    0,
+    null
+   ],
+   "QualityProfileId": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "RootFolderPath": [
+    "TEXT",
+    1,
+    null
+   ],
+   "SearchOnAdd": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "SortTitle": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Tags": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Title": [
+    "TEXT",
+    1,
+    null
+   ],
+   "TmdbId": [
+    "INTEGER",
+    1,
+    null
+   ]
+  },
+  "Commands": {
+   "Body": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Duration": [
+    "TEXT",
+    0,
+    null
+   ],
+   "EndedAt": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "Exception": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Name": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Priority": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "QueuedAt": [
+    "DATETIME",
+    1,
+    null
+   ],
+   "Result": [
+    "INTEGER",
+    1,
+    "1"
+   ],
+   "StartedAt": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "Status": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Trigger": [
+    "INTEGER",
+    1,
+    null
+   ]
+  },
+  "Config": {
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Key": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Value": [
+    "TEXT",
+    1,
+    null
+   ]
+  },
+  "Credits": {
+   "Character": [
+    "TEXT",
+    0,
+    null
+   ],
+   "CreditTmdbId": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Department": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Images": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Job": [
+    "TEXT",
+    0,
+    null
+   ],
+   "MovieMetadataId": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Name": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Order": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "PersonTmdbId": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Type": [
+    "INTEGER",
+    1,
+    null
+   ]
+  },
+  "CustomFilters": {
+   "Filters": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Label": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Type": [
+    "TEXT",
+    1,
+    null
+   ]
+  },
+  "CustomFormats": {
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "IncludeCustomFormatWhenRenaming": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Name": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Specifications": [
+    "TEXT",
+    1,
+    null
+   ]
+  },
+  "DelayProfiles": {
+   "BypassIfAboveCustomFormatScore": [
+    "INTEGER",
+    1,
+    "0"
+   ],
+   "BypassIfHighestQuality": [
+    "INTEGER",
+    1,
+    "0"
+   ],
+   "EnableTorrent": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "EnableUsenet": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "MinimumCustomFormatScore": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "Order": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "PreferredProtocol": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Tags": [
+    "TEXT",
+    1,
+    null
+   ],
+   "TorrentDelay": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "UsenetDelay": [
+    "INTEGER",
+    1,
+    null
+   ]
+  },
+  "DownloadClientStatus": {
+   "DisabledTill": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "EscalationLevel": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "InitialFailure": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "MostRecentFailure": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "ProviderId": [
+    "INTEGER",
+    1,
+    null
+   ]
+  },
+  "DownloadClients": {
+   "ConfigContract": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Enable": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Implementation": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Name": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Priority": [
+    "INTEGER",
+    1,
+    "1"
+   ],
+   "RemoveCompletedDownloads": [
+    "INTEGER",
+    1,
+    "1"
+   ],
+   "RemoveFailedDownloads": [
+    "INTEGER",
+    1,
+    "1"
+   ],
+   "Settings": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Tags": [
+    "TEXT",
+    0,
+    null
+   ]
+  },
+  "DownloadHistory": {
+   "Data": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Date": [
+    "DATETIME",
+    1,
+    null
+   ],
+   "DownloadClientId": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "DownloadId": [
+    "TEXT",
+    1,
+    null
+   ],
+   "EventType": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "IndexerId": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "MovieId": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Protocol": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "Release": [
+    "TEXT",
+    0,
+    null
+   ],
+   "SourceTitle": [
+    "TEXT",
+    1,
+    null
+   ]
+  },
+  "ExtraFiles": {
+   "Added": [
+    "DATETIME",
+    1,
+    null
+   ],
+   "Extension": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "LastUpdated": [
+    "DATETIME",
+    1,
+    null
+   ],
+   "MovieFileId": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "MovieId": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "RelativePath": [
+    "TEXT",
+    1,
+    null
+   ]
+  },
+  "History": {
+   "Data": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Date": [
+    "DATETIME",
+    1,
+    null
+   ],
+   "DownloadId": [
+    "TEXT",
+    0,
+    null
+   ],
+   "EventType": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Languages": [
+    "TEXT",
+    1,
+    null
+   ],
+   "MovieId": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Quality": [
+    "TEXT",
+    1,
+    null
+   ],
+   "SourceTitle": [
+    "TEXT",
+    1,
+    null
+   ]
+  },
+  "ImportExclusions": {
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "MovieTitle": [
+    "TEXT",
+    0,
+    null
+   ],
+   "MovieYear": [
+    "INTEGER",
+    0,
+    "0"
+   ],
+   "TmdbId": [
+    "INTEGER",
+    1,
+    null
+   ]
+  },
+  "ImportListMovies": {
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "ListId": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "MovieMetadataId": [
+    "INTEGER",
+    1,
+    null
+   ]
+  },
+  "ImportListStatus": {
+   "DisabledTill": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "EscalationLevel": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "InitialFailure": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "LastInfoSync": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "MostRecentFailure": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "ProviderId": [
+    "INTEGER",
+    1,
+    null
+   ]
+  },
+  "ImportLists": {
+   "ConfigContract": [
+    "TEXT",
+    0,
+    null
+   ],
+   "EnableAuto": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Enabled": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Implementation": [
+    "TEXT",
+    1,
+    null
+   ],
+   "MinimumAvailability": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Monitor": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Name": [
+    "TEXT",
+    1,
+    null
+   ],
+   "QualityProfileId": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "RootFolderPath": [
+    "TEXT",
+    1,
+    null
+   ],
+   "SearchOnAdd": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Settings": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Tags": [
+    "TEXT",
+    0,
+    null
+   ]
+  },
+  "IndexerStatus": {
+   "Cookies": [
+    "TEXT",
+    0,
+    null
+   ],
+   "CookiesExpirationDate": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "DisabledTill": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "EscalationLevel": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "InitialFailure": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "LastRssSyncReleaseInfo": [
+    "TEXT",
+    0,
+    null
+   ],
+   "MostRecentFailure": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "ProviderId": [
+    "INTEGER",
+    1,
+    null
+   ]
+  },
+  "Indexers": {
+   "ConfigContract": [
+    "TEXT",
+    0,
+    null
+   ],
+   "DownloadClientId": [
+    "INTEGER",
+    1,
+    "0"
+   ],
+   "EnableAutomaticSearch": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "EnableInteractiveSearch": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "EnableRss": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Implementation": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Name": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Priority": [
+    "INTEGER",
+    1,
+    "25"
+   ],
+   "Settings": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Tags": [
+    "TEXT",
+    0,
+    null
+   ]
+  },
+  "Metadata": {
+   "ConfigContract": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Enable": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Implementation": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Name": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Settings": [
+    "TEXT",
+    1,
+    null
+   ]
+  },
+  "MetadataFiles": {
+   "Added": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "Consumer": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Extension": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Hash": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "LastUpdated": [
+    "DATETIME",
+    1,
+    null
+   ],
+   "MovieFileId": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "MovieId": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "RelativePath": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Type": [
+    "INTEGER",
+    1,
+    null
+   ]
+  },
+  "MovieFiles": {
+   "DateAdded": [
+    "DATETIME",
+    1,
+    null
+   ],
+   "Edition": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "IndexerFlags": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Languages": [
+    "TEXT",
+    1,
+    null
+   ],
+   "MediaInfo": [
+    "TEXT",
+    0,
+    null
+   ],
+   "MovieId": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "OriginalFilePath": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Quality": [
+    "TEXT",
+    1,
+    null
+   ],
+   "RelativePath": [
+    "TEXT",
+    0,
+    null
+   ],
+   "ReleaseGroup": [
+    "TEXT",
+    0,
+    null
+   ],
+   "SceneName": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Size": [
+    "INTEGER",
+    1,
+    null
+   ]
+  },
+  "MovieMetadata": {
+   "Certification": [
+    "TEXT",
+    0,
+    null
+   ],
+   "CleanOriginalTitle": [
+    "TEXT",
+    0,
+    null
+   ],
+   "CleanTitle": [
+    "TEXT",
+    0,
+    null
+   ],
+   "CollectionTitle": [
+    "TEXT",
+    0,
+    null
+   ],
+   "CollectionTmdbId": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "DigitalRelease": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "Genres": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Images": [
+    "TEXT",
+    1,
+    null
+   ],
+   "ImdbId": [
+    "TEXT",
+    0,
+    null
+   ],
+   "InCinemas": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "Keywords": [
+    "TEXT",
+    0,
+    null
+   ],
+   "LastInfoSync": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "OriginalLanguage": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "OriginalTitle": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Overview": [
+    "TEXT",
+    0,
+    null
+   ],
+   "PhysicalRelease": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "Popularity": [
+    "NUMERIC",
+    0,
+    null
+   ],
+   "Ratings": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Recommendations": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Runtime": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "SecondaryYear": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "SortTitle": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Status": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Studio": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Title": [
+    "TEXT",
+    1,
+    null
+   ],
+   "TmdbId": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Website": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Year": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "YouTubeTrailerId": [
+    "TEXT",
+    0,
+    null
+   ]
+  },
+  "MovieTranslations": {
+   "CleanTitle": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Language": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "MovieMetadataId": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Overview": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Title": [
+    "TEXT",
+    0,
+    null
+   ]
+  },
+  "Movies": {
+   "AddOptions": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Added": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "LastSearchTime": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "MinimumAvailability": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Monitored": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "MovieFileId": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "MovieMetadataId": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Path": [
+    "TEXT",
+    1,
+    null
+   ],
+   "QualityProfileId": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Tags": [
+    "TEXT",
+    0,
+    null
+   ]
+  },
+  "NamingConfig": {
+   "ColonReplacementFormat": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "MovieFolderFormat": [
+    "TEXT",
+    0,
+    null
+   ],
+   "RenameMovies": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "ReplaceIllegalCharacters": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "StandardMovieFormat": [
+    "TEXT",
+    0,
+    null
+   ]
+  },
+  "NotificationStatus": {
+   "DisabledTill": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "EscalationLevel": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "InitialFailure": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "MostRecentFailure": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "ProviderId": [
+    "INTEGER",
+    1,
+    null
+   ]
+  },
+  "Notifications": {
+   "ConfigContract": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Implementation": [
+    "TEXT",
+    1,
+    null
+   ],
+   "IncludeHealthWarnings": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Name": [
+    "TEXT",
+    1,
+    null
+   ],
+   "OnApplicationUpdate": [
+    "INTEGER",
+    1,
+    "0"
+   ],
+   "OnDownload": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "OnGrab": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "OnHealthIssue": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "OnHealthRestored": [
+    "INTEGER",
+    1,
+    "0"
+   ],
+   "OnManualInteractionRequired": [
+    "INTEGER",
+    1,
+    "0"
+   ],
+   "OnMovieAdded": [
+    "INTEGER",
+    1,
+    "0"
+   ],
+   "OnMovieDelete": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "OnMovieFileDelete": [
+    "INTEGER",
+    1,
+    "0"
+   ],
+   "OnMovieFileDeleteForUpgrade": [
+    "INTEGER",
+    1,
+    "0"
+   ],
+   "OnRename": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "OnUpgrade": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "Settings": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Tags": [
+    "TEXT",
+    0,
+    null
+   ]
+  },
+  "PendingReleases": {
+   "Added": [
+    "DATETIME",
+    1,
+    null
+   ],
+   "AdditionalInfo": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "MovieId": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "ParsedMovieInfo": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Reason": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Release": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Title": [
+    "TEXT",
+    1,
+    null
+   ]
+  },
+  "QualityDefinitions": {
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "MaxSize": [
+    "NUMERIC",
+    0,
+    null
+   ],
+   "MinSize": [
+    "NUMERIC",
+    0,
+    null
+   ],
+   "PreferredSize": [
+    "NUMERIC",
+    0,
+    null
+   ],
+   "Quality": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Title": [
+    "TEXT",
+    1,
+    null
+   ]
+  },
+  "QualityProfiles": {
+   "Cutoff": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "CutoffFormatScore": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "FormatItems": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Items": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Language": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "MinFormatScore": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "MinUpgradeFormatScore": [
+    "INTEGER",
+    1,
+    "1"
+   ],
+   "Name": [
+    "TEXT",
+    1,
+    null
+   ],
+   "UpgradeAllowed": [
+    "INTEGER",
+    0,
+    null
+   ]
+  },
+  "ReleaseProfiles": {
+   "Enabled": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Ignored": [
+    "TEXT",
+    0,
+    null
+   ],
+   "IndexerId": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Name": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Required": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Tags": [
+    "TEXT",
+    1,
+    null
+   ]
+  },
+  "RemotePathMappings": {
+   "Host": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "LocalPath": [
+    "TEXT",
+    1,
+    null
+   ],
+   "RemotePath": [
+    "TEXT",
+    1,
+    null
+   ]
+  },
+  "RootFolders": {
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Path": [
+    "TEXT",
+    1,
+    null
+   ]
+  },
+  "ScheduledTasks": {
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Interval": [
+    "NUMERIC",
+    1,
+    null
+   ],
+   "LastExecution": [
+    "DATETIME",
+    1,
+    null
+   ],
+   "LastStartTime": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "TypeName": [
+    "TEXT",
+    1,
+    null
+   ]
+  },
+  "SubtitleFiles": {
+   "Added": [
+    "DATETIME",
+    1,
+    null
+   ],
+   "Copy": [
+    "INTEGER",
+    1,
+    "0"
+   ],
+   "Extension": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Language": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "LanguageTags": [
+    "TEXT",
+    0,
+    null
+   ],
+   "LastUpdated": [
+    "DATETIME",
+    1,
+    null
+   ],
+   "MovieFileId": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "MovieId": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "RelativePath": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Title": [
+    "TEXT",
+    0,
+    null
+   ]
+  },
+  "Tags": {
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Label": [
+    "TEXT",
+    1,
+    null
+   ]
+  },
+  "Users": {
+   "Id": [
+    "INTEGER",
+    1,
+    null
+   ],
+   "Identifier": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Iterations": [
+    "INTEGER",
+    0,
+    null
+   ],
+   "Password": [
+    "TEXT",
+    1,
+    null
+   ],
+   "Salt": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Username": [
+    "TEXT",
+    1,
+    null
+   ]
+  },
+  "VersionInfo": {
+   "AppliedOn": [
+    "DATETIME",
+    0,
+    null
+   ],
+   "Description": [
+    "TEXT",
+    0,
+    null
+   ],
+   "Version": [
+    "INTEGER",
+    1,
+    null
+   ]
+  }
+ },
+ "version": "6.4.4.10685"
+}

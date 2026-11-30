@@ -835,6 +835,20 @@ async def run_shadow_import(ctx: AppContext, run_id: int, scope: str, params: di
     return ("warning" if cfg["credentials_needed"] else "succeeded"), result
 
 
+def _require_known_schema(target_version: Any, app: str, schema: Any) -> None:
+    """Een back-up van een nieuwere Sonarr/Radarr (bijv. v5) heeft migraties die de gebundelde
+    fork niet kent (v5 haalt MinSize uit QualityDefinitions). Native terugzetten breekt dan de
+    database; VersionInfo meldt die migraties als gedaan, dus de fork herstelt dat nooit."""
+    from mediaguard.arr import dbschema
+
+    want = dbschema.expected(app)
+    if str(target_version) == want["version"] and int(schema or 0) > want["migration"]:
+        raise StepBlocked(
+            f"De back-up komt van een nieuwere {app.capitalize()} (databaseschema {schema}) dan "
+            f"de gebundelde {want['version']} (schema {want['migration']}). Native terugzetten "
+            "zou de database beschadigen; gebruik de API-import met een live bron.")
+
+
 async def _native(ctx: AppContext, run_id: int, target: str, m: dict[str, Any],
                   row: dict[str, Any], rules: list[tuple[str, str]], client: ArrClient,
                   params: dict[str, Any], actor: str, log: Log,
@@ -883,6 +897,10 @@ async def _native(ctx: AppContext, run_id: int, target: str, m: dict[str, Any],
     result["shadow_sha256"] = built["data"].get("shadow_sha")
     result["remapped"] = built["data"].get("remapped")
     if cp("restored") is None:
+        pre = store.latest_report(ctx, run_id, "preflight") or {}
+        version = next((c.get("target_version") for c in pre.get("summary", {}).get(
+            "targets", {}).get(target, []) if c.get("check") == "restore_compatible"), None)
+        _require_known_schema(version, row["app"], backup.get("schema_version"))
         log(f"Restore naar {target} via /api/v3/system/backup/restore/upload")
         await restore_into_target(ctx, target, shadow_zip)
         dropped = drop_item_scoped_settings(ctx, target, actor)
