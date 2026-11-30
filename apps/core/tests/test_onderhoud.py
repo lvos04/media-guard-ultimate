@@ -218,6 +218,73 @@ def test_backup_does_not_hold_the_write_lock(ctx, tmp_path):
         "SELECT COUNT(*) FROM schema_migrations").fetchone()[0] > 0
 
 
+@pytest.mark.parametrize("stap", ["backup", "bundel"])
+def test_onderhoudsronde_houdt_schrijvers_niet_vast(ctx, monkeypatch, stap):
+    """Na de start liep de ronde (back-up, hersteltest, bundel) minuten onder het startslot;
+    elke schrijfactie van de web-UI (sessie, melding, status) wachtte zo lang mee."""
+    from mediaguard.maintenance import bundle, restore_trial
+
+    bundle.setup(ctx, "t")
+    bezig, los = threading.Event(), threading.Event()
+
+    def traag(*_a, **_kw):
+        bezig.set()
+        assert los.wait(10)
+        return True, []
+
+    if stap == "backup":
+        monkeypatch.setattr(maint, "_verify_copy", traag)
+    else:
+        monkeypatch.setattr(maint, "backup_due", lambda *_a: False)
+        monkeypatch.setattr(restore_trial, "proefherstel", traag)
+    ronde = threading.Thread(target=maint.run_cycle, args=(ctx, _night()))
+    ronde.start()
+    def schrijf() -> None:
+        ctx.db.execute("UPDATE sessions SET last_seen_at=last_seen_at")
+        ctx.state_set("proef.schrijven", {"ok": True})
+
+    try:
+        assert bezig.wait(10)
+        schrijver = threading.Thread(target=schrijf)
+        schrijver.start()
+        schrijver.join(2)
+        vrij = not schrijver.is_alive()
+    finally:
+        los.set()
+        ronde.join(30)
+    schrijver.join(30)
+    assert vrij, "schrijfactie wachtte op de onderhoudsronde"
+    assert not ronde.is_alive()
+
+
+def test_wake_vanuit_werkdraad_is_draadveilig(ctx):
+    import asyncio
+
+    async def proef() -> None:
+        runner = jobs.JobRunner(ctx, concurrency=1)
+        runner._loop_ref = asyncio.get_running_loop()
+        loop = asyncio.get_running_loop()
+        loop.set_debug(True)  # debugmodus weigert Event.set uit een andere draad
+        wacht = asyncio.create_task(runner._wakeup.wait())
+        await asyncio.sleep(0)
+        await asyncio.to_thread(runner.wake)
+        await asyncio.wait_for(wacht, 2)
+
+    fouten: list[BaseException] = []
+
+    def draai() -> None:
+        try:
+            asyncio.run(proef())
+        except BaseException as exc:  # noqa: BLE001 - doorgeven aan de toets
+            fouten.append(exc)
+
+    # eigen draad: met de oude wake bleef de loop hangen in plaats van te falen
+    proefdraad = threading.Thread(target=draai, daemon=True)
+    proefdraad.start()
+    proefdraad.join(10)
+    assert not proefdraad.is_alive() and not fouten
+
+
 def test_health_database_check_runs_off_loop_and_is_cached(client, ctx, monkeypatch):
     calls = []
 

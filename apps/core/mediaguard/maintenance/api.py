@@ -14,6 +14,7 @@ import sqlite3
 import threading
 import time
 import zipfile
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,7 @@ from mediaguard.auth import Principal, require_admin, require_operator, require_
 from mediaguard.context import AppContext, get_app_context
 from mediaguard.db import check_schema_versions, utcnow
 from mediaguard.maintenance import preupdate, restore_trial
+from mediaguard.schema import SchemaTooNew
 from mediaguard.secrets_store import redact
 from mediaguard.settings_registry import REGISTRY, SettingDef
 
@@ -108,9 +110,9 @@ def create_backup(ctx: AppContext, *, kind: str = "manual",
     """Consistente kopie + hersteltest. Eerst naar ``.part``; pas na een geslaagde controle
     krijgt de kopie zijn echte naam en metadata. Bij elke fout verdwijnen de halve
     bestanden en volgt een :class:`BackupError` (een kapotte back-up telt nooit mee)."""
-    with ctx.db.startup_lock():
-        ctx.db.require_writable()
-        return _create_backup(ctx, kind, actor)
+    # zonder startslot: de hersteltest en de hash duren bij een grote database minuten
+    ctx.db.require_writable()
+    return _create_backup(ctx, kind, actor)
 
 
 def _create_backup(ctx: AppContext, kind: str, actor: str) -> dict[str, Any]:
@@ -145,7 +147,8 @@ def _create_backup(ctx: AppContext, kind: str, actor: str) -> dict[str, Any]:
           new_value={"sha256": meta["sha256"], "integrity_ok": True})
     if kind == "auto":
         try:
-            _prune(ctx)
+            with ctx.db.startup_lock():  # niet tijdens een terugzetactie
+                _prune(ctx)
         except OSError:  # de back-up zelf is gelukt; opruimen lukt de volgende keer
             import logging
 
@@ -178,19 +181,19 @@ def _backup_encoder_dbs(ctx: AppContext, core_copy: Path) -> list[dict[str, Any]
         dest = core_copy.with_name(core_copy.stem + f".encode-{db.name}")
         part = dest.with_name(dest.name + ".part")
         try:
-            src, dst = sqlite3.connect(f"file:{db}?mode=ro", uri=True), sqlite3.connect(part)
-            try:
+            # startslot alleen om de kopie zelf: bewaakt de schemaversie van de AV1-database
+            with ctx.db.startup_lock(), \
+                    closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as src, \
+                    closing(sqlite3.connect(part)) as dst:
+                ctx.db.require_writable()
                 src.backup(dst)
-            finally:
-                src.close()
-                dst.close()
             ok, _versions = _verify_copy(part, full=False)
             if not ok:
                 raise sqlite3.DatabaseError("hersteltest mislukt")
             os.replace(part, dest)
             out.append({"file": dest.name, "sha256": _sha256(dest),
                         "size": dest.stat().st_size})
-        except (OSError, sqlite3.Error) as exc:
+        except (OSError, sqlite3.Error, SchemaTooNew) as exc:
             part.unlink(missing_ok=True)
             dest.unlink(missing_ok=True)
             out.append({"file": db.name, "error": _backup_error_nl(exc)})
@@ -1032,10 +1035,11 @@ def _run_step(ctx: AppContext, step: str, fn: Any, now: datetime) -> dict[str, A
 
 def run_cycle(ctx: AppContext, now: datetime | None = None) -> dict[str, dict[str, Any]]:
     """Eén ronde (in een werkdraad): back-up, herstelbundel en nachtonderhoud, elk los."""
-    with ctx.db.startup_lock():
-        if ctx.db.check_schema():
-            return {}
-        return _run_cycle(ctx, now)
+    # Geen startslot om de hele ronde: dat hield na de start minutenlang elke schrijfactie
+    # (sessies, meldingen, status) en dus de web-UI vast. Elke stap bewaakt zelf het schema.
+    if ctx.db.check_schema():
+        return {}
+    return _run_cycle(ctx, now)
 
 
 def _run_cycle(ctx: AppContext, now: datetime | None) -> dict[str, dict[str, Any]]:

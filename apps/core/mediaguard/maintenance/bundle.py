@@ -161,9 +161,11 @@ def _payload(ctx: AppContext) -> tuple[bytes, list[str], int]:
             names.append("core/mediaguard.db")
         root = _config_root(ctx)
         encoder = preupdate.encoder_backup_dir(ctx.settings.data_dir)
-        for db in sorted(encoder.glob("*.db")):
-            _add(tar, f"encode/{db.name}", _sqlite_copy(db))
-            names.append(f"encode/{db.name}")
+        with ctx.db.startup_lock():  # bewaakt de schemaversie van de AV1-database
+            ctx.db.require_writable()
+            for db in sorted(encoder.glob("*.db")):
+                _add(tar, f"encode/{db.name}", _sqlite_copy(db))
+                names.append(f"encode/{db.name}")
         if key is not None:
             _add(tar, "core/secret.key", key)
             names.append("core/secret.key")
@@ -191,10 +193,12 @@ def _payload(ctx: AppContext) -> tuple[bytes, list[str], int]:
 
 
 def create(ctx: AppContext, *, actor: str = "system") -> dict[str, Any] | None:
-    """Maakt een versleutelde bundel als de herstelcode is ingesteld; anders None."""
-    with ctx.db.startup_lock():
-        ctx.db.require_writable()
-        return _create(ctx, actor)
+    """Maakt een versleutelde bundel als de herstelcode is ingesteld; anders None.
+
+    Het startslot geldt alleen voor de kopie van de AV1-database en het publiceren: het
+    inpakken en de proefherstel duren minuten en hielden zo alle schrijvers vast."""
+    ctx.db.require_writable()
+    return _create(ctx, actor)
 
 
 def _create(ctx: AppContext, actor: str) -> dict[str, Any] | None:
@@ -232,6 +236,15 @@ def _create(ctx: AppContext, actor: str) -> dict[str, Any] | None:
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     target = folder / f"mediaguard-bundel-{stamp}.mgbundle"
     blob = MAGIC + len(hdr).to_bytes(4, "big") + hdr + body
+    with ctx.db.startup_lock():
+        if (ctx.state_get(STATE_KEY, {}) or {}).get("public") != st["public"]:
+            raise BundleError("De herstelcode is tijdens het maken gewijzigd; de volgende "
+                              "ronde maakt een nieuwe bundel")
+        return {**_finish(ctx, folder, target, blob, st), "files": names}
+
+
+def _finish(ctx: AppContext, folder: Path, target: Path, blob: bytes,
+            st: dict[str, Any]) -> dict[str, Any]:
     proof = _proof_path(target)
     proof.unlink(missing_ok=True)
     _publish(target, blob)
@@ -245,7 +258,7 @@ def _create(ctx: AppContext, actor: str) -> dict[str, Any] | None:
     for old in sorted(folder.glob("mediaguard-bundel-*.mgbundle"))[:-keep]:
         old.unlink(missing_ok=True)
         _proof_path(old).unlink(missing_ok=True)
-    return {"file": target.name, "size": target.stat().st_size, "files": names}
+    return {"file": target.name, "size": target.stat().st_size}
 
 
 def _sweep_partials(folder: Path, grace_s: float = 3600) -> int:

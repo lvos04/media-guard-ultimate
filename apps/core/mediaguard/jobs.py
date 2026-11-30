@@ -186,6 +186,7 @@ class JobRunner:
         self._running: dict[int, asyncio.Task[None]] = {}
         self._types: dict[int, str] = {}
         self._wakeup = asyncio.Event()
+        self._loop_ref: asyncio.AbstractEventLoop | None = None
 
     def recover_after_restart(self) -> int:
         """Na een herstart: 'running' terug naar 'queued', maar alleen de jobs die dít
@@ -210,7 +211,16 @@ class JobRunner:
         return total
 
     def wake(self) -> None:
-        self._wakeup.set()
+        """Ook vanuit een werkdraad (nachtonderhoud, sync-routes): asyncio.Event is dat niet."""
+        loop = self._loop_ref
+        try:
+            here = asyncio.get_running_loop()
+        except RuntimeError:
+            here = None
+        if loop is None or here is loop or loop.is_closed():
+            self._wakeup.set()
+        else:
+            loop.call_soon_threadsafe(self._wakeup.set)
 
     @property
     def _watch_name(self) -> str:
@@ -220,6 +230,7 @@ class JobRunner:
     async def start(self) -> None:
         from mediaguard import taskwatch
 
+        self._loop_ref = asyncio.get_running_loop()
         self.recover_after_restart()
         taskwatch.register(self.app, self._watch_name, "Takenwachtrij", every=2)
         self._task = asyncio.create_task(self._loop(), name="mediaguard-jobrunner")
