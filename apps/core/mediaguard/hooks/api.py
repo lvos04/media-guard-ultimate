@@ -7,6 +7,7 @@ import base64
 import binascii
 import json
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -28,6 +29,15 @@ from mediaguard.settings_registry import REGISTRY
 
 router = APIRouter(prefix="/api/v1/hooks", tags=["hooks"])
 MAX_BODY = 2 * 1024 * 1024
+# De hookwacht wacht 2,5 s op core en de fork 3 s op de wachter (aio.py). Core antwoordt binnen
+# deze tijd, desnoods met 503: dan past de wachter de noodstopregel en de fork zijn fail policy
+# toe. Een import of grab wacht zo nooit op een trage of net gestarte core.
+HOOK_BUDGET_S = 1.5
+SCHEMA_BUDGET_S = 0.5  # de schemacontrole vooraf (app.SchemaRecovery); samen < 2,5 s
+# Eigen threads, los van de threadpool van de gewone API: lange UI-verzoeken houden de hooks
+# niet op (verslag 2026-11-30: ClientDisconnect bij pre-import).
+POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="hook")
+BUSY_NL = "MediaGuard antwoordt niet op tijd; de fork past zijn fail policy toe"
 
 
 def register_settings() -> None:
@@ -81,16 +91,26 @@ async def _json(request: Request) -> dict[str, Any]:
     return data
 
 
-@router.post("/pre-grab")
-async def pre_grab(request: Request, ctx: AppContext = Depends(get_app_context)
-                   ) -> dict[str, Any]:
-    body = await _json(request)
-    instance_id = str(body.get("instance_id") or "")
-    if not instance_id:
-        raise HTTPException(422, "instance_id ontbreekt")
-    _authenticate(request, ctx, instance_id)
-    # in de threadpool: de event-loop blijft vrij, ook als de database even bezet is
-    result = await asyncio.to_thread(service.pre_grab, ctx, instance_id, body)
+async def _decide(request: Request, ctx: AppContext, decide: Any) -> dict[str, Any]:
+    """Lees, controleer en beslis binnen :data:`HOOK_BUDGET_S`; anders 503. ``ctx`` komt
+    rechtstreeks uit de app: een gewone ``Depends`` zou ook via de API-threadpool lopen."""
+    try:
+        async with asyncio.timeout(HOOK_BUDGET_S):
+            body = await _json(request)
+            instance_id = str(body.get("instance_id") or "")
+            if not instance_id:
+                raise HTTPException(422, "instance_id ontbreekt")
+            _authenticate(request, ctx, instance_id)
+            return await asyncio.get_running_loop().run_in_executor(
+                POOL, decide, ctx, instance_id, body)
+    except TimeoutError:
+        logging.getLogger(__name__).warning("hook %s: geen beslissing binnen %.1f s; 503",
+                                            request.url.path, HOOK_BUDGET_S)
+        raise HTTPException(503, BUSY_NL) from None
+
+
+def _pre_grab(ctx: AppContext, instance_id: str, body: dict[str, Any]) -> dict[str, Any]:
+    result = service.pre_grab(ctx, instance_id, body)
     if result.get("decision") == "accept":
         from mediaguard.downloads.failures import catchup_throttle
 
@@ -101,15 +121,14 @@ async def pre_grab(request: Request, ctx: AppContext = Depends(get_app_context)
     return result
 
 
+@router.post("/pre-grab")
+async def pre_grab(request: Request) -> dict[str, Any]:
+    return await _decide(request, request.app.state.ctx, _pre_grab)
+
+
 @router.post("/pre-import")
-async def pre_import(request: Request, ctx: AppContext = Depends(get_app_context)
-                     ) -> dict[str, Any]:
-    body = await _json(request)
-    instance_id = str(body.get("instance_id") or "")
-    if not instance_id:
-        raise HTTPException(422, "instance_id ontbreekt")
-    _authenticate(request, ctx, instance_id)
-    return await asyncio.to_thread(service.pre_import, ctx, instance_id, body)
+async def pre_import(request: Request) -> dict[str, Any]:
+    return await _decide(request, request.app.state.ctx, service.pre_import)
 
 
 @router.post("/arr-webhook/{instance_id}")

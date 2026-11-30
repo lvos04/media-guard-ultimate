@@ -234,7 +234,17 @@ class SchemaRecovery:
             await self.app(scope, receive, send)
             return
         try:
-            recovery = await run_in_threadpool(self.database.check_schema)
+            if scope["path"].startswith("/api/v1/hooks/"):
+                from mediaguard.hooks.api import BUSY_NL, POOL, SCHEMA_BUDGET_S
+
+                try:  # hooks: eigen threads en een vaste termijn (zie hooks/api.py)
+                    recovery = await asyncio.wait_for(asyncio.get_running_loop().run_in_executor(
+                        POOL, self.database.check_schema), SCHEMA_BUDGET_S)
+                except TimeoutError:
+                    await JSONResponse({"detail": BUSY_NL}, status_code=503)(scope, receive, send)
+                    return
+            else:
+                recovery = await run_in_threadpool(self.database.check_schema)
         except sqlite3.OperationalError as exc:
             from mediaguard.connector.errors import database_failure
 
