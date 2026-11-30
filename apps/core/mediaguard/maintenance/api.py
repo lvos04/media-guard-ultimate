@@ -7,9 +7,12 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import logging
 import platform
 import shutil
 import sqlite3
+import threading
+import time
 import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
@@ -277,10 +280,69 @@ def _prune(ctx: AppContext, now: float | None = None) -> dict[str, int]:
     return removed
 
 
+_CHECKS = "backup_checks"
+_CHECK_ERRORS = (OSError, sqlite3.Error, RuntimeError, preupdate.SetError, ValueError, TypeError)
+
+
+def _stamp(*paths: Path) -> tuple:
+    """Grootte en wijzigtijd: een gewijzigde back-up wordt opnieuw gecontroleerd."""
+    out = []
+    for path in paths:
+        try:
+            st = path.stat()
+            out.append((st.st_mtime_ns, st.st_size))
+        except OSError:
+            out.append(None)
+    return tuple(out)
+
+
+def _checked(ctx: AppContext, key: str, stamp: tuple, check: Any) -> bool | None:
+    """Uitkomst van een eerdere hersteltest, of ``None`` terwijl die op de achtergrond loopt.
+
+    De lijst wacht nooit op een hersteltest: die kost bij een back-up van honderden MB's
+    minuten en hield zo de threadpool (en daarmee ook de hooks) bezet."""
+    state = ctx.services.setdefault(
+        _CHECKS, {"lock": threading.Lock(), "done": {}, "todo": {}, "busy": False})
+    with state["lock"]:
+        hit = state["done"].get(key)
+        if hit is not None and hit[0] == stamp:
+            return hit[1]
+        state["todo"][key] = (stamp, check)
+        if not state["busy"]:
+            state["busy"] = True
+            threading.Thread(target=_run_checks, args=(state,), name="backup-hersteltest",
+                             daemon=True).start()
+    return None
+
+
+def _run_checks(state: dict[str, Any]) -> None:
+    """Eén hersteltest tegelijk, zodat de achtergrondcontrole de schijf niet overbelast."""
+    while True:
+        with state["lock"]:
+            if not state["todo"]:
+                state["busy"] = False
+                return
+            key, (stamp, check) = state["todo"].popitem()
+        try:
+            ok = bool(check())
+        except Exception:  # noqa: BLE001 - een mislukte controle is 'niet bevestigd'
+            logging.getLogger(__name__).exception("hersteltest van %s mislukt", key)
+            ok = False
+        with state["lock"]:
+            state["done"][key] = (stamp, ok)
+
+
+def _check_fields(ok: bool | None, good_nl: str, bad_nl: str) -> dict[str, Any]:
+    return {"verified": ok, "verification": {True: "ok", False: "mislukt"}.get(ok, "bezig"),
+            "verified_nl": good_nl if ok else bad_nl if ok is False else
+            "Hersteltest loopt op de achtergrond; vernieuw de lijst straks"}
+
+
 @router.get("/backups")
 def list_backups(_: Principal = Depends(require_viewer),
                  ctx: AppContext = Depends(get_app_context)) -> list[dict[str, Any]]:
-    """Gewone back-ups én de sets van vóór een update (nieuwste eerst)."""
+    """Gewone back-ups én de sets van vóór een update (nieuwste eerst). Alleen metadata; de
+    hersteltest loopt apart op de achtergrond (``verification``: ok, mislukt of bezig)."""
     out = []
     for meta in sorted(_backup_dir(ctx).glob("mediaguard-*.json"), reverse=True):
         if ".encode-" in meta.name:
@@ -289,18 +351,30 @@ def list_backups(_: Principal = Depends(require_viewer),
             row = json.loads(meta.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             continue
+        if not isinstance(row, dict):
+            continue
         name = str(row.get("file") or meta.with_suffix(".db").name)
-        ok = verified(meta.with_suffix(".db"), row)
+        db = meta.with_suffix(".db")
+        ok = (_checked(ctx, db.name, _stamp(db, meta), lambda db=db, row=dict(row):
+                       verified(db, row))
+              if row.get("integrity_ok") is True else False)
         # 'name'/'id' zijn wat de web-UI in de downloadlink gebruikt (was: /backups/undefined)
         row.update(name=name, id=name,
-                   download_path=f"/api/v1/backups/{name}/download",
-                   verified=ok, restore_mode="direct",
-                   verified_nl="Hersteltest geslaagd" if ok else
-                   "Hersteltest mislukt of bestand onvolledig: maak een nieuwe back-up")
+                   download_path=f"/api/v1/backups/{name}/download", restore_mode="direct",
+                   **_check_fields(ok, "Hersteltest geslaagd", "Hersteltest mislukt of "
+                                   "bestand onvolledig: maak een nieuwe back-up"))
         out.append(row)
     out.extend(_pre_update_rows(ctx))
     out.sort(key=lambda r: str(r.get("created_at") or ""), reverse=True)
     return out
+
+
+def _set_ok(core: Path, path: Path) -> bool:
+    try:
+        preupdate.trial_set(core, path)
+    except _CHECK_ERRORS:
+        return False
+    return True
 
 
 NO_SUPERVISOR_NL = ("Terugzetten vanuit de app kan alleen in de alles-in-één-container. "
@@ -313,8 +387,13 @@ def _pre_update_rows(ctx: AppContext) -> list[dict[str, Any]]:
 
     pending = preupdate.pending(ctx.settings.data_dir) or {}
     core = ctx.settings.data_dir
-    staged = (preupdate.staged_status(core, manual=preupdate.manual_choice_pending(core))
-              if pending else False)
+    staged = False
+    if pending:
+        manual = preupdate.manual_choice_pending(core)
+        staged = _checked(ctx, "klaargezet:" + str(pending.get("set")),
+                          _stamp(core / preupdate.STAGE_MARKER, core / preupdate.COMMIT_ORIGIN)
+                          + (manual, int(time.time() // 60)),  # klaarzetten verloopt
+                          lambda: preupdate.staged_status(core, manual=manual) is True)
     aio = maint_status.under_supervisor(ctx)
     rows = []
     for st in preupdate.list_sets(_backup_dir(ctx) / preupdate.FOLDER):
@@ -325,21 +404,17 @@ def _pre_update_rows(ctx: AppContext) -> list[dict[str, Any]]:
         else:
             label = f"Vóór databasewijziging {st.get('to_schema') or ''}".strip()
         encoder = "met AV1-database" if st.get("encoder_included") else "zonder AV1-database"
-        ok = False
-        if st.get("integrity_ok") is True:
-            try:
-                preupdate.trial_set(core, _backup_dir(ctx) / preupdate.FOLDER / name)
-                ok = True
-            except (OSError, sqlite3.Error, RuntimeError, preupdate.SetError,
-                    ValueError, TypeError):
-                pass
+        path = _backup_dir(ctx) / preupdate.FOLDER / name
+        ok = (_checked(ctx, name, _stamp(path, path / "meta.json",
+                              path / preupdate.LEGACY_KEY_META),
+                       lambda path=path: _set_ok(core, path))
+              if st.get("integrity_ok") is True else False)
         rows.append({
             **{k: v for k, v in st.items() if k != "files"},
             "file": name, "id": name, "kind": "pre-update", "label_nl": label,
             "download_path": f"/api/v1/backups/{name}/download",
-            "verified": ok,
-            "verified_nl": ("Proefherstel gelukt, " + encoder) if ok
-            else "Herstelbaarheid van de set is niet bevestigd",
+            **_check_fields(ok, "Proefherstel gelukt, " + encoder,
+                            "Herstelbaarheid van de set is niet bevestigd"),
             "restore_mode": "bij-stoppen" if aio else "handmatig",
             "staged": pending.get("set") == name and staged is True,
             "restore_nl": "Wordt teruggezet als de app stopt; daarna kun je in TrueNAS de "
