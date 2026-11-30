@@ -10,14 +10,14 @@ def vulling(pad: Path) -> dict:
     assert "❌" not in tekst, "het upgradebewijs bevat een fout of een afgebroken proef"
     (vorige,) = re.findall(r"^## Upgradebewijs (\S+) → \S+$", tekst, re.MULTILINE)
     # De 1.3.0-fixture vult veertien extra kerntabellen en de scanbijdragen van de encoder.
-    aantal_tabellen = {"1.2.2": 162, "1.3.0": 177, "1.3.1": 177, "1.3.2": 177}[vorige]
+    aantal_tabellen = {"1.2.2": 162, "1.3.0": 177, "1.3.1": 177, "1.3.2": 177, "1.3.3": 177}[vorige]
     for uitkomst in ("Upgrade: niets verloren", "terugzetten: niets verloren"):
         assert tekst.splitlines().count(uitkomst) == 1
     bestandsproef = "4/4 SHA-256 gelijk na update en op de drie terugvalklonen." in tekst
     if not bestandsproef:
         # Het bestaande historische rapport van 1.2.2 gebruikte alleen de vier fixturetaken.
         assert "## Upgradebewijs 1.2.2 → 1.2.2" in tekst
-    if vorige in ("1.3.0", "1.3.1", "1.3.2"):
+    if vorige in ("1.3.0", "1.3.1", "1.3.2", "1.3.3"):
         for schema in ("core", "encode"):
             regel = (f"- {schema}: Docker unhealthy, herstarts 0, gezondheidsstatus down. "
                      "Gewijzigde tabellen: geen.\n  SQLite-hulpbestanden gewijzigd: geen.")

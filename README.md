@@ -9,7 +9,7 @@ ondertitels) en je bibliotheek veilig naar AV1 omzet met behoud van HDR10, HDR10
 Dolby Vision. Alles bedien je vanuit de web-UI; je hoeft Sonarr/Radarr zelf niet meer te
 openen.
 
-> **Hotfix 1.3.2.** Rondt de onderbroken 1.3.0-update ook af nadat 1.2.2 zelf heeft opgeruimd, en aanvaardt een afschermende NFSv4-ACL op datasets met de preset Apps. Voor een bestaande installatie staan de keuze van de image, opslag en terugweg in [Een bestaande MediaGuard bijwerken](deploy/truenas/BIJWERKEN.md).
+> **Hotfix 1.3.3.** Houdt de web-UI en de hooks snel na de start, wacht bij een rechtenfout op Strip ACL in plaats van te stoppen, en herstelt het databaseschema van de gebundelde Sonarr na een v5-restore. Voor een bestaande installatie staan de keuze van de image, opslag en terugweg in [Een bestaande MediaGuard bijwerken](deploy/truenas/BIJWERKEN.md).
 
 > **Eerdere release 1.2.2** — gebouwd en getest in containers (zie [Testresultaten](#8-testen)) én in zes
 > testrondes op een echte TrueNAS SCALE-installatie met Intel Arc A310, Emby en Sonarr/Radarr
@@ -125,7 +125,7 @@ Details, ACL-plan en GPU: [`docs/INSTALL_TRUENAS.md`](docs/INSTALL_TRUENAS.md).
 ### 3.2 Installeren als standaard Custom App
 
 Gebruik het [Custom App-formulier](deploy/truenas/CUSTOM_APP.md#formulier) voor de
-alles-in-één-image `ghcr.io/lvos04/mediaguard-core:1.3.2-aio@sha256:b0ff5be465ae1b06654332645fc977d63ae055fc0030e9f91e31e1303ecb8075`.
+alles-in-één-image `ghcr.io/lvos04/mediaguard-core:1.3.3-aio@sha256:7788bee604aadbb41d1cf53efab54710f71e04047a17917549b6d8556635b8cd`.
 Vergelijk de opgehaalde digest met de releasebijlage `digests.json`. Voor een draaiende MediaGuard
 volg je [Een bestaande installatie bijwerken](deploy/truenas/BIJWERKEN.md).
 Het formulier en de bestaande NAS-installatie zijn **NIET GEVALIDEERD (echte NAS)**.
