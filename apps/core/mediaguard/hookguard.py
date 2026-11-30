@@ -50,6 +50,10 @@ FLAG_NAME = "noodstop.json"
 DEFAULT_PORT = 38102
 MAX_BODY = 4 * 1024 * 1024
 REFRESH_SECONDS = 60
+# Drie leespogingen in de terugval moeten samen binnen de marge van 500 ms vallen tussen de
+# timeout van de wachter en die van de fork; anders is de fork al weg (BrokenPipeError) en
+# past hij fail-open toe, ook waar de wachter tijdens een noodstop wilde uitstellen.
+DB_TIMEOUT = 0.15
 REJECT = {"decision": "reject", "reason_code": "EMERGENCY_STOP",
           "message": "Noodstop actief: geen nieuwe downloads (MediaGuard herstart, de noodstop "
                      "blijft gelden)",
@@ -143,10 +147,10 @@ def _db_active(db: Path | None) -> bool:
     from mediaguard.maintenance.preupdate import check_encoder_schema
 
     try:
-        applied = schema.applied_versions(db, "schema_migrations", "version", timeout=0.5)
+        applied = schema.applied_versions(db, "schema_migrations", "version", timeout=DB_TIMEOUT)
         if applied - {file.stem for file in MIGRATIONS_DIR.glob("*.sql")}:
             return True
-        check_encoder_schema(schema.encoder_dir(db.parent), timeout=0.5)
+        check_encoder_schema(schema.encoder_dir(db.parent), timeout=DB_TIMEOUT)
     except (OSError, sqlite3.Error, RuntimeError, ValueError, TypeError):
         # De fork mag geen download of vervangende import starten zolang de schematoestand
         # onzeker is. Dezelfde terugval geldt als een schema aantoonbaar te nieuw is.
@@ -154,7 +158,7 @@ def _db_active(db: Path | None) -> bool:
     if not db.exists():
         return False
     try:
-        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=0.5)
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=DB_TIMEOUT)
         try:
             row = conn.execute("SELECT value_json FROM system_state WHERE "
                                "key='emergency_stop'").fetchone()
@@ -252,11 +256,17 @@ def _handler(guard: Guard) -> type[BaseHTTPRequestHandler]:
         server_version = "mediaguard-hookguard"
 
         def _send(self, status: int, body: bytes, ctype: str = "application/json") -> None:
-            self.send_response(status)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                # De fork wachtte niet langer en past zijn eigen fail policy toe.
+                self.close_connection = True
+                logging.getLogger(__name__).warning(
+                    "hookwacht: de fork verbrak de verbinding vóór het antwoord (%s)", self.path)
 
         def do_GET(self) -> None:  # noqa: N802
             if self.path in ("/livez", "/health"):

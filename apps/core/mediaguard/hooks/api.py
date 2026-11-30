@@ -6,9 +6,11 @@ import asyncio
 import base64
 import binascii
 import json
+import logging
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from starlette.requests import ClientDisconnect
 
 from mediaguard import jobs
 from mediaguard.audio import inventory
@@ -59,7 +61,15 @@ def _authenticate(request: Request, ctx: AppContext, instance_id: str) -> str:
 
 
 async def _json(request: Request) -> dict[str, Any]:
-    raw = await request.body()
+    try:
+        raw = await request.body()
+    except ClientDisconnect:
+        # De beller (hookwacht of fork) wachtte niet langer; die past zelf zijn fail policy
+        # toe. Niets beslist, dus niets vastgelegd: alleen een korte regel, geen traceback.
+        logging.getLogger(__name__).warning(
+            "hook %s: beller verbrak de verbinding vóór het verzoek binnen was",
+            request.url.path)
+        raise HTTPException(400, "Verbinding verbroken door de beller") from None
     if len(raw) > MAX_BODY:
         raise HTTPException(413, "Verzoek te groot")
     try:

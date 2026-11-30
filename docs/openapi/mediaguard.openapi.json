@@ -9221,7 +9221,7 @@
     },
     "/api/v1/backups": {
       "get": {
-        "description": "Gewone back-ups én de sets van vóór een update (nieuwste eerst).",
+        "description": "Gewone back-ups én de sets van vóór een update (nieuwste eerst). Alleen metadata; de\nhersteltest loopt apart op de achtergrond (``verification``: ok, mislukt of bezig).",
         "operationId": "list_backups_api_v1_backups_get",
         "responses": {
           "200": {
