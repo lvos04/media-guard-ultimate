@@ -514,10 +514,15 @@ class Database:
         """Consistente online back-up via de SQLite backup-API (WAL-veilig).
 
         Via een eigen leesverbinding en in één stap (= één leestransactie, dus een
-        consistente momentopname). Het startslot bewaakt de schemaversie tijdens de kopie."""
-        with self.startup_lock():
-            self.require_writable()
+        consistente momentopname). Zonder startslot: dat liet alle schrijvers (ook de web-UI)
+        minutenlang wachten. Een kopie met een nieuwer schema wordt achteraf geweigerd."""
+        self.require_writable()
+        try:
             self._backup_to(target)
+            check_schema_versions(target)
+        except schema.SchemaTooNew:
+            target.unlink(missing_ok=True)
+            raise
 
     def _backup_to(self, target: Path) -> None:
         target.parent.mkdir(parents=True, exist_ok=True)
