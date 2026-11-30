@@ -258,5 +258,15 @@
   "opmerking": "Emby blijft draaien tot de gebruiker het zelf verwijdert; MediaGuard volgt Emby tot de beheerder de koppeling zelf losmaakt.",
   "repo": "media-guard-ultimate",
   "bijgewerkt": "2026-11-11"
+ },
+ {
+  "id": "REVIEW-media-guard-ultimate-start-acl-preset-apps",
+  "status": "Bezig",
+  "validatie": "Sim-getest; NIET GEVALIDEERD (echte NAS)",
+  "bewijs": "hotfix-1.3.3 (HERSTEL3, deel start), 2026-11-30. Rechten: een triviale ACL (stand na Strip ACL) of een NFSv4-ACL waarin alleen owner@, apps (568), root en 544 meer dan metadata krijgen, wordt aanvaard; group@, everyone@, 545 en andere partijen worden geweigerd met pad, eigenaar, modus, alle regels, errno en de stap 'Strip ACL (recursief) op de dataset <naam> in TrueNAS'. Bij een rechtenfout vóór de update wacht de AIO (unhealthy, elke 30 s opnieuw) en gaat zelf verder. Emulatie preset Apps (owner@ Full, group@ Modify, 545 Modify, 544 Full, 568 Modify), aclmode restricted (EPERM op chmod) en de stand na Strip ACL: apps/core/tests/test_truenas_nfs4_acl.py::test_preset_apps_van_de_nas_noemt_alle_regels_en_strip_acl; apps/core/tests/test_truenas_nfs4_acl.py::test_verse_preset_apps_wacht_op_rechtenherstel_en_gaat_vanzelf_verder; apps/core/tests/test_truenas_nfs4_acl.py::test_triviale_acl_na_strip_acl_laat_de_modusbits_beslissen; apps/core/tests/test_truenas_nfs4_acl.py::test_strip_acl_zet_gewone_rechten; apps/core/tests/test_truenas_nfs4_acl.py::test_cursorsleutel_op_restricted_dataset; apps/core/tests/test_truenas_nfs4_acl.py::test_cursorsleutel_bij_verse_preset_apps_wordt_geweigerd. Achtergebleven update-oorsprong.json: apps/core/tests/test_truenas_nfs4_acl.py::test_automatische_opruiming_na_drukte_voor_de_poging_wordt_afgemaakt en apps/core/tests/test_truenas_nfs4_acl.py::test_verlies_na_drukte_voor_de_poging_blijft_geweigerd. Start: apps/core/tests/test_onderhoud.py::test_onderhoudsronde_houdt_schrijvers_niet_vast, apps/core/tests/test_onderhoud.py::test_wake_vanuit_werkdraad_is_draadveilig, apps/core/tests/test_aio.py::test_forks_stoppen_bij_schemaherstel_netjes_en_pas_daarna_hard. Dockerproef 1.2.2 → 1.3.0 (mislukt) → 1.2.2 → kandidaat → 1.2.2 met gelijke voortgangshash: zie het rapport RAPPORT-A-HERSTEL-MGU-START.md van de keten.",
+  "blokkade": "OpenZFS op Linux kent geen NFSv4-ACL; de ACL-route is alleen nagebootst. NIET GEVALIDEERD (echte NAS).",
+  "opmerking": "Geen release en geen tag. Of de datasetnaam uit /proc/self/mountinfo in de TrueNAS-container de ZFS-naam toont, is niet op de NAS gezien; anders noemt de melding het koppelpunt.",
+  "repo": "media-guard-ultimate",
+  "bijgewerkt": "2026-11-30"
  }
 ]

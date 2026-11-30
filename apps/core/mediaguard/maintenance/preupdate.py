@@ -28,6 +28,7 @@ core draait.
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -222,10 +223,11 @@ def _secure_tree(root: Path, owner: tuple[int, int] | None, *, restrict: bool) -
                 except OSError as exc:
                     # aclmode=restricted weigert chmod; een afschermende NFSv4-ACL volstaat.
                     if not _private_acl(fd, os.fstat(fd), owner, rel):
-                        raise SetError(f"de toegangsrechten van de herstelset konden niet worden "
-                                       f"gezet: {rel} blijft {stat.S_IMODE(info.st_mode):04o}, "
-                                       f"verwacht {mode:04o} ({exc.strerror}). Herstel: chmod "
-                                       f"{mode:o} of {nfs4_acl.FIX}") from exc
+                        err = nfs4_acl.refusal(fd, os.fstat(fd), f"chmod {mode:04o} voor de "
+                                               f"herstelset mislukte ({exc.strerror})",
+                                               exc.errno or errno.EPERM)
+                        raise SetError(f"de toegangsrechten van de herstelset konden niet "
+                                       f"worden gezet: {err}") from err
             if stat.S_ISDIR(info.st_mode):
                 for child in sorted(os.listdir(fd)):
                     walk(fd, child, rel / child)
@@ -363,11 +365,10 @@ def _check_archive_access(path: Path, owner: tuple[int, int] | None = None) -> N
         if ((info.st_uid, info.st_gid) != expected
                 or (stat.S_IMODE(info.st_mode) != mode and not acl)
                 or (mode == 0o600 and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1))):
+            err = nfs4_acl.refusal(entry, info, f"verwacht {mode:04o} "
+                                   f"{expected[0]}:{expected[1]}")
             raise SetError("de eigenaar of toegangsrechten van de herstelset kloppen niet: "
-                           f"{entry.relative_to(path.parent)} heeft "
-                           f"{stat.S_IMODE(info.st_mode):04o} {info.st_uid}:{info.st_gid}, "
-                           f"verwacht {mode:04o} {expected[0]}:{expected[1]}. Herstel: chown "
-                           f"{expected[0]}:{expected[1]} en chmod {mode:o}, of {nfs4_acl.FIX}")
+                           f"{err}") from err
 
 
 def matches_sources(path: Path, core_db: Path, current: str | None, target: str | None) -> bool:
@@ -1884,13 +1885,24 @@ def _verify_progress(core: Path, previous: list[dict], databases: list[dict], *,
 # Aanmeldsessies, aanmeldstappen en sloten: geen voortgang. 1.2.2 verwijdert hier ook de
 # nieuwste rij (afmelden, verlopen stap, slot vrijgeven).
 _RUNTIME_TABLES = frozenset({"sessions", "login_challenges", "locks"})
-# 1.2.2 ruimt hier ook de nieuwste rij op (library/sync.py, housekeeping.prune old_plans);
-# _vanished_rows toetst elke verdwenen rij tegen back-up en regel.
+# 1.2.2 ruimt hier ook de nieuwste rij op (library/sync.py, housekeeping.prune old_plans,
+# wanted/stuck.py, downloads/janitor.py); _vanished_rows toetst elke verdwenen rij tegen
+# back-up en regel.
 _NEWEST_PRUNED_122 = frozenset({"lib_files", "lib_episodes", "lib_seasons",
-                                "optimization_plans", "optimization_items"})
-# De syncregel leest alleen de sleutel, en die wijzigt 1.2.2 nooit (upsert op de sleutel):
-# elke back-up met de rij bewijst haar, ook als de sync andere rijen al bijwerkte.
-_KEY_RULES_122 = frozenset({"lib_files", "lib_episodes", "lib_seasons"})
+                                "optimization_plans", "optimization_items",
+                                "stuck_import_actions", "download_janitor_seen"})
+# Per rij bewezen: de regel leest alleen kolommen die 1.2.2 na het invoegen nooit wijzigt
+# (sleutel, rijnummer, tijdstip; nagelopen in de 1.2.2-bron). Elke back-up met de rij bewijst
+# haar dan, ook als 1.2.2 andere kolommen of rijen al bijwerkte. Zie _vanished_rows.
+# shortcut: stuck_import_actions leest action (NULL tot afgehandeld); de nieuwste back-up
+# telt. Geen voortgang of kijkgeschiedenis; upgrade als 1.2.2 het afhandelmoment bewaart.
+_KEY_RULES_122 = frozenset({
+    "lib_files", "lib_episodes", "lib_seasons", "library_sync_runs", "mediaserver_actions",
+    "download_janitor_runs", "download_janitor_seen", "stuck_import_actions", "hook_decisions",
+    "audit_events", "login_history", "import_events", "delivery_events", "missing_diagnostics",
+    "storage_ledger_events", "delivery_searches", "notify_digest_items", "notify_digests",
+    "offsite_copies", "subtitle_downloads", "systeem_meting", "logregel", "backup_status",
+})
 
 
 def _advanced(previous: list[dict], actual: dict[str, dict], *,
@@ -2236,6 +2248,10 @@ def _prune_rules_122(db: sqlite3.Connection) -> dict[tuple[str, str], tuple[str,
             "(SELECT id FROM {alle} ORDER BY id DESC LIMIT 3)", ()),
         (core, "optimization_items"): (
             "plan_id NOT IN (SELECT id FROM main.optimization_plans)", ()),
+        # wanted/stuck.py (taak): niet meer in de wachtrij en nooit afgehandeld
+        (core, "stuck_import_actions"): ("action IS NULL", ()),
+        # downloads/janitor.py run_once (elke 4 uur): vergeten wat niet meer bestaat
+        (core, "download_janitor_seen"): ("1", ()),
         (core, "ai_cases"): ("updated_at<? AND status NOT IN ('awaiting_approval','deferred')",
                              (_ago(_setting_days(db, "ai.retention_days", 90)),)),
         (enc, "systeem_meting"): ("gemeten_op<?", (_ago(7),)),
@@ -2267,8 +2283,9 @@ def _collect_rows(conn: sqlite3.Connection, stamp: str, origin_stamp: str, todo:
     tabelhash gelijk is aan het bewijs (de herstelset van de poging) bewijst elke rij; verder
     tellen alleen back-ups ná de poging (1.2.2 maakt haar nachtelijke back-up vóór het
     opruimen), en dan toetst de tabelhash ze daarna in ``_vanished_rows``. Een bewezen tabel
-    staat in ``proven``. Bij ``_KEY_RULES_122`` telt elke back-up met de rij."""
-    for name, (_, pos, proof, columns, present, gone) in todo.items():
+    staat in ``proven``. Bij ``_KEY_RULES_122``: de rijen uit back-ups ná de poging (de
+    nieuwste telt) en, in ``seen``, die uit de jongste back-up ervóór met haar hoogste rij."""
+    for name, (_, pos, proof, columns, present, gone, seen) in todo.items():
         keyed = proof.get("taken") or proof.get("rijen")
         if name in proven or not conn.execute(
                 "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (name,)).fetchone():
@@ -2279,7 +2296,11 @@ def _collect_rows(conn: sqlite3.Connection, stamp: str, origin_stamp: str, todo:
         rows = {r[0]: r for r in rows}
         if not keyed:
             if name in _KEY_RULES_122:
-                gone.update({k: r for k, r in rows.items() if k not in present and k not in gone})
+                missing = {k: r for k, r in rows.items() if k not in present}
+                if stamp > origin_stamp:
+                    gone.update(missing)
+                elif max(rows, default=0) >= seen.get("hoogste", 0):  # rijnummers stijgen
+                    seen.update(pre=missing, hoogste=max(rows, default=0))
             elif "hash" in proof and _table_proof(conn, name, 0, pos).get("hash") == proof["hash"]:
                 gone.clear()
                 gone.update({k: r for k, r in rows.items() if k not in present})
@@ -2322,12 +2343,13 @@ def _vanished_rows(core: Path, old: dict, origin_stamp: str) -> str | None:
                            if int(k) not in present or _digest(present[int(k)]) != d}
                 if changed:
                     present = {k: r for k, r in present.items() if k not in changed}
-                    todo[name] = (len(changed), pos, proof, columns, present, {})
+                    todo[name] = (len(changed), pos, proof, columns, present, {}, {})
                 continue
             if len(present) > pos["rijen"]:
                 return f"{rel} {name}: onverklaarde rijen onder de bewezen hoogste rij"
             if len(present) < pos["rijen"]:
-                todo[name] = (pos["rijen"] - len(present), pos, proof, columns, present, {})
+                todo[name] = (pos["rijen"] - len(present), pos, proof, columns, present, {},
+                              {})
         if not todo:
             return None
         rules = _prune_rules_122(db)
@@ -2342,9 +2364,17 @@ def _vanished_rows(core: Path, old: dict, origin_stamp: str) -> str | None:
                     _collect_rows(conn, stamp, origin_stamp, todo, proven)
             except sqlite3.Error:
                 continue  # een onleesbare back-up bewijst niets
-        for name, (lost, _, proof, columns, present, gone) in todo.items():
-            if not (proof.get("taken") or proof.get("rijen") or name in proven
-                    or name in _KEY_RULES_122):
+        for name, (lost, pos, proof, columns, present, gone, seen) in todo.items():
+            if name in _KEY_RULES_122 and name not in proven:
+                # Een rij van de poging tot de hoogste rij van de laatste back-up ervóór staat
+                # in die back-up; daarboven moet elk ontbrekend rijnummer in een back-up ná de
+                # poging staan. Rijen die al vóór de poging verdwenen, toetst de regel ook.
+                unseen = set(range(seen.get("hoogste", 0) + 1, pos["hoogste"] + 1))
+                gone = {**seen.get("pre", {}), **gone}
+                if unseen - present.keys() - gone.keys() or len(gone) < lost:
+                    gone = {}
+                lost = len(gone) or lost
+            elif not (proof.get("taken") or proof.get("rijen") or name in proven):
                 digest = hashlib.sha256()
                 for key in sorted({*present, *gone}):
                     digest.update(row_bytes(present.get(key) or gone[key]))

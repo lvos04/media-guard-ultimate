@@ -13,6 +13,7 @@ import os
 import sqlite3
 import stat
 import struct
+import threading
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -45,11 +46,37 @@ def xdr(*entries: tuple) -> bytes:
     return struct.pack(">II", 0, len(entries)) + b"".join(struct.pack(">5I", *e) for e in entries)
 
 
+BUILTIN_USERS = 545
+
+
 def apps(isdir: bool) -> bytes:
-    """De geërfde ACL van preset Apps op een nieuw object."""
+    """De geërfde ACL van preset Apps op een nieuw object (besluit HERSTEL3 punt 5):
+    owner@ Full, group@ Modify, builtin_users (545) Modify, builtin_administrators (544) Full
+    en apps (568) Modify. Zo meldde de NAS: groep 545 met masker 0x001301ff."""
     flags = INHERITED | (INHERIT if isdir else 0)
     return xdr(ace("owner@", FULL, flags=flags), ace("group@", MODIFY, flags=flags),
+               ace(BUILTIN_USERS, 0x001301FF, flags=flags, group=True),
+               ace(nfs4_acl.ADMIN_GID, FULL, flags=flags, group=True),
                ace(UID, MODIFY, flags=flags))
+
+
+def toegestaan(isdir: bool) -> bytes:
+    """Preset met alleen de toegestane regels: owner@, 544 en apps (568)."""
+    flags = INHERITED | (INHERIT if isdir else 0)
+    return xdr(ace("owner@", FULL, flags=flags),
+               ace(nfs4_acl.ADMIN_GID, FULL, flags=flags, group=True),
+               ace(UID, MODIFY, flags=flags))
+
+
+def triviaal(mode: int) -> bytes:
+    """Na Strip ACL: de ACL die ZFS uit de modus afleidt (zfs_acl.c, acl_trivial_create)."""
+    def rechten(bits: int, eigen: bool) -> int:
+        mask = METADATA | (0x1 if bits & 4 else 0) | (0x46 if bits & 2 else 0) | \
+            (0x20 if bits & 1 else 0)
+        return mask | (0x000C0110 if eigen else 0)
+    return xdr(ace("owner@", rechten(mode >> 6 & 7, True)),
+               ace("group@", rechten(mode >> 3 & 7, False)),
+               ace("everyone@", rechten(mode & 7, False)))
 
 
 def ingekort(isdir: bool) -> bytes:
@@ -61,8 +88,9 @@ def ingekort(isdir: bool) -> bytes:
 @pytest.fixture
 def nfs4(tmp_path, monkeypatch):
     """Onder tmp_path: geërfde ACL (0770 bij aanmaken) en chmod geweigerd (restricted).
-    ``staat["acl"]`` is een functie isdir -> XDR, of None (Strip ACL)."""
-    staat = {"acl": apps, "restricted": True}
+    ``staat["acl"]`` is een functie isdir -> XDR, ``triviaal`` (Strip ACL op TrueNAS) of None
+    (geen ACL)."""
+    staat = {"acl": toegestaan, "restricted": True}
     echte_getxattr, echte_fchmod, echte_chmod = os.getxattr, os.fchmod, os.chmod
     echte_mkdir, echte_open = os.mkdir, os.open
     root = str(tmp_path)
@@ -74,6 +102,9 @@ def nfs4(tmp_path, monkeypatch):
             return os.path.join(os.readlink(f"/proc/self/fd/{dir_fd}"), os.fspath(target))
         return os.path.abspath(target)
 
+    def erft() -> bool:  # niet-triviale ACL: 0770 bij aanmaken, chmod geweigerd
+        return staat["acl"] not in (None, triviaal)
+
     def binnen(target, dir_fd=None) -> bool:
         return pad(target, dir_fd).startswith(root)
 
@@ -82,24 +113,26 @@ def nfs4(tmp_path, monkeypatch):
             if staat["acl"] is None:
                 raise OSError(errno.ENODATA, "No data available")
             info = os.stat(pad(target), follow_symlinks=False)
+            if staat["acl"] is triviaal:
+                return triviaal(info.st_mode)
             return staat["acl"](stat.S_ISDIR(info.st_mode))
         if isinstance(target, int):
             return echte_getxattr(target, name)
         return echte_getxattr(target, name, follow_symlinks=follow_symlinks)
 
     def fchmod(fd, mode):
-        if staat["restricted"] and staat["acl"] is not None and binnen(fd):
+        if staat["restricted"] and erft() and binnen(fd):
             raise PermissionError(errno.EPERM, "Operation not permitted")
         return echte_fchmod(fd, mode)
 
     def chmod(target, mode, *, dir_fd=None, follow_symlinks=True):
-        if staat["restricted"] and staat["acl"] is not None and binnen(target, dir_fd):
+        if staat["restricted"] and erft() and binnen(target, dir_fd):
             raise PermissionError(errno.EPERM, "Operation not permitted")
         return echte_chmod(target, mode, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
 
     def mkdir(target, mode=0o777, *, dir_fd=None):
         echte_mkdir(target, mode, dir_fd=dir_fd)
-        if staat["acl"] is not None and binnen(target, dir_fd):
+        if erft() and binnen(target, dir_fd):
             echte_chmod(target, 0o770, dir_fd=dir_fd)
 
     def open_(target, flags, mode=0o777, *, dir_fd=None):
@@ -110,7 +143,7 @@ def nfs4(tmp_path, monkeypatch):
             except FileNotFoundError:
                 nieuw = True
         fd = echte_open(target, flags, mode, dir_fd=dir_fd)
-        if nieuw and staat["acl"] is not None and binnen(fd):
+        if nieuw and erft() and binnen(fd):
             echte_fchmod(fd, 0o770)
         return fd
 
@@ -132,7 +165,7 @@ def _info(uid: int = UID, gid: int = GID, mode: int = 0o100770) -> os.stat_resul
 def _met(data: bytes, info: os.stat_result | None) -> bool:
     echt = nfs4_acl._read
     try:
-        nfs4_acl._read = lambda _t: data
+        nfs4_acl._read = lambda _t, _i=None: data
         return nfs4_acl.check(0, info or _info(), (UID, GID))
     finally:
         nfs4_acl._read = echt
@@ -141,8 +174,8 @@ def _met(data: bytes, info: os.stat_result | None) -> bool:
 # --- De ACL-regels die worden aanvaard -------------------------------------------------------
 
 @pytest.mark.parametrize("acl", [
-    pytest.param(apps(False), id="preset-apps-bestand"),
-    pytest.param(apps(True), id="preset-apps-map"),
+    pytest.param(toegestaan(False), id="preset-toegestaan-bestand"),
+    pytest.param(toegestaan(True), id="preset-toegestaan-map"),
     pytest.param(ingekort(False), id="ingekort"),
     pytest.param(xdr(ace("owner@", FULL), ace("everyone@", METADATA)), id="triviaal-0600"),
     pytest.param(xdr(ace("owner@", FULL), ace(0, FULL), ace(0, FULL, group=True),
@@ -162,7 +195,7 @@ def test_alleen_overerven_geldt_op_een_map_niet_op_een_bestand(regel):
     """Review R-VEILIG-2: ZFS slaat INHERIT_ONLY alleen bij mappen over."""
     acl = xdr(ace("owner@", FULL), ace("everyone@", READ, deny=True), regel)
     assert _met(acl, _info(mode=0o40770)) is True
-    with pytest.raises(nfs4_acl.AclError, match="toegang.*Herstel:"):
+    with pytest.raises(nfs4_acl.AclError, match="moeten weg.*Herstel:"):
         _met(acl, None)
 
 
@@ -176,9 +209,58 @@ def test_onbekende_soort_vlag_of_partij_wordt_geweigerd(regel):
         _met(xdr(ace("owner@", FULL), regel), None)
 
 
-@pytest.mark.parametrize("gid", [0, nfs4_acl.ADMIN_GID])
-def test_group_at_van_root_of_beheerders_wordt_aanvaard(gid):
-    assert _met(apps(False), _info(gid=gid)) is True
+@pytest.mark.parametrize("gid", [GID, 0, nfs4_acl.ADMIN_GID])
+def test_group_at_met_meer_dan_metadata_wordt_geweigerd(gid):
+    """Besluit HERSTEL3 punt 2: group@ hoort niet bij de toegestane partijen."""
+    acl = xdr(ace("owner@", FULL), ace("group@", MODIFY), ace(UID, MODIFY))
+    with pytest.raises(nfs4_acl.AclError, match="group@ 0x001301bf"):
+        _met(acl, _info(gid=gid))
+
+
+@pytest.mark.parametrize("mode", [0o600, 0o700, 0o770, 0o640, 0o777, 0o40770])
+def test_triviale_acl_na_strip_acl_laat_de_modusbits_beslissen(mode):
+    assert _met(triviaal(mode), _info(mode=0o100000 | mode)) is False
+
+
+@pytest.mark.parametrize("acl", [
+    pytest.param(xdr(ace("owner@", FULL), ace("group@", METADATA), ace("everyone@", METADATA)),
+                 id="owner-delete"),
+    pytest.param(xdr(ace("owner@", 0x001E019F, flags=INHERIT)), id="overervend"),
+    pytest.param(xdr(ace("owner@", 0x001E019F), ace(UID, READ)), id="benoemde-gebruiker"),
+])
+def test_bijna_triviale_acl_telt_als_acl(acl):
+    """Alleen wat ZFS zelf triviaal noemt (ace_trivial_common) laat de modusbits beslissen."""
+    assert _met(acl, None) is True
+
+
+def test_preset_apps_van_de_nas_noemt_alle_regels_en_strip_acl(tmp_path):
+    """De melding van de NAS (groep 545, masker 0x001301ff): pad, eigenaar, modus, alle
+    regels die weg moeten, de errno en de herstelstap."""
+    with pytest.raises(nfs4_acl.AclError) as fout:
+        _met(apps(False), None)
+    tekst = str(fout.value)
+    for deel in ("eigenaar", "modus 0770", "group@ 0x001301bf", "groep 545 0x001301ff",
+                 "errno EACCES", "Strip ACL (recursief) op de dataset", "apps:apps (568)"):
+        assert deel in tekst, deel
+    assert "groep 544" not in tekst and f"gebruiker {UID}" not in tekst
+    assert fout.value.errno == errno.EACCES
+    assert nfs4_acl.dataset(tmp_path)  # koppelpunt of ZFS-dataset uit mountinfo
+
+
+def test_dataset_uit_mountinfo(tmp_path, monkeypatch):
+    info = tmp_path / "mountinfo"
+    info.write_text("22 1 0:21 / / rw - ext4 /dev/sda1 rw\n"
+                    "99 22 0:55 / /config rw,relatime - zfs tank/apps/mediaguard rw,xattr\n"
+                    "98 22 0:56 / /data rw - nfs nas:/data rw\n")
+    echte = open
+
+    def open_(pad, *a, **k):
+        return echte(info if pad == "/proc/self/mountinfo" else pad, *a, **k)
+
+    monkeypatch.setattr("builtins.open", open_)
+    assert nfs4_acl.dataset("/config/core/mediaguard.db") == "tank/apps/mediaguard"
+    assert nfs4_acl.dataset("/data/x") == "/data"
+    assert nfs4_acl.dataset("/configx") == "/"
 
 
 # --- Negatieve gevallen: elke weigering noemt de regel en een herstelstap ---------------------
@@ -229,7 +311,7 @@ def test_zonder_acl_gelden_de_modusbits(tmp_path):
 
 # --- Cursorsleutel en herstelset op de dataset ------------------------------------------------
 
-@pytest.mark.parametrize("acl", [apps, ingekort], ids=["preset-apps", "ingekort"])
+@pytest.mark.parametrize("acl", [toegestaan, ingekort], ids=["preset-toegestaan", "ingekort"])
 def test_cursorsleutel_op_restricted_dataset(tmp_path, nfs4, acl):
     nfs4["acl"] = acl
     sleutel = tmp_path / "secrets" / event_keys.KEY_REF
@@ -238,11 +320,20 @@ def test_cursorsleutel_op_restricted_dataset(tmp_path, nfs4, acl):
     assert event_keys.read_existing_key(sleutel) == waarde == event_keys.ensure_key(sleutel)
 
 
-def test_strip_acl_zet_gewone_rechten(tmp_path, nfs4):
-    nfs4["acl"] = None  # Strip ACL: gewone Unix-rechten, chmod werkt
+@pytest.mark.parametrize("acl", [triviaal, None], ids=["strip-acl", "geen-acl"])
+def test_strip_acl_zet_gewone_rechten(tmp_path, nfs4, acl):
+    nfs4["acl"] = acl  # Strip ACL: triviale ACL, chmod werkt ook bij aclmode=restricted
     sleutel = tmp_path / "secrets" / event_keys.KEY_REF
     event_keys.ensure_key(sleutel)
     assert _rechten(sleutel) == 0o600 and _rechten(sleutel.parent) == 0o700
+
+
+def test_cursorsleutel_bij_verse_preset_apps_wordt_geweigerd(tmp_path, nfs4):
+    nfs4["acl"] = apps
+    sleutel = tmp_path / "secrets" / event_keys.KEY_REF
+    with pytest.raises(PermissionError, match="groep 545.*Strip ACL"):
+        event_keys.ensure_key(sleutel)
+    assert not sleutel.exists()
 
 
 def test_strip_acl_met_te_ruime_rechten_en_geweigerde_chmod(tmp_path, monkeypatch):
@@ -254,7 +345,8 @@ def test_strip_acl_met_te_ruime_rechten_en_geweigerde_chmod(tmp_path, monkeypatc
         raise PermissionError(errno.EPERM, "Operation not permitted")
 
     monkeypatch.setattr(os, "fchmod", geweigerd)
-    with pytest.raises(PermissionError, match="konden niet worden hersteld.*Herstel: chmod 600"):
+    with pytest.raises(PermissionError, match="konden niet worden hersteld.*errno EPERM.*"
+                                             "Herstel: Strip ACL"):
         event_keys.ensure_key(sleutel)
     with pytest.raises(PermissionError, match="kloppen niet.*Herstel: chmod 600"):
         event_keys.read_existing_key(sleutel)
@@ -288,7 +380,7 @@ def test_geweigerde_sleutel_blijft_niet_leesbaar_achter(tmp_path, nfs4):
 
 def test_bestaande_sleutel_blijft_bij_een_te_ruime_acl(tmp_path, nfs4):
     sleutel = tmp_path / "secrets" / event_keys.KEY_REF
-    nfs4["acl"] = apps
+    nfs4["acl"] = toegestaan
     waarde = event_keys.ensure_key(sleutel)
     nfs4["acl"] = lambda isdir: xdr(ace("owner@", FULL), ace("everyone@", READ))
     with pytest.raises(PermissionError, match="everyone@"):
@@ -524,6 +616,80 @@ def test_onderbroken_130_met_verloren_nieuwste_rij_blijft_geweigerd(tmp_path, in
     assert (core / preupdate.COMMIT_ORIGIN).exists()
 
 
+# library/sync.py van 1.2.2: nieuw bestands-id -> nieuwe rij erbij, oude rij weg
+_LIB_NIEUW = ("PRAGMA foreign_keys=OFF; INSERT INTO lib_files SELECT NULL,instance_id,kind,"
+              "provider_id+{n},owner_provider_id,path,relative_path,size,quality,"
+              "quality_cutoff_not_met,languages_json,release_group,media_info_json,date_added,"
+              "synced_at FROM lib_files WHERE id=1;")
+_LIB_SYNC = _LIB_NIEUW + ("DELETE FROM lib_files WHERE id=(SELECT max(id) FROM lib_files "
+                          "WHERE provider_id<1000);")
+_SYNC_RUN = ("INSERT INTO library_sync_runs(instance_id,started_at,status) "
+             "VALUES ('radarr','{t}','ok');")
+# library/sync.py van 1.2.2 bewaart per instantie de nieuwste 50 runs
+_SYNC_PRUNE = ("DELETE FROM library_sync_runs WHERE id NOT IN (SELECT id FROM library_sync_runs"
+               " r WHERE r.instance_id=library_sync_runs.instance_id ORDER BY id DESC LIMIT 50);")
+_NA_POGING = {
+    "bibliotheek-ook-voor-de-poging": _LIB_SYNC.format(n=70),
+    "sync-runs": _SYNC_RUN.format(t="2026-11-30T01:00") + _SYNC_PRUNE,
+    "vastgelopen-import": "DELETE FROM stuck_import_actions WHERE action IS NULL;",
+    "downloadopruimer": "DELETE FROM download_janitor_seen WHERE path='/d/b';",
+}
+_GEWEIGERD = {
+    "vastgelopen-import-met-actie": "UPDATE stuck_import_actions SET action='verwijderd' "
+                                    "WHERE queue_id=1; DELETE FROM stuck_import_actions;",
+    # alleen in de poging, in geen enkele back-up
+    "downloadopruimer-zonder-back-up": "DELETE FROM download_janitor_seen WHERE path='/d/c';",
+    "sync-run-binnen-de-nieuwste-50": "DELETE FROM library_sync_runs WHERE "
+                                      "id=(SELECT max(id) FROM library_sync_runs);",
+}
+
+
+def _poging_na_drukte(tmp_path: Path) -> Path:
+    """Nachtback-up, daarna nog activiteit van 1.2.2, dan een poging die afbreekt vóór de
+    set (zoals bij een rechtenfout: de halve set verdwijnt)."""
+    kern = tmp_path / "core" / "mediaguard.db"
+    _sql(kern, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<50) "
+               "INSERT INTO library_sync_runs(instance_id,started_at,status) "
+               f"SELECT 'radarr','{OUD}','ok' FROM n;"
+               + _LIB_NIEUW.format(n=50) +
+               "INSERT INTO stuck_import_actions(instance_id,queue_id,download_id,title,"
+               "first_seen_at) VALUES ('sonarr',1,'a','x','2026-11-27'),"
+               "('sonarr',2,'b','y','2026-11-27');"
+               "INSERT INTO download_janitor_seen(path,first_seen) VALUES "
+               "('/d/a','2026-11-20'),('/d/b','2026-11-21')")
+    _nachtbackup(kern, -1)
+    _sql(kern, _SYNC_RUN.format(t="2026-11-29T01:00") + _SYNC_PRUNE + _LIB_SYNC.format(n=60)
+         + "INSERT INTO download_janitor_seen(path,first_seen) VALUES ('/d/c','2026-11-29')")
+    punten.onderbreek(tmp_path, "update", "voor-archief")
+    return kern
+
+
+@pytest.mark.parametrize("geval", sorted(_NA_POGING))
+def test_automatische_opruiming_na_drukte_voor_de_poging_wordt_afgemaakt(tmp_path, installatie,
+                                                                        geval):
+    """HERSTEL3: achtergebleven update-oorsprong.json na een afgebroken update. De rijen
+    die 1.2.2 zelf wist, staan in een back-up van vóór of na de poging."""
+    kern = _poging_na_drukte(tmp_path)
+    _sql(kern, _NA_POGING[geval])
+    if geval.startswith(("bibliotheek", "sync")):
+        _nachtbackup(kern, 1)
+    voor = punten.stand(kern, tmp_path / "encode/app.db")
+    punten.herstart(tmp_path)
+    assert not (kern.parent / preupdate.COMMIT_ORIGIN).exists()
+    assert punten.stand(kern, tmp_path / "encode/app.db") == voor
+
+
+@pytest.mark.parametrize("verlies", sorted(_GEWEIGERD))
+def test_verlies_na_drukte_voor_de_poging_blijft_geweigerd(tmp_path, installatie, verlies):
+    kern = _poging_na_drukte(tmp_path)
+    _sql(kern, _GEWEIGERD[verlies])
+    voor = punten.bestandsinhoud(tmp_path)
+    with pytest.raises(RuntimeError, match="onbewezen oorspronkelijke stand"):
+        punten.herstart(tmp_path)
+    assert punten.bestandsinhoud(tmp_path) == voor
+    assert (kern.parent / preupdate.COMMIT_ORIGIN).exists()
+
+
 def test_volledige_route_restricted_mislukte_130_opruiming_en_terugweg(appdata_122, nfs4,  # noqa: F811
                                                                       monkeypatch):
     """1.2.2 → mislukte 1.3.0 (cursorsleutel en set onbruikbaar door de rechten) → 1.2.2
@@ -560,3 +726,60 @@ def test_volledige_route_restricted_mislukte_130_opruiming_en_terugweg(appdata_1
     fouten, _, _ = ub.vergelijk({"databases": {"k": voor}}, {"databases": {"k": ub.meet_db(kern)}})
     assert fouten == []
     assert _rechten(event_keys.key_path(kern.parent)) == 0o770  # de ACL schermt af
+
+
+@pytest.mark.parametrize("herstel", ["strip-acl", "alleen-toegestane-regels"])
+def test_verse_preset_apps_wacht_op_rechtenherstel_en_gaat_vanzelf_verder(
+        appdata_122, nfs4, capsys, herstel):  # noqa: F811
+    """HERSTEL3 punt 1: de back-up vóór de update stuit op de preset Apps (545, group@). De
+    app crasht niet, wacht (elke 30 s) en gaat na Strip ACL vanzelf verder; de voortgang van
+    1.2.2 blijft bytegelijk."""
+    kern = appdata_122 / "core" / "mediaguard.db"
+    voor = ub.meet_db(kern)
+    nfs4["acl"] = apps
+    getoond: list[str] = []
+    pogingen = []
+    stop = threading.Event()
+
+    def wacht(seconden: float) -> bool:
+        assert seconden == 30
+        pogingen.append(seconden)
+        if len(pogingen) == 2:  # de gebruiker past de dataset aan in TrueNAS
+            nfs4["acl"] = triviaal if herstel == "strip-acl" else toegestaan
+        return False
+
+    stop.wait = wacht
+    env: dict[str, str] = {}
+    regels = aio.start_core(env, appdata_122, stop, getoond.append)
+    assert len(pogingen) == 2
+    for deel in ("groep 545 0x001301ff", "group@", "eigenaar", "modus", "errno",
+                 "Strip ACL (recursief) op de dataset"):
+        assert deel in getoond[0], deel
+    uit = capsys.readouterr().out
+    assert uit.count("wacht op rechtenherstel; nieuwe poging over 30s") == 2
+    assert any("back-up vóór de update gemaakt" in r for r in regels)
+    assert not (kern.parent / preupdate.COMMIT_ORIGIN).exists()
+    archief = Path(env["MG_PRE_UPDATE_SET"])
+    assert ub.meet_db(archief / "mediaguard.db") == voor  # 1.2.2 kan hierheen terug
+    fouten, _, _ = ub.vergelijk({"databases": {"k": voor}}, {"databases": {"k": ub.meet_db(kern)}})
+    assert fouten == []
+
+
+def test_gestopt_tijdens_wachten_op_rechtenherstel(appdata_122, nfs4):  # noqa: F811
+    nfs4["acl"] = apps
+    stop = threading.Event()
+    stop.set()
+    assert aio.start_core({}, appdata_122, stop, lambda _m: None) is None
+
+
+def test_andere_fout_vóór_de_update_blijft_een_fout(tmp_path, monkeypatch):
+    from mediaguard import aio as a
+
+    def kapot(*_a, **_k):
+        raise RuntimeError("iets anders")
+
+    monkeypatch.setattr(a, "_preupdate", kapot)
+    monkeypatch.setattr(a, "apply_staged_restore", lambda *_a, **_k: [])
+    with pytest.raises(RuntimeError) as fout:
+        a.start_core({}, tmp_path, threading.Event(), lambda _m: pytest.fail("gewacht"))
+    assert not isinstance(fout.value, a.RightsWait)
