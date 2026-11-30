@@ -12,7 +12,7 @@ install:
 image:
   repository: ghcr.io/lvos04/mediaguard-core
   tag: 1.3.3-aio
-  digest: 7788bee604aadbb41d1cf53efab54710f71e04047a17917549b6d8556635b8cd
+  digest: sha256:7788bee604aadbb41d1cf53efab54710f71e04047a17917549b6d8556635b8cd
 custom_app:
   storage:
     - name: appdata
