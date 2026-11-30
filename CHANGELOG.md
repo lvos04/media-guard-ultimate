@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.3.3 (hotfix)
+
+Herstelt vier problemen na de update van 1.2.2 en het eerste gebruik van 1.3.x.
+- De back-uplijst en de pre-import-hook wachten niet meer op de hersteltest per back-up;
+  die loopt op de achtergrond met een status per back-up. De hooks antwoorden binnen de
+  termijn van de hookwacht (anders 503, zodat de fail policy van de fork geldt).
+- De web-UI wacht na de start niet meer op het nachtonderhoud (back-up, hersteltest, bundel).
+- Bij een rechtenfout op een dataset met de preset **Apps** blijft de app unhealthy met een
+  melding die pad, eigenaar, modus, errno en de stap "Strip ACL (recursief)" noemt. Ze probeert
+  het elke 30 s opnieuw en gaat na Strip ACL zelf verder. Opruiming door 1.2.2 na de onderbroken
+  1.3.0-poging wordt herkend, echt verlies blijft geweigerd.
+- Een native restore van een Sonarr v5-back-up laat de gebundelde Sonarr niet meer falen op
+  "no such column: MinSize": ontbrekende kolommen worden vóór de start bijgevuld, nooit rijen
+  of tabellen verwijderd. Een restore met een nieuwer schema dan de gebundelde versie wordt geweigerd.
+
+Het schema is gelijk aan dat van 1.3.2. Sim-getest; NIET GEVALIDEERD op een echte NAS.
+Bijwerken: [updatedraaiboek](deploy/truenas/BIJWERKEN.md).
+
 ## 1.3.2 (hotfix)
 
 Rondt de onderbroken update van 1.3.0 ook af als 1.2.2 daarna zelf rijen heeft opgeruimd.
