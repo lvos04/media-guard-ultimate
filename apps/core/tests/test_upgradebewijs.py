@@ -503,6 +503,10 @@ TOEGESTAAN: dict[tuple[str, str], dict[str, Any]] = {
     ("encode/app.db", "noodstop"): {"kolommen": {"bijgewerkt"}},
     ("encode/app.db", "onderhoud_status"): {"kolommen": {"laatst_op"}},
     ("encode/app.db", "worker_config"): {"kolommen": {"pauze_reden"}},
+    # code-hash voor de AI-toestemming (ai_controller.safety_fingerprint): wijzigt bewust bij een
+    # release die de mediacode raakt; alleen deze sleutel, de rest van staat wordt vergeleken
+    ("encode/app.db", "staat"): {
+        "kolommen": set(), "rijen": {"ai_veiligheidsfingerprint": {"waarde"}}},
     # de enige uitzondering op een voortgangstabel (besluit BN-610-1, optie a, strikt): het
     # tijdstip van de herstelcontrole van de AV1-engine bij elke start (vervanging.py,
     # recover_replacements/_set_status), ook zonder upgrade gemeten

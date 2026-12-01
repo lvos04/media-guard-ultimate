@@ -148,6 +148,17 @@
             "pauze_reden"
           ],
           "reden": "actuele pauzereden van een baan (runtime, bv. geen GPU in de test); de instellingen van de baan worden vergeleken"
+        },
+        "staat": {
+          "rijen": [
+            {
+              "sleutel": "ai_veiligheidsfingerprint",
+              "kolommen": [
+                "waarde"
+              ]
+            }
+          ],
+          "reden": "hash van de mediacode (o.a. uitvoerder.py), de FFmpeg-hoofdversie en het AI-contract: verandert bewust bij elke release die die code raakt en trekt dan de AI-toestemming in; de toestemming zelf (functie) en het auditlog worden wel vergeleken, net als alle andere sleutels van staat"
         }
       }
     }
