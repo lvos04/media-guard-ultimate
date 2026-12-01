@@ -911,7 +911,12 @@ async def tick(ctx: AppContext, *, sessions: bool = True) -> dict[str, Any]:
     ensure_legacy_rows(ctx, servers)
     out: dict[str, Any] = {"queued": collect_handoffs(ctx, servers)}
     if not servers:
-        _close_without_servers(ctx)
+        # Een ingestelde server die (nog) niet gevolgd wordt, bv. sleutel ontbreekt of is
+        # onleesbaar na een update: open overdrachten wachten op hem (harde eis). Alleen zonder
+        # enige ingestelde server valt er niets te verversen of te testen.
+        if not any(s.enabled and s.url and s.url_source == "ingesteld"
+                   for s in M.all_servers(ctx)):
+            _close_without_servers(ctx)
         if ctx.state_get("mediaserver_hold_active"):
             await apply_hold(ctx, False)
             await apply_hold(ctx, False)
