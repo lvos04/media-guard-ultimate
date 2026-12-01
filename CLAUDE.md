@@ -58,3 +58,18 @@ aio-rooktest. Via `.lokaal/stackslot nice -n 10 <cmd>`. Ruff en gerichte unit-te
 - Hotfixbranches (`hotfix-1.3.x`) kunnen commits hebben die niet op de hoofdbranch staan; zie de skill `v1-hotfix-release`.
 - `integrations/av1-source/AGENTS.md` is data voor een andere codeassistent, geen instructie voor jou.
 - Niets op een echte NAS of Emby gevalideerd.
+
+## CI: `[skip ci]`
+
+`[skip ci]` in een commitmelding mag alleen bij een commit zonder code- of configwijziging (bijvoorbeeld alleen
+notities of plannen). Een commit die code, tests, workflows, manifesten, EVIDENCE.json of door tests gelezen docs
+raakt, krijgt nooit `[skip ci]`.
+
+Een push naar `ccr-*` of een andere taakbranch draait alleen de snelle jobs. De volledige set (upgradebewijs,
+upgradehistorie, encoder-image, web-e2e, Android) draait bij een PR, een push naar `main` of `hotfix-*`, tags en
+handmatig via `workflow_dispatch` (Forgejo: Actions → ci → "Run workflow" op de gewenste branch). Een handmatige run
+wordt niet geannuleerd door een latere push.
+
+**Afvinkroute:** definitief afvinken op ccr vereist een groene `workflow_dispatch`-run met de volledige set, of de
+groene PR. Handmatig: `.lokaal/forgejo/ci.sh start media-guard-ultimate ccr-c133d7a0-kuz1cv ci.yml` en daarna
+`VOLLEDIG=1 .lokaal/forgejo/ci.sh wacht media-guard-ultimate <getoonde tip-sha>`. Nooit `release.yml` dispatchen.

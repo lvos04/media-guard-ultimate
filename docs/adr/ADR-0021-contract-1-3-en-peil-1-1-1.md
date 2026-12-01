@@ -82,10 +82,11 @@
      `test_uitzonderingen_hebben_elk_een_reden_en_raken_de_voortgang_niet` bewaakt dit met een toegestane lijst
      (`TOEGESTAAN`): elke andere regel is rood.
    - *Waar het draait*: in-process op elke push (`apps/core/tests/test_upgradebewijs.py`: de fixture met de core van
-     nu); met Docker op elke push als "core-kandidaat" (runtime van de vorige release + core en release-manifest van
+     nu); met Docker als "core-kandidaat" op elke PR, push naar `main`/`hotfix-*` en handmatige run (runtime van de vorige release + core en release-manifest van
      deze commit, `deploy/upgradebewijs/Dockerfile.kandidaat`; een volledige AIO-build duurt uren); en in `release.yml`
      op het **echte** kandidaat-image vóór `publish` (publish hangt ervan af). De core-kandidaat is geen releasebewijs:
      het encode-, web- en fork-deel is dan dat van de vorige release.
+     De GitHub-spiegel (`.github/workflows`) is bewust niet aangepast en draait nog de oude volledige set op elke push.
    - *Nooit leeg groen (QA-review contract 1.3):* een lege of halve meting vóór de upgrade is een **rode** poort, nooit
      "niets verloren". `dekking()` eist dat `core/mediaguard.db` en `encode/app.db` gemeten zijn, dat elke tabel van de
      fixture minstens zoveel rijen heeft als `rows_per_table` (behalve de runtime-tabellen `sessions`,
@@ -94,7 +95,7 @@
    - *De vorige release is echt de vorige (QA-review contract 1.3):* `upgradebewijs.py volgorde` leest anoniem de tags
      en de digest uit GHCR (de pakketten zijn publiek, §2.1). Fout als de tag `<versie>-aio` niet gepubliceerd is, als
      de gepinde digest niet die van de tag is, of als er een nieuwere release is. Kandidaat-tags (`…-aio-kandidaat-…`)
-     tellen niet. Op elke push: vorige = de laatst gepubliceerde release (na een release is de CI rood tot
+     tellen niet. In `ci.yml`: vorige = de laatst gepubliceerde release (na een release is de CI rood tot
      `vorige-release.json` en de fixture zijn bijgewerkt). In `release.yml`: vorige < versie en vorige = de hoogste
      gepubliceerde release onder de versie (ook bij een patch op een oudere lijn). Is de registry niet leesbaar, dan is
      het rood: niet vast te stellen = niet bewezen.

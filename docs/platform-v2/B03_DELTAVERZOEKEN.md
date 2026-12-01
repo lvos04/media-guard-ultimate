@@ -41,7 +41,8 @@ vorige release (`deploy/upgradebewijs/vorige-release.json`: 1.2.2-aio op digest)
 vult de poort na de eerste start), daarna de nieuwe versie; per tabel rijen + inhoud vóór/na (punt 3), readback via de
 API (inloggen, instellingen, 11 leesroutes), en terugzetten met de vorige image en de snapshot (punt 4). Uitzonderingen
 alleen met reden in `tests/fixtures/aio/upgradebewijs-uitzonderingen.json`; het rapport toont ze. Gate: `release.yml`
-job `upgradebewijs` vóór `publish`; op elke push als core-kandidaat (`ci.yml`) en in-process
+job `upgradebewijs` vóór `publish`; op elke PR, push naar `main`/`hotfix-*` en handmatige run als core-kandidaat
+(`ci.yml`) en in-process op elke push
 (`apps/core/tests/test_upgradebewijs.py`). Punten (a)–(c) hieronder zijn daarmee opgelost. Niet op een echte NAS.
 
 **Stand 2026-11-11 (Δ-MG-DUAL, ADR-0022 punt 9):** de eerste release met een schemawijziging sinds 1.2.2 (migratie
