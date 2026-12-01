@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.3.4 (hotfix)
+
+Herstelt het vastlopen van de kern in 1.3.3 en de VMAF-meting van de AV1-encoder.
+- De kern loopt niet meer vast: geen schemacontrole meer per query en geen exclusief mapslot
+  per schrijfactie (een gewone schrijfactie neemt het slot gedeeld). Een webhook en zijn
+  analysejob worden in één transactie vastgelegd.
+- VMAF-meting: bron en resultaat vergelijken hetzelfde beeld (startoffset gelijkgetrokken) en
+  het proefstuk is exact. Een proefstuk met een negatieve voorspelde besparing stopt de encode.
+- AV1-taken die eerder mislukten op „Kwaliteit te laag”, starten niet vanzelf opnieuw. Plan ze
+  opnieuw in via **AV1 Studio → Wachtrij**: selecteer de mislukte taken en kies **Opnieuw
+  proberen** (ook in het taakdetail; `POST /jobs/{id}/opnieuw`). Begin met een paar
+  afleveringen uit één reeks en controleer de nieuwe VMAF in het joblog.
+- Zet de AV1-engine en de CPU-baan pas weer aan als 1.3.4 30 minuten stabiel draait.
+
+Het schema is gelijk aan dat van 1.3.3. Sim-getest; NIET GEVALIDEERD: echte NAS, echte
+anime-bestanden, Intel Arc/QSV. Bijwerken: [updatedraaiboek](deploy/truenas/BIJWERKEN.md).
+
 ## 1.3.3 (hotfix)
 
 Herstelt vier problemen na de update van 1.2.2 en het eerste gebruik van 1.3.x.
