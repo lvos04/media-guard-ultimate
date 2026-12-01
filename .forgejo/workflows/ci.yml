@@ -3,7 +3,17 @@ name: ci
 on:
   push:
     branches: ["**"]
+    # Alleen plannen en notities zonder test of job die ze leest. docs/** en andere .md blijven
+    # staan: tests lezen docs/platform-v2, docs/*.md, README.md, MEDIAGUARD_GOAL.md en meer.
+    paths-ignore: &notities
+      - ".lokaal/**"
+      - "CLAUDE.md"
+      - "AGENTS.md"
+      - "STATUS.md"
+      - "VERVOLGPUNTEN.md"
+      - "ESCALATIES.md"
   pull_request:
+    paths-ignore: *notities
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:
@@ -33,9 +43,11 @@ on:
 permissions:
   contents: read
 
+# Zware jobs (upgradebewijs, upgradehistorie, encoder-image, e2e-deel van web) draaien bij pull_request, push naar
+# main of hotfix-*, tags, schedule en workflow_dispatch; een push naar ccr-* of een andere taakbranch krijgt de snelle set.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' && !startsWith(github.ref, 'refs/tags/') && github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/hotfix-') }}
 
 env:
   FFMPEG_HDR10PLUS_VERSION: "8.1.3"
@@ -78,7 +90,7 @@ jobs:
 
   upgradehistorie:
     name: herstart en gegevensbehoud met historische releases
-    if: github.event_name != 'schedule' && format('{0}', inputs.dagproeven) != 'false'
+    if: github.event_name != 'schedule' && format('{0}', inputs.dagproeven) != 'false' && (github.event_name != 'push' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/hotfix-') || startsWith(github.ref, 'refs/tags/'))
     runs-on: ubuntu-24.04
     timeout-minutes: 100
     steps:
@@ -147,13 +159,13 @@ jobs:
           "$RUNNER_TEMP/validator/bin/jl-manifest" validate --strict deploy/manifest/mediaguard.manifest.yaml
 
   # HARDE EIS (contract 1.3 §2.3 regel 7b, §12; C1.3-MGU-03): kijkgeschiedenis en MediaGuard-voortgang blijven altijd
-  # beschikbaar. Op elke push: de echte vorige release (op digest) start op de gevulde fixture, daarna de runtime van die
-  # release met de kern en encoder van deze commit (deploy/upgradebewijs/Dockerfile.kandidaat); per tabel vóór/na vergelijken,
+  # beschikbaar. Op elke PR, push naar main/hotfix-* en handmatig: de echte vorige release (op digest) start op de
+  # gevulde fixture, daarna de runtime van die release met de kern en encoder van deze commit (deploy/upgradebewijs/Dockerfile.kandidaat); per tabel vóór/na vergelijken,
   # readback via de API en terugzetten (vorige image + snapshot). Het releasebewijs met het echte kandidaat-image draait
   # in release.yml vóór publish.
   upgradebewijs:
     name: upgradebewijs (vorige release → kern en encoder van deze commit)
-    if: github.event_name != 'schedule' && format('{0}', inputs.dagproeven) != 'false' && format('{0}', inputs.upgradebewijs) != 'false'
+    if: github.event_name != 'schedule' && format('{0}', inputs.dagproeven) != 'false' && format('{0}', inputs.upgradebewijs) != 'false' && (github.event_name != 'push' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/hotfix-') || startsWith(github.ref, 'refs/tags/'))
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -258,7 +270,8 @@ jobs:
   encoder-image:
     name: encoder-image en FFmpeg-bewijs
     if: >
-      (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/') && !startsWith(github.ref_name, 'release/v')) ||
+      (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/hotfix-'))) ||
+      github.event_name == 'pull_request' ||
       github.event_name == 'schedule' ||
       (github.event_name == 'workflow_dispatch' && (format('{0}', inputs.heavy) == 'true' || format('{0}', inputs.encoderbewijs) == 'true'))
     runs-on: ubuntu-24.04
@@ -272,13 +285,18 @@ jobs:
       - name: bepalen welke encoderproef nodig is
         id: proef
         env:
-          VOOR: ${{ github.event.before }}
+          VOOR: ${{ github.event.before || github.event.pull_request.base.sha }}
           BEWIJS: ${{ inputs.encoderbewijs }}
           HEAVY: ${{ inputs.heavy }}
         run: |
           bewijs=false
           suite=false
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            # handmatige afvinkrun op ccr: een encoderwijziging t.o.v. main vraagt het FFmpeg-bewijs; geen basis = bewijs
+            git fetch -q --no-tags origin main 2>/dev/null || true
+            VOOR="$(git merge-base origin/main HEAD 2>/dev/null || true)"
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == push || "$GITHUB_EVENT_NAME" == pull_request || "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
             if ! git cat-file -e "${VOOR}^{commit}" 2>/dev/null; then
               bewijs=true
             else
@@ -339,6 +357,9 @@ jobs:
     if: github.event_name != 'schedule' && format('{0}', inputs.dagproeven) != 'false'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    env:
+      # lint, typecheck en unit altijd; build, pakketscan, startproef en e2e alleen in de volledige set
+      VOLLEDIG: ${{ (github.event_name != 'push' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/hotfix-') || startsWith(github.ref, 'refs/tags/')) }}
     steps:
       - uses: https://code.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - name: Werkkopie voor deze job
@@ -351,6 +372,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: core voor e2e (echte core, geen mocks)
+        if: env.VOLLEDIG == 'true'
         run: |
           python -m venv "$RUNNER_TEMP/corevenv"
           "$RUNNER_TEMP/corevenv/bin/pip" install -e "$MG_CI_BRON/apps/core"
@@ -367,17 +389,22 @@ jobs:
         run: npm run test:unit
         working-directory: ${{ steps.bron.outputs.pad }}/apps/web
       - run: npm run build
+        if: env.VOLLEDIG == 'true'
         working-directory: ${{ steps.bron.outputs.pad }}/apps/web
       - name: Volledig productie-webpakket scannen
+        if: env.VOLLEDIG == 'true'
         working-directory: ${{ steps.bron.outputs.pad }}/apps/web
         run: bash tests/scan-webpakket.sh
       - name: Verpakt webprogramma starten en herstarten via beide AIO-startpaden
+        if: env.VOLLEDIG == 'true'
         working-directory: ${{ steps.bron.outputs.pad }}/apps/web
         run: '"$RUNNER_TEMP/corevenv/bin/python" tests/start-webpakket.py'
       - name: playwright browsers
+        if: env.VOLLEDIG == 'true'
         working-directory: ${{ steps.bron.outputs.pad }}/apps/web
         run: npx playwright install --with-deps chromium
       - name: e2e (playwright start core + web zelf, zie playwright.config.ts)
+        if: env.VOLLEDIG == 'true'
         working-directory: ${{ steps.bron.outputs.pad }}/apps/web
         env:
           MG_E2E_PYTHON: ${{ runner.temp }}/corevenv/bin/python
