@@ -1276,11 +1276,16 @@ def nl_percent(value: float) -> str:
 
 
 def sample_arguments(arguments: list[str], start: float, output: str) -> list[str]:
-    """Hetzelfde commando op een stukje van SAMPLE_SECONDS vanaf ``start``."""
+    """Hetzelfde commando op een stukje van SAMPLE_SECONDS vanaf ``start``.
+
+    ``-ss`` met milliseconden: de VMAF-meting zoekt de bron op exact dezelfde waarde
+    (vroeger afgerond op hele seconden: tot een halve seconde verschoven). De beeldtijden
+    blijven zoals in de echte encode (hervatpunten): geen afronding op het fps-raster."""
     out = list(arguments)
     position = out.index("-i")
-    out[position:position] = ["-ss", f"{start:.0f}"]
-    out[-1:] = ["-t", str(SAMPLE_SECONDS), output]
+    out[position:position] = ["-ss", f"{start:.3f}"]
+    out[-1:] = ["-t", str(SAMPLE_SECONDS), "-fps_mode", "passthrough", "-enc_time_base:v", "-1",
+                output]
     return out
 
 
@@ -1404,7 +1409,8 @@ async def _sample_phase(
     from app.kwaliteit import compute_vmaf, measure_prefix, vmaf_available
 
     arguments = build(start_factor)
-    if (minimum <= 0 and not steer) or duration < SAMPLE_MIN_DURATION or "-i" not in arguments:
+    # Ook zonder minimum: een voorspelde besparing van 0 % of minder stopt de encode.
+    if duration < SAMPLE_MIN_DURATION or "-i" not in arguments:
         return None, start_factor, None
     steer = steer and await vmaf_available()
     total = VMAF_STEER_SAMPLES if steer else 1
@@ -1432,6 +1438,11 @@ async def _sample_phase(
                 sample.unlink()
             break
         size, measured_factor = sample.stat().st_size, factor
+        if window_bytes:
+            # Vergelijk beeld met beeld: het venster telt alleen videopakketten, het proefstuk
+            # draagt ook audio, ondertitels en alle bijlagen (lettertypen) mee.
+            video = await packet_windows(sample, float(SAMPLE_SECONDS), window=1e9)
+            size = sum(video.values()) if video else size
         if not steer:
             break
         _set_detail(database, job_id, f"VMAF meten {attempt}/{total}",
@@ -1470,6 +1481,10 @@ async def _sample_phase(
     append_job_log(database, job_id, "info",
                    f"Proefstuk: verwachte besparing ± {nl_percent(saving)} "
                    f"(minimum {nl_percent(minimum)})")
+    if saving <= 0:
+        return (f"proefstuk van {SAMPLE_SECONDS} s: geen besparing verwacht "
+                f"(± {nl_percent(saving)}); origineel behouden, niet volledig omgezet"), \
+            measured_factor, None
     if minimum > 0 and saving < minimum - SAMPLE_MARGIN:
         return (f"proefstuk van {SAMPLE_SECONDS} s: verwachte besparing ± {nl_percent(saving)} "
                 f"onder minimum {nl_percent(minimum)}; origineel behouden, niet volledig "

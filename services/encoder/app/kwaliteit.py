@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import re
 import shutil
@@ -110,6 +111,66 @@ async def run_measure(command: list[str], *, prefix: list[str] | None = None,
                 await reader
 
 
+# Beide kanten gelijk voor de vergelijking (gebruikersrapport 1.3.3, anime): zelfde
+# beginpunt (beeld k naast beeld k), zelfde schaal, bereik (limited) en 10-bit-formaat.
+NORMALIZE = ("setpts=PTS-STARTPTS,scale=1920:1080:flags=bicubic:out_range=tv,"
+             "format=yuv420p10le")
+
+
+async def video_timing(path: Path) -> tuple[float, float | None]:
+    """(begin van het beeldspoor ten opzichte van de bestandsstart, beeldsnelheid).
+    (0.0, None) als ffprobe het niet kan zeggen; dan blijft de oude uitlijning."""
+    try:
+        process = await asyncio.create_subprocess_exec(
+            "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+            "stream=start_time,r_frame_rate:format=start_time", "-of", "json", str(path),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    except OSError:
+        return 0.0, None
+    try:
+        output, _ = await asyncio.wait_for(process.communicate(), timeout=60)
+        data = json.loads(output or b"{}")
+        stream = data["streams"][0]
+        offset = float(stream["start_time"]) - float(data["format"]["start_time"])
+    except TimeoutError:
+        with suppress(ProcessLookupError):
+            process.kill()
+        return 0.0, None
+    except (ValueError, KeyError, IndexError, TypeError):
+        return 0.0, None
+    num, _, den = str(stream.get("r_frame_rate") or "").partition("/")
+    try:
+        rate: float | None = float(num) / float(den or 1)
+    except (ValueError, ZeroDivisionError):
+        rate = None
+    return max(0.0, offset), rate if rate and 1.0 <= rate <= 300.0 else None
+
+
+async def aligned_inputs(result: Path, source: Path, start_second: float, duration: float,
+                         result_start_second: float | None = None) -> list[str]:
+    """Invoeropties waarmee beeld k van het resultaat naast beeld k van de bron komt.
+
+    ``-ss`` telt vanaf de bestandsstart, en die bepaalt het vroegste spoor. Valt bij de
+    encode een spoor weg met een andere begintijd (bv. een extra dub), dan schuift het
+    beeld in de oude meting een stuk op: VMAF 2-60 bij een foutloze encode. Daarom
+    zoeken beide kanten op hun eigen beeldspoor, midden tussen twee beelden (geen
+    beeld op de grens dat aan de ene kant wel en aan de andere kant niet meetelt).
+
+    Een proefstuk (``result_start_second``) begint zelf bij exact dezelfde ``-ss`` op de
+    bron (zie ``uitvoerder.sample_arguments``) en wordt vanaf het begin gelezen."""
+    if result_start_second is None:
+        result_offset, _rate = await video_timing(result)
+        source_offset, rate = await video_timing(source)
+        start = start_second
+        if rate:
+            start = (math.floor(start * rate) + 0.5) / rate
+        result_ss, source_ss = start + result_offset, start + source_offset
+    else:
+        result_ss, source_ss = result_start_second, start_second
+    return ["-ss", f"{max(0.0, result_ss):.3f}", "-t", str(duration), "-i", str(result),
+            "-ss", f"{max(0.0, source_ss):.3f}", "-t", str(duration), "-i", str(source)]
+
+
 async def vmaf_available() -> bool:
     try:
         process = await asyncio.create_subprocess_exec(
@@ -173,26 +234,13 @@ async def vmaf_sample(
     if not await vmaf_available():
         return None, "libvmaf ontbreekt in ffmpeg"
     sample_duration = min(30.0, max(0.5, duration))
-    result_start = start_second if result_start_second is None else result_start_second
     command = [
         "ffmpeg",
         "-hide_banner",
-        "-ss",
-        str(max(0.0, result_start)),
-        "-t",
-        str(sample_duration),
-        "-i",
-        str(result),
-        "-ss",
-        str(max(0.0, start_second)),
-        "-t",
-        str(sample_duration),
-        "-i",
-        str(source),
+        *await aligned_inputs(result, source, start_second, sample_duration,
+                              result_start_second),
         "-lavfi",
-        "[0:v]scale=1920:1080:flags=bicubic[a];"
-        "[1:v]scale=1920:1080:flags=bicubic[b];"
-        "[a][b]libvmaf=n_threads=4",
+        f"[0:v]{NORMALIZE}[a];[1:v]{NORMALIZE}[b];[a][b]libvmaf=n_threads=4",
         "-f",
         "null",
         "-",
@@ -235,12 +283,8 @@ async def ssim_sample(
 ) -> tuple[float | None, str | None]:
     """SSIM van één steekproef: (score, None) of (None, Nederlandse reden)."""
     command = [
-        "ffmpeg", "-hide_banner", "-ss", str(max(0.0, start_second)), "-t", str(duration),
-        "-i", str(result), "-ss", str(max(0.0, start_second)), "-t", str(duration),
-        "-i", str(source), "-lavfi",
-        "[0:v]scale=1920:1080:flags=bicubic,format=yuv420p[a];"
-        "[1:v]scale=1920:1080:flags=bicubic,format=yuv420p[b];[a][b]ssim",
-        "-f", "null", "-",
+        "ffmpeg", "-hide_banner", *await aligned_inputs(result, source, start_second, duration),
+        "-lavfi", f"[0:v]{NORMALIZE}[a];[1:v]{NORMALIZE}[b];[a][b]ssim", "-f", "null", "-",
     ]
     code, output, problem = await run_measure(command, prefix=prefix, timeout=timeout)
     if problem:
