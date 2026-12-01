@@ -79,3 +79,85 @@ def test_zonder_ingestelde_server_blijft_de_wachtrij_leeg(ctx):  # type: ignore[
     row = ctx.db.fetch_one("SELECT result, done_at FROM mediaserver_pending "
                            "WHERE transaction_id=?", (txn,))
     assert row["result"] == "skipped" and row["done_at"]
+
+
+# -- ronde 2 (review 1.3.5) --------------------------------------------------------------------
+def test_ontdekte_server_zonder_sleutel_sluit_overdracht(ctx):  # type: ignore[no-untyped-def]
+    # server 1 automatisch gevonden (geen adres ingevuld), sleutel ontbreekt of is onleesbaar
+    ctx.state_set("mediaserver_discovery",
+                  {"servers": [{"kind": "emby", "url": "http://emby:8096"}]})
+    txn = _open_overdracht(ctx)
+    assert M.followed(ctx) == []
+    asyncio.run(S.tick(ctx, sessions=False))
+    row = ctx.db.fetch_one("SELECT result, done_at FROM mediaserver_pending "
+                           "WHERE transaction_id=?", (txn,))
+    assert (row["result"], row["done_at"]) == (None, None), dict(row)
+
+
+def test_extra_server_sleutel_terug_overdracht_krijgt_een_taak(ctx):  # type: ignore[no-untyped-def]
+    sid = M.add(ctx, "jellyfin", "http://127.0.0.1:1", "Jelly", "test")
+    txn = _open_overdracht(ctx)  # ontstaan terwijl de sleutel ontbrak: geen taak per server
+    asyncio.run(S.tick(ctx, sessions=False))
+    ctx.secrets.set(M.secret_name(sid), "abc", "test")  # sleutel terug
+    assert [s.id for s in M.followed(ctx)] == [sid]
+    for _ in range(3):
+        asyncio.run(S.tick(ctx, sessions=False))
+    n = ctx.db.fetch_one("SELECT COUNT(*) AS n FROM mediaserver_server_results "
+                         "WHERE transaction_id=? AND server_id=?", (txn, sid))["n"]
+    assert n == 1
+
+
+def test_sleutel_terug_overdracht_afgerond(ctx, monkeypatch):  # type: ignore[no-untyped-def]
+    sid = M.add(ctx, "jellyfin", "http://127.0.0.1:1", "Jelly", "test")
+    txn = _open_overdracht(ctx)
+    asyncio.run(S.tick(ctx, sessions=False))
+    assert ctx.db.fetch_one("SELECT done_at FROM mediaserver_pending WHERE transaction_id=?",
+                            (txn,))["done_at"] is None
+
+    async def ververst(c, _client, srv):  # type: ignore[no-untyped-def]
+        c.db.execute("UPDATE mediaserver_server_results SET refreshed_at=? WHERE server_id=?",
+                     (utcnow(), srv.id))
+        return 1
+
+    async def getest(c, _client, srv):  # type: ignore[no-untyped-def]
+        c.db.execute("UPDATE mediaserver_server_results SET result='ok', done_at=? "
+                     "WHERE server_id=? AND done_at IS NULL", (utcnow(), srv.id))
+        return 1
+
+    monkeypatch.setattr(S, "refresh_pending", ververst)
+    monkeypatch.setattr(S, "run_playback_tests", getest)
+    ctx.secrets.set(M.secret_name(sid), "abc", "test")
+    asyncio.run(S.tick(ctx, sessions=False))
+    row = ctx.db.fetch_one("SELECT result, done_at FROM mediaserver_pending "
+                           "WHERE transaction_id=?", (txn,))
+    assert row["result"] == "ok" and row["done_at"]
+
+
+def test_verse_installatie_ruimt_direct_op(ctx):  # type: ignore[no-untyped-def]
+    middag = datetime.now().astimezone().replace(hour=13, minute=0, second=0, microsecond=0)
+    ctx.state_set("app.version", {"version": __version__, "previous": None,
+                                  "fresh_install": True,
+                                  "first_seen": (middag - timedelta(minutes=5)).astimezone(
+                                      UTC).isoformat(timespec="seconds")})
+    assert housekeeping.due_now(ctx, middag)
+
+
+@pytest.mark.parametrize("first_seen", ["x", "toekomst"])
+def test_onleesbare_of_toekomstige_first_seen_wacht_een_nacht(ctx, first_seen):  # type: ignore[no-untyped-def]
+    middag = datetime.now().astimezone().replace(hour=13, minute=0, second=0, microsecond=0)
+    if first_seen == "toekomst":  # klok liep voor bij de eerste start
+        _upgrade_om(ctx, middag + timedelta(days=400))
+    else:
+        ctx.state_set("app.version", {"version": __version__, "previous": "1.3.3",
+                                      "fresh_install": False, "first_seen": "x"})
+    assert not housekeeping.due_now(ctx, middag)
+    seen = datetime.fromisoformat(ctx.state_get("app.version")["first_seen"])
+    assert seen == middag  # herschreven naar nu
+    assert housekeeping.due_now(ctx, (middag + timedelta(days=1)).replace(hour=4, minute=30))
+
+
+def test_upgrade_vlak_voor_het_slot_ruimt_om_0415_op(ctx):  # type: ignore[no-untyped-def]
+    # gedocumenteerd venster: start tussen 00:00 en 04:15 → ronde om 04:15 dezelfde dag
+    now = datetime.now().astimezone().replace(hour=4, minute=14, second=0, microsecond=0)
+    _upgrade_om(ctx, now)
+    assert housekeeping.due_now(ctx, now + timedelta(minutes=1))

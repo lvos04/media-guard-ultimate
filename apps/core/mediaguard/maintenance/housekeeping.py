@@ -236,10 +236,17 @@ def _upgraded_after_slot(ctx: AppContext, now: datetime) -> bool:
         return False
     try:
         first = datetime.fromisoformat(str(info.get("first_seen")))
+        if first.tzinfo is None:
+            first = first.replace(tzinfo=UTC)
+        ok = first <= now
     except ValueError:
-        return True  # onleesbaar: bij twijfel bewaren
-    if first.tzinfo is None:
-        first = first.replace(tzinfo=UTC)
+        ok = False
+    if not ok:
+        # onleesbaar of in de toekomst (klok liep voor): telt als nu en wordt herschreven, zodat
+        # het bewaren één nacht duurt en de nachtronde nooit voorgoed uitblijft
+        first = now
+        ctx.state_set(notices.VERSION_KEY, {**info, "first_seen": now.astimezone(UTC).isoformat(
+            timespec="seconds")})
     return first > now.replace(hour=BACKUP_HOUR, minute=BACKUP_MINUTE, second=0, microsecond=0)
 
 

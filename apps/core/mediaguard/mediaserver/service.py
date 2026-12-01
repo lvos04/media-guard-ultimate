@@ -398,18 +398,22 @@ def collect_handoffs(ctx: AppContext, servers: list[M.ServerConf] | None = None)
 
 
 def ensure_legacy_rows(ctx: AppContext, servers: list[M.ServerConf]) -> None:
-    """Upgrade van 1.2.2: open overdrachten van vóór deze versie hebben nog geen taak per server.
-    Server 1 (de bestaande koppeling) neemt ze over met de stand uit ``mediaserver_pending``
-    (al ververst, wachttijd en pogingen van de afspeeltest), zodat niets dubbel of niet gebeurt."""
-    if not any(s.legacy for s in servers):
-        return
-    ctx.db.execute(
-        "INSERT OR IGNORE INTO mediaserver_server_results(transaction_id,server_id,refreshed_at,"
-        "test_after,attempts,result,detail_nl,done_at,created_at) "
-        "SELECT p.transaction_id, ?, p.refreshed_at, p.test_after, p.attempts, p.result, "
-        "p.detail_nl, p.done_at, p.created_at FROM mediaserver_pending p WHERE p.done_at IS NULL "
+    """Open overdrachten zonder enige taak per server (van vóór 1.3.0, of ontstaan terwijl geen
+    server gevolgd werd, bv. sleutel ontbrak) krijgen een taak per gevolgde server, met de stand
+    uit ``mediaserver_pending`` (al ververst, wachttijd en pogingen van de afspeeltest), zodat
+    niets dubbel, niet of nooit gebeurt."""
+    ids = [int(r["transaction_id"]) for r in ctx.db.fetch_all(
+        "SELECT p.transaction_id FROM mediaserver_pending p WHERE p.done_at IS NULL "
         "AND NOT EXISTS (SELECT 1 FROM mediaserver_server_results r WHERE "
-        "r.transaction_id=p.transaction_id)", (M.LEGACY_ID,))
+        "r.transaction_id=p.transaction_id)")]
+    for srv in servers if ids else []:
+        ctx.db.execute(
+            "INSERT OR IGNORE INTO mediaserver_server_results(transaction_id,server_id,"
+            "refreshed_at,test_after,attempts,result,detail_nl,done_at,created_at) "
+            "SELECT p.transaction_id, ?, p.refreshed_at, p.test_after, p.attempts, p.result, "
+            "p.detail_nl, p.done_at, p.created_at FROM mediaserver_pending p "
+            "WHERE p.transaction_id IN (SELECT value FROM json_each(?))",
+            (srv.id, json.dumps(ids)))
 
 
 def _warn_changed_paths(ctx: AppContext, sid: int, label: str) -> None:
@@ -909,10 +913,10 @@ async def tick(ctx: AppContext, *, sessions: bool = True) -> dict[str, Any]:
     ensure_legacy_rows(ctx, servers)
     out: dict[str, Any] = {"queued": collect_handoffs(ctx, servers)}
     if not servers:
-        # Een ingestelde server die (nog) niet gevolgd wordt, bv. sleutel ontbreekt of is
-        # onleesbaar na een update: open overdrachten wachten op hem (harde eis). Alleen zonder
-        # enige ingestelde server valt er niets te verversen of te testen.
-        if not any(s.enabled and s.url and s.url_source == "ingesteld"
+        # Een server die (nog) niet gevolgd wordt, bv. sleutel ontbreekt of is onleesbaar na een
+        # update, of adres alleen ontdekt: open overdrachten wachten op hem (harde eis). Alleen
+        # zonder enige ingeschakelde server met adres of sleutel valt er niets te doen.
+        if not any(s.enabled and (s.url or ctx.secrets.exists(s.secret_name))
                    for s in M.all_servers(ctx)):
             _close_without_servers(ctx)
         if ctx.state_get("mediaserver_hold_active"):

@@ -17,6 +17,9 @@ versie, met de standaard rootstart en als vaste app-gebruiker, en controleert:
    instellingen, mediaserver …); de meting van vóór de start wordt met de meting na de stop
    vergeleken met dezelfde regels als het upgradebewijs (``scripts/upgradebewijs.py``: elk
    verschil in een kolom van vóór is een fout, behalve de uitzonderingen met reden).
+   Tijdvenster: de eerste start van een nieuwe versie ruimt niets op tot de eerstvolgende
+   nachtronde. Een start tussen 00:00 en 04:15 lokale tijd valt in de ronde van 04:15 op
+   dezelfde dag; laat de rooktest daarom niet over 04:15 heen lopen.
 
 Alleen standaardbibliotheek; draait op de GitHub-runner als root (``sudo``) omdat de
 mappen eigendom van 568 moeten zijn, net als op TrueNAS.
