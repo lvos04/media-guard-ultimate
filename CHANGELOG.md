@@ -1,29 +1,29 @@
 # Changelog
 
-## 1.3.5 (hotfix, in voorbereiding)
+## 1.3.5 (hotfix)
 
-Versie 1.3.4 wordt overgeslagen: die is nooit uitgebracht, omdat de rooktest vóór publicatie
-gegevensverlies bij de eerste start vond. 1.3.5 bevat alles van 1.3.4 hieronder, plus:
+Versie 1.3.4 is overgeslagen: die is nooit uitgebracht, omdat de rooktest vóór publicatie
+gegevensverlies bij de eerste start vond. 1.3.5 herstelt dat en bevat alles wat voor 1.3.4
+bedoeld was. Wijzigingen sinds 1.3.3:
+- De kern loopt niet meer vast: geen schemacontrole meer per query en geen exclusief mapslot
+  per schrijfactie (een gewone schrijfactie neemt het slot gedeeld). Een webhook en zijn
+  analysejob worden in één transactie vastgelegd; de webhook antwoordt direct.
+- VMAF-meting: bron en resultaat vergelijken hetzelfde beeld (startoffset gelijkgetrokken) en
+  het proefstuk is exact. Een proefstuk met een negatieve voorspelde besparing stopt de encode.
 - De eerste start van een nieuwe versie wist niets: het nachtonderhoud (bewaartermijnen voor
   grab/import-beslissingen, gebeurtenissen en verstuurde meldingen) loopt pas in de eerste
   nachtronde (04:15) ná de update.
-- Een open mediaserver-overdracht (verversen, afspeeltest) wordt niet meer als „overgeslagen”
-  afgesloten zolang er een ingestelde mediaserver is, ook als zijn sleutel (nog) ontbreekt of
-  onleesbaar is. Alleen zonder ingestelde mediaserver blijft de wachtrij leeg zoals voorheen.
+- Een open mediaserver-overdracht (verversen, afspeeltest) blijft open zolang een
+  ingeschakelde mediaserver is ingesteld, gevonden of een opgeslagen sleutel heeft. Alleen
+  zonder zo'n server blijft de wachtrij leeg zoals voorheen.
 
-## 1.3.4 (hotfix, niet uitgebracht)
-
-Herstelt het vastlopen van de kern in 1.3.3 en de VMAF-meting van de AV1-encoder.
-- De kern loopt niet meer vast: geen schemacontrole meer per query en geen exclusief mapslot
-  per schrijfactie (een gewone schrijfactie neemt het slot gedeeld). Een webhook en zijn
-  analysejob worden in één transactie vastgelegd.
-- VMAF-meting: bron en resultaat vergelijken hetzelfde beeld (startoffset gelijkgetrokken) en
-  het proefstuk is exact. Een proefstuk met een negatieve voorspelde besparing stopt de encode.
-- AV1-taken die eerder mislukten op „Kwaliteit te laag”, starten niet vanzelf opnieuw. Plan ze
-  opnieuw in via **AV1 Studio → Wachtrij**: selecteer de mislukte taken en kies **Opnieuw
-  proberen** (ook in het taakdetail; `POST /jobs/{id}/opnieuw`). Begin met een paar
-  afleveringen uit één reeks en controleer de nieuwe VMAF in het joblog.
-- Zet de AV1-engine en de CPU-baan pas weer aan als 1.3.4 30 minuten stabiel draait.
+Voor de gebruiker:
+- AV1-taken die eerder mislukten op „Kwaliteit te laag” (bij een bestaande installatie kunnen
+  dat er honderden zijn), starten niet vanzelf opnieuw. Plan ze opnieuw in via **AV1 Studio →
+  Wachtrij**: selecteer de mislukte taken en kies **Opnieuw proberen** (ook in het taakdetail;
+  `POST /jobs/{id}/opnieuw`). Begin met een paar afleveringen uit één reeks en controleer de
+  nieuwe VMAF in het joblog.
+- Zet de AV1-engine en de CPU-baan pas weer aan als 1.3.5 30 minuten stabiel draait.
 
 Het schema is gelijk aan dat van 1.3.3. Sim-getest; NIET GEVALIDEERD: echte NAS, echte
 anime-bestanden, Intel Arc/QSV. Bijwerken: [updatedraaiboek](deploy/truenas/BIJWERKEN.md).
