@@ -311,3 +311,39 @@ def test_pre_grab_answers_while_database_is_busy(client, ctx, hooks):
     service.flush_logs()
     assert ctx.db.fetch_one("SELECT COUNT(*) AS n FROM hook_decisions WHERE "
                             "hook='pre_grab'")["n"] >= 1
+
+
+def test_crash_tussen_event_en_analysejob_laat_geen_half_event_achter(client, ctx, hooks,
+                                                                     monkeypatch):
+    """Review 1.3.4: crashte de core na de commit van het event maar vóór jobs.enqueue, dan
+    stond het event vast zonder analyse en werd elke nieuwe zending 'duplicate' zonder job."""
+    from mediaguard.hooks import service
+
+    url = "/api/v1/hooks/arr-webhook/sonarr-anime"
+    headers = {"X-MediaGuard-Hook-Key": ANIME_KEY}
+
+    class Crash(BaseException):  # zoals een kill: geen gewone foutafhandeling
+        pass
+
+    def crash(*_a, **_k):
+        raise Crash
+
+    monkeypatch.setattr(service.jobs, "enqueue", crash)
+    with pytest.raises(Crash):
+        service.store_webhook(ctx, "sonarr-anime", webhook_download())
+    monkeypatch.undo()
+    # één transactie: het event is er niet half, dus de volgende zending wordt gewoon opgeslagen
+    assert ctx.db.fetch_one("SELECT COUNT(*) AS n FROM import_events")["n"] == 0
+    r = client.post(url, json=webhook_download(), headers=headers).json()
+    assert r["status"] == "stored" and r["job_id"]
+
+    # een event zonder analyse van vóór 1.3.4 krijgt bij de volgende zending alsnog zijn job
+    ctx.db.execute("UPDATE import_events SET analysis_job_id=NULL")
+    ctx.db.execute("DELETE FROM jobs")
+    eerste = client.post(url, json=webhook_download(), headers=headers).json()
+    tweede = client.post(url, json=webhook_download(), headers=headers).json()
+    assert eerste["status"] == tweede["status"] == "duplicate"
+    assert eerste["job_id"] and tweede["job_id"] == eerste["job_id"]
+    assert ctx.db.fetch_one("SELECT analysis_job_id FROM import_events")[0] == eerste["job_id"]
+    assert ctx.db.fetch_one("SELECT COUNT(*) AS n FROM jobs WHERE job_type="
+                            "'analysis.post_import'")["n"] == 1
