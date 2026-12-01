@@ -439,6 +439,12 @@ def _episodes(payload: dict[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
+def _wake_jobs(ctx: AppContext, job_id: int | None) -> None:
+    runner = ctx.services.get("jobs")
+    if job_id is not None and runner is not None:
+        runner.wake()
+
+
 def store_webhook(ctx: AppContext, instance_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     event = str(payload.get("eventType") or "Unknown")[:64]
     if event == "Test":
@@ -467,6 +473,39 @@ def store_webhook(ctx: AppContext, instance_id: str, payload: dict[str, Any]) ->
         basis = f"{family}|" + dumps(payload)
     key = hashlib.sha256(basis.encode()).hexdigest()
     now = utcnow()
+
+    def plan_analysis(eid: int) -> int | None:
+        # in de transactie van het event: een crash ertussen laat geen event zonder analyse achter
+        if event not in IMPORT_EVENTS:
+            return None
+        chain = profiles.build_chain(instance_id=instance_id, series_id=series.get("id"),
+                                     movie_id=movie.get("id"))
+        if ctx.config.value("hooks.post_import_analysis", chain):
+            media_info = (file.get("mediaInfo") or {})
+            job_id = jobs.enqueue(
+                ctx.db, "analysis.post_import",
+                {"instance_id": instance_id, "event_id": eid,
+                 "kind": "movie_file" if movie else "episode_file",
+                 "provider_id": file.get("id"), "file_path": file.get("path"),
+                 "release_title": release.get("releaseTitle") or file.get("sceneName"),
+                 "download_id": download_id,
+                 "series": {"id": series.get("id"), "tvdb_id": series.get("tvdbId"),
+                            "imdb_id": series.get("imdbId"),
+                            "series_type": series.get("type") or series.get("seriesType")}
+                 if series else None,
+                 "movie": {"id": movie.get("id"), "tmdb_id": movie.get("tmdbId"),
+                           "imdb_id": movie.get("imdbId"), "title": movie.get("title"),
+                           "year": movie.get("year")}
+                 if movie else None,
+                 "episodes": episodes, "media_info": media_info},
+                instance_id=instance_id, target_type="movie_file" if movie else "episode_file",
+                target_id=file.get("id"), idempotency_key=f"pia:{instance_id}:{key}",
+                created_by=f"hook:{instance_id}")
+            ctx.db.execute("UPDATE import_events SET analysis_job_id=? WHERE id=?",
+                           (job_id, eid))
+            return job_id
+        return None
+
     with ctx.db.transaction() as conn:
         if event in IMPORT_EVENTS and download_id and not file_key:
             # Sonarr's 'Import voltooid' (eventType Download met episodeFiles, zonder
@@ -488,8 +527,12 @@ def store_webhook(ctx: AppContext, instance_id: str, payload: dict[str, Any]) ->
         if cur.rowcount == 0:
             row = conn.execute("SELECT id, analysis_job_id FROM import_events WHERE "
                                "instance_id=? AND idempotency_key=?", (instance_id, key)).fetchone()
-            return {"status": "duplicate", "event_id": row["id"],
-                    "job_id": row["analysis_job_id"], "event_type": event}
+            job_id = row["analysis_job_id"]
+            if job_id is None:  # event van vóór 1.3.4 zonder analyse: alsnog inplannen
+                job_id = plan_analysis(int(row["id"]))
+            _wake_jobs(ctx, job_id)
+            return {"status": "duplicate", "event_id": row["id"], "job_id": job_id,
+                    "event_type": event}
         event_id = int(cur.lastrowid or 0)
         if event in ("Grab", "Download", "Upgrade"):
             title = release.get("releaseTitle") or file.get("sceneName") or payload.get(
@@ -514,36 +557,8 @@ def store_webhook(ctx: AppContext, instance_id: str, payload: dict[str, Any]) ->
                         for lang in (file.get("languages") or release.get("languages") or [])]),
                  series.get("id"), movie.get("id"), dumps(episode_ids), dumps(episodes),
                  file.get("id"), file.get("path"), key, now))
-    job_id = None
-    if event in IMPORT_EVENTS:
-        chain = profiles.build_chain(instance_id=instance_id, series_id=series.get("id"),
-                                     movie_id=movie.get("id"))
-        if ctx.config.value("hooks.post_import_analysis", chain):
-            media_info = (file.get("mediaInfo") or {})
-            job_id = jobs.enqueue(
-                ctx.db, "analysis.post_import",
-                {"instance_id": instance_id, "event_id": event_id,
-                 "kind": "movie_file" if movie else "episode_file",
-                 "provider_id": file.get("id"), "file_path": file.get("path"),
-                 "release_title": release.get("releaseTitle") or file.get("sceneName"),
-                 "download_id": download_id,
-                 "series": {"id": series.get("id"), "tvdb_id": series.get("tvdbId"),
-                            "imdb_id": series.get("imdbId"),
-                            "series_type": series.get("type") or series.get("seriesType")}
-                 if series else None,
-                 "movie": {"id": movie.get("id"), "tmdb_id": movie.get("tmdbId"),
-                           "imdb_id": movie.get("imdbId"), "title": movie.get("title"),
-                           "year": movie.get("year")}
-                 if movie else None,
-                 "episodes": episodes, "media_info": media_info},
-                instance_id=instance_id, target_type="movie_file" if movie else "episode_file",
-                target_id=file.get("id"), idempotency_key=f"pia:{instance_id}:{key}",
-                created_by=f"hook:{instance_id}")
-            ctx.db.execute("UPDATE import_events SET analysis_job_id=? WHERE id=?",
-                           (job_id, event_id))
-            runner = ctx.services.get("jobs")
-            if runner is not None:
-                runner.wake()
+        job_id = plan_analysis(event_id)
+    _wake_jobs(ctx, job_id)
     if event in ("SeriesAdd", "MovieAdded") and (series.get("id") or movie.get("id")):
         # anime die via Seerr in de gewone instantie belandt → anime-instantie
         from mediaguard.routing.api import enqueue_check
