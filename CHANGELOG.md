@@ -1,6 +1,17 @@
 # Changelog
 
-## 1.3.4 (hotfix)
+## 1.3.5 (hotfix, in voorbereiding)
+
+Versie 1.3.4 wordt overgeslagen: die is nooit uitgebracht, omdat de rooktest vóór publicatie
+gegevensverlies bij de eerste start vond. 1.3.5 bevat alles van 1.3.4 hieronder, plus:
+- De eerste start van een nieuwe versie wist niets: het nachtonderhoud (bewaartermijnen voor
+  grab/import-beslissingen, gebeurtenissen en verstuurde meldingen) loopt pas in de eerste
+  nachtronde (04:15) ná de update.
+- Een open mediaserver-overdracht (verversen, afspeeltest) wordt niet meer als „overgeslagen”
+  afgesloten zolang er een ingestelde mediaserver is, ook als zijn sleutel (nog) ontbreekt of
+  onleesbaar is. Alleen zonder ingestelde mediaserver blijft de wachtrij leeg zoals voorheen.
+
+## 1.3.4 (hotfix, niet uitgebracht)
 
 Herstelt het vastlopen van de kern in 1.3.3 en de VMAF-meting van de AV1-encoder.
 - De kern loopt niet meer vast: geen schemacontrole meer per query en geen exclusief mapslot

@@ -224,10 +224,31 @@ def run_nightly(ctx: AppContext) -> dict[str, Any]:
     return result
 
 
+def _upgraded_after_slot(ctx: AppContext, now: datetime) -> bool:
+    """Startte deze versie (upgrade) ná de nachtronde van vandaag? Dan wist retentie nog niets:
+    de eerste start van een nieuwe versie laat alle vastgelegde gegevens staan (harde eis,
+    rooktest 1.3.3 → 1.3.4); de eerstvolgende nachtronde ruimt gewoon op. Een verse
+    installatie heeft niets van vóór de start te bewaren."""
+    from mediaguard import notices
+
+    info = notices.version_info(ctx)
+    if info.get("fresh_install"):
+        return False
+    try:
+        first = datetime.fromisoformat(str(info.get("first_seen")))
+    except ValueError:
+        return True  # onleesbaar: bij twijfel bewaren
+    if first.tzinfo is None:
+        first = first.replace(tzinfo=UTC)
+    return first > now.replace(hour=BACKUP_HOUR, minute=BACKUP_MINUTE, second=0, microsecond=0)
+
+
 def due_now(ctx: AppContext, now: datetime | None = None) -> bool:
     """Eén keer per nacht rond 04:15 lokale tijd."""
     now = now or datetime.now().astimezone()
     if (now.hour, now.minute) < (BACKUP_HOUR, BACKUP_MINUTE):
+        return False
+    if _upgraded_after_slot(ctx, now):
         return False
     last = (ctx.state_get("maintenance.last_nightly", {}) or {}).get("at")
     if not last:
