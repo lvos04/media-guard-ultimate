@@ -21,10 +21,10 @@ STAPPEN_P6.md, onderdeel N-P6-05.
   voordat je overgaat. Houd cache en staging op dezelfde werkdataset.
 - Voor een draaiende installatie volg je eerst [Een bestaande MediaGuard bijwerken](BIJWERKEN.md).
   Dat draaiboek bevat de inventaris, nulmeting, beslissing per installatiewijze en terugweg.
-- Gebruik de gepubliceerde AIO van MediaGuard 1.3.3. Vergelijk de digest uit het formulier
+- Gebruik de gepubliceerde AIO van MediaGuard 1.3.5. Vergelijk de digest uit het formulier
   hieronder met `digests.json` en lees `upgradebewijs.md` voor de overgang van 1.2.2 naar
-  1.3.3. Laat RPO en RTO (D16) open tot de beheerder de hersteldoelen heeft vastgesteld.
-  [Release v1.3.3](https://github.com/lvos04/media-guard-ultimate/releases/tag/v1.3.3) · [Installatiemanifest](../manifest/mediaguard.manifest.yaml)
+  1.3.5. Laat RPO en RTO (D16) open tot de beheerder de hersteldoelen heeft vastgesteld.
+  [Release v1.3.5](https://github.com/lvos04/media-guard-ultimate/releases/tag/v1.3.5) · [Installatiemanifest](../manifest/mediaguard.manifest.yaml)
 
 ## Formulier
 
@@ -43,7 +43,7 @@ De oude app blijft als terugval gestopt zodra de vervangende app de datasets geb
 | Application Name | | `mediaguard` bij een eerste installatie. |
 | General | Notes | Optioneel. Leg hier geen aanmeldgegevens vast. |
 | Image Configuration | Repository | `ghcr.io/lvos04/mediaguard-core` |
-| | Tag | `1.3.3-aio@sha256:7788bee604aadbb41d1cf53efab54710f71e04047a17917549b6d8556635b8cd`. Weigert het formulier het digestdeel, vul dan `1.3.3-aio` in. Controleer in beide gevallen de opgehaalde digest bij **Na het opslaan**. |
+| | Tag | `1.3.5-aio@sha256:595fac17bbc76673e08e56e912b4189420ce34dac3053e049a4fefc89c7466d0`. Weigert het formulier het digestdeel, vul dan `1.3.5-aio` in. Controleer in beide gevallen de opgehaalde digest bij **Na het opslaan**. |
 | | Pull Policy | *Pull the image if it is not already present on host*. |
 | Container Configuration | Hostname / Entrypoint / Command | Leeg bij een eerste installatie. |
 | | Timezone | De bevestigde tijdzone. |
@@ -53,7 +53,7 @@ De oude app blijft als terugval gestopt zodra de vervangende app de datasets geb
 | | Devices | Leeg. Gebruik de GPU-keuze onder **Resources Configuration**. |
 | Security Context Configuration | Privileged | Uit. |
 | | Capabilities | Voeg niets toe. |
-| | Custom User | Uit. De appdiensten gebruiken 568:568. In 1.3.3 geeft de bewaker na de opslagvoorbereiding ook zijn rootrechten op en draait web met een aparte UID met beperkte rechten. |
+| | Custom User | Uit. De appdiensten gebruiken 568:568. In 1.3.5 geeft de bewaker na de opslagvoorbereiding ook zijn rootrechten op en draait web met een aparte UID met beperkte rechten. |
 | Network Configuration | Host Network | Uit bij een eerste installatie. |
 | | Ports → Add | TCP, containerpoort → hostpoort: `30080 → 30080` (web en API), `38989 → 38989` (Sonarr Series), `38990 → 38990` (Sonarr Anime), `37878 → 37878` (Radarr Films), `37879 → 37879` (Radarr Animefilms). Bevestig dat de poorten vrij zijn vóór het opslaan. |
 | Portal Configuration | Add | Naam **MediaGuard**, HTTP, hostpoort van web en pad `/`. Gebruik de host van de app. |
@@ -97,7 +97,7 @@ dezelfde containerpoort voor web en de aangepaste portal.
    repository en tag `repo_digests` uit de alleen-lezen methode `app.image.query`
    met de [TrueNAS WebSocket Client](https://github.com/truenas/api_client), passend
    bij de TrueNAS-versie. Stop bij een afwijking of ontbrekende teruglezing.
-2. Controleer de ingebouwde healthcheck en het opstartlog. In 1.3.3
+2. Controleer de ingebouwde healthcheck en het opstartlog. In 1.3.5
    verlaagt de healthcheck eerst haar rechten naar 568:568, zet zij
    `no_new_privs` en controleert zij het verse bewakerstatusbestand én de interne
    readiness van de kern. Er is bij een rootstart een kort venster vóór de rechtenwissel.
