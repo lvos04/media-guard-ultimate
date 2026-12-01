@@ -161,3 +161,17 @@ def test_upgrade_vlak_voor_het_slot_ruimt_om_0415_op(ctx):  # type: ignore[no-un
     now = datetime.now().astimezone().replace(hour=4, minute=14, second=0, microsecond=0)
     _upgrade_om(ctx, now)
     assert housekeeping.due_now(ctx, now + timedelta(minutes=1))
+
+
+def test_opnieuw_upgraden_na_terugzetten_wacht_weer_een_nacht(ctx):  # type: ignore[no-untyped-def]
+    # upgradebewijs 1.2.2 (schemaproef): 1.2.2 op de geüpgradede database herschrijft
+    # app.version naar 1.2.2; de nieuwe upgrade krijgt dan een verse first_seen
+    middag = datetime.now().astimezone().replace(hour=13, minute=0, second=0, microsecond=0)
+    ctx.state_set("app.version", {"version": "1.2.2", "previous": __version__,
+                                  "fresh_install": False, "first_seen": OUD})
+    ctx.db.execute("INSERT INTO hook_decisions(ts,instance_id,hook,decision) VALUES (?,?,?,?)",
+                   (OUD, "sonarr-series", "pre_grab", "accept"))
+    assert not housekeeping.due_now(ctx, middag)
+    assert "nightly" not in maint.run_cycle(ctx, middag)
+    assert ctx.db.fetch_one("SELECT COUNT(*) AS n FROM hook_decisions")["n"] == 1
+    assert ctx.state_get("app.version")["previous"] == "1.2.2"
