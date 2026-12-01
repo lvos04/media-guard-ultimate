@@ -45,6 +45,9 @@ HOOKGUARD_PORT = 38102
 RECOVERY_SERVICES = frozenset({"core", "web", "hookguard"})
 # Sonarr/Radarr sluiten bij SIGTERM hun database; daarna pas SIGKILL
 FORK_STOP_GRACE = 15.0
+# core/recovery: zo lang na de start (tot het eerste goede antwoord) geldt traag opstartwerk
+# niet als vastlopen (verslag 2026-12-01: kill -9 tijdens schemaherstel en eerste scans)
+STARTUP_LIMIT = 900.0
 # de web-server draait als eigen gebruiker zonder toegang tot /config (sleutels, database)
 # en zonder de groepen van de app-gebruiker; standaard 'nobody'
 WEB_UID = 65534
@@ -112,6 +115,12 @@ class Spec:
     busy_aware: bool = False
     child_cpu: int = -1
     busy_skips: int = 0
+    # Opstartwerk (schemaherstel, eerste sync, scans): tot het eerste goede antwoord en hooguit
+    # zoveel seconden na de start telt een misser niet; status "starting" i.p.v. een kill
+    startup_limit: float = 0.0
+    ready: bool = False
+    # Python-dienst met faulthandler op SIGUSR1: bij elke misser een stackdump in het log
+    stack_dump: bool = False
     # core/recovery: nooit herstarten zolang het proces de database migreert
     migration_guard: bool = False
     migrating: dict | None = field(default=None, repr=False)
@@ -254,11 +263,11 @@ def build_specs(env: dict[str, str]) -> list[Spec]:
              wait_for=[fork_port(env, i, d) for i, _k, d in FORKS],
              wait_for_timeout=float(_env_int(env, "MG_AIO_FORK_WAIT", 20)),
              health=f"http://{INTERNAL_HOST}:{CORE_PORT}/api/v1/health", grace=90,
-             stop_rank=9, migration_guard=True),
+             stop_rank=9, migration_guard=True, startup_limit=STARTUP_LIMIT, stack_dump=True),
         Spec("recovery", [python, "-m", "mediaguard"],
              {**core_env, "MG_ROLE": "recovery", "MG_PORT": str(RECOVERY_PORT)},
              health=f"http://{INTERNAL_HOST}:{RECOVERY_PORT}/api/v1/health", grace=90,
-             stop_rank=8, migration_guard=True),
+             stop_rank=8, migration_guard=True, startup_limit=STARTUP_LIMIT, stack_dump=True),
     ]
     specs = [
         Spec("encode",
@@ -616,6 +625,7 @@ class Supervisor:
             return
         spec.started_at = time.monotonic()
         spec.fails = 0
+        spec.ready = False
         spec.child_cpu = -1
         self.log(f"{spec.name} gestart (pid {spec.proc.pid})")
 
@@ -755,7 +765,14 @@ class Supervisor:
             ok = self.probe(spec.health, timeout=spec.probe_timeout)
             busy = self._busy(spec)  # altijd meten, zodat de volgende vergelijking klopt
             if ok:
+                if not spec.ready and spec.startup_limit:
+                    self.log(f"{spec.name} is opgestart")
                 spec.fails = 0
+                spec.ready = True
+                continue
+            if self._starting(spec, now):
+                self.log(f"{spec.name} is bezig met opstarten (nog geen antwoord); "
+                         "geen herstart")
                 continue
             if busy:
                 # traag antwoord, maar de encodes rekenen gewoon door: niet herstarten
@@ -767,12 +784,29 @@ class Supervisor:
                 continue
             spec.fails += 1
             self.log(f"{spec.name} reageert niet ({spec.fails}/{limit})")
+            if spec.stack_dump:
+                self._dump_stack(spec)  # vóór een herstart: waar hangt het proces?
             if spec.fails >= limit:
                 spec.hang_restarts += 1
                 self.log(f"{spec.name} hangt: wordt herstart")
                 self._terminate(proc, grace=10.0)
                 restarted.append(spec.name)
         return restarted
+
+    @staticmethod
+    def _starting(spec: Spec, now: float) -> bool:
+        return not spec.ready and now - spec.started_at < spec.startup_limit
+
+    def _dump_stack(self, spec: Spec) -> None:
+        """faulthandler in het proces (``__main__``) schrijft alle threads naar zijn stderr."""
+        if spec.proc is None or isinstance(spec.proc, WebProcess):
+            return
+        try:
+            os.kill(spec.proc.pid, signal.SIGUSR1)
+        except OSError as exc:
+            self.log(f"stackdump van {spec.name} niet opgevraagd: {exc}")
+            return
+        self.log(f"stackdump van {spec.name} opgevraagd (regels [{spec.name}] in het log)")
 
     def _migrating(self, spec: Spec) -> bool:
         """Migreert dit proces de database (markering met zijn eigen pid)?"""
@@ -836,6 +870,7 @@ class Supervisor:
         for spec in self.specs:
             running = spec.proc is not None and spec.proc.poll() is None
             state = ("migrating" if running and spec.migrating else
+                     "starting" if running and self._starting(spec, now) else
                      "running" if running and spec.fails == 0 else
                      "unresponsive" if running else "restarting")
             services[spec.name] = {
@@ -851,7 +886,8 @@ class Supervisor:
                 "migrating": spec.migrating}
         essential = ("core", "web")
         healthy = not self.schema_recovery and all(
-            services[n]["state"] in ("running", "migrating") for n in essential if n in services
+            services[n]["state"] in ("running", "migrating", "starting")
+            for n in essential if n in services
         )
         state = {"updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                  "healthy": healthy, "services": services}

@@ -254,6 +254,66 @@ def test_hung_service_is_restarted_and_state_written(tmp_path):
     assert ok.proc.poll() is not None
 
 
+def test_core_krijgt_geduld_bij_het_opstarten_maar_niet_daarna(tmp_path, monkeypatch):
+    """Verslag 2026-12-01: kill -9 tijdens opstartwerk. Tot het eerste goede antwoord (hooguit
+    STARTUP_LIMIT) is de core 'starting'; daarna herstart een echte hang hem wel, met stackdump."""
+    by = {s.name: s for s in aio.build_specs({"PATH": os.environ["PATH"]})}
+    for name in ("core", "recovery"):
+        assert by[name].startup_limit == aio.STARTUP_LIMIT >= 600 and by[name].stack_dump
+    script = ("import faulthandler, signal, sys, time\n"
+              "faulthandler.register(signal.SIGUSR1, all_threads=True)\n"
+              "print('klaar', flush=True)\n"
+              "def vastgelopen_in_de_lus():\n"
+              "    time.sleep(60)\n"
+              "vastgelopen_in_de_lus()\n")
+    core = aio.Spec("core", [sys.executable, "-c", script], {"PATH": os.environ["PATH"]},
+                    health="http://127.0.0.1:9/api/v1/health", grace=0, startup_limit=60,
+                    stack_dump=True)
+    sup = aio.Supervisor([core], None, None, max_fails=2)
+    antwoord = [False]
+    monkeypatch.setattr(sup, "probe", lambda url, timeout=5.0: antwoord[0])
+    sup.start(core)
+    try:
+        deadline = time.monotonic() + 10
+        while "klaar\n" not in core.recent:  # faulthandler staat (in de AIO: grace 90 s)
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        start = core.started_at
+        for _ in range(5):  # traag opstartwerk: geen misser, geen kill
+            assert sup.check_health(now=start + 30) == [] and core.fails == 0
+        assert sup.snapshot(now=start + 30)["services"]["core"]["state"] == "starting"
+        assert sup.snapshot(now=start + 30)["healthy"]
+        antwoord[0] = True
+        assert sup.check_health(now=start + 40) == [] and core.ready
+        antwoord[0] = False  # daarna echt vast: wel herstarten, eerst een stackdump
+        proc = core.proc
+        assert sup.check_health(now=start + 70) == [] and core.fails == 1
+        deadline = time.monotonic() + 10
+        while not any("vastgelopen_in_de_lus" in r for r in core.recent):
+            assert time.monotonic() < deadline, list(core.recent)
+            time.sleep(0.05)
+        assert sup.check_health(now=start + 100) == ["core"]
+        assert proc.poll() is not None
+    finally:
+        sup.stop(budget=2)
+
+
+def test_opstartgeduld_houdt_op_na_de_limiet(tmp_path, monkeypatch):
+    core = aio.Spec("core", [sys.executable, "-c", "import time; time.sleep(60)"],
+                    {"PATH": os.environ["PATH"]}, health="http://127.0.0.1:9/api/v1/health",
+                    grace=0, startup_limit=60)
+    sup = aio.Supervisor([core], None, None, max_fails=2)
+    monkeypatch.setattr(sup, "probe", lambda url, timeout=5.0: False)
+    sup.start(core)
+    try:
+        start = core.started_at
+        assert sup.check_health(now=start + 59) == []
+        assert sup.check_health(now=start + 61) == [] and core.fails == 1
+        assert sup.check_health(now=start + 91) == ["core"]
+    finally:
+        sup.stop(budget=2)
+
+
 def test_successful_health_probes_are_not_logged():
     assert aio.quiet_line('INFO:     127.0.0.1:5 - "GET /api/v1/health HTTP/1.1" 200 OK')
     assert aio.quiet_line('127.0.0.1 - "GET /ping HTTP/1.1" 200')

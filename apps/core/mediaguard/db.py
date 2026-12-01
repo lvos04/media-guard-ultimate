@@ -33,6 +33,12 @@ MIGRATION_MARKER_GLOB = "migratie-bezig-*.json"
 MIGRATION_LOCK_WAIT_S = 6 * 3600  # een ander proces migreert: zo lang geduld
 MIGRATION_FAILED_FILE = "migratie-mislukt.json"  # laatste mislukte migratie (met de fout)
 ANALYSIS_LIMIT = 1000
+# De volledige schemacontrole opent de kern- en encoderdatabases opnieuw. Per query (1.3.0 t/m
+# 1.3.3) hield dat op trage opslag de event loop vast, en bij elke schrijfactie wachtte ze op de
+# schrijvende encoder (verslag 2026-12-01). Het kernschema blijft per schrijftransactie exact
+# gecontroleerd (_check_write_schema, onder het schrijfslot); een nieuwer schema elders ziet de
+# kern hooguit zo laat, net als de schemawachter in app.py.
+SCHEMA_RECHECK_S = 1.0
 LOGGER = logging.getLogger(__name__)
 
 
@@ -135,10 +141,14 @@ class Database:
         self._lock = threading.RLock()
         self._local = threading.local()
         self.read_only = False
+        self._schema_ok_until = 0.0
 
     # -- verbinding -----------------------------------------------------------------
     def _connect(self) -> sqlite3.Connection:
-        self.require_writable()
+        now = time.monotonic()
+        if self.read_only or now >= self._schema_ok_until:
+            self.require_writable()
+            self._schema_ok_until = now + SCHEMA_RECHECK_S
         conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
         if conn is None:
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -179,9 +189,11 @@ class Database:
         if self.check_schema():
             raise schema.SchemaTooNew()
 
-    def startup_lock(self, *, blocking: bool = True) -> contextlib.AbstractContextManager[None]:
+    def startup_lock(self, *, blocking: bool = True,
+                     shared: bool = False) -> contextlib.AbstractContextManager[None]:
         return schema.startup_locks(
             self.path.parent, schema.encoder_dir(self.path.parent), blocking=blocking,
+            shared=shared,
         )
 
     def initialize(self, *, pre_update_set: Path | None = None,
@@ -423,7 +435,7 @@ class Database:
     # -- helpers --------------------------------------------------------------------
     @contextmanager
     def _write_transaction(self, *, blocking: bool = True) -> Iterator[sqlite3.Connection]:
-        with self.startup_lock(blocking=blocking):
+        with self.startup_lock(blocking=blocking, shared=True):
             if not self._lock.acquire(blocking=blocking):
                 raise BlockingIOError
             try:

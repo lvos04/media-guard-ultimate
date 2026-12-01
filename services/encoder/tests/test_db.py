@@ -327,3 +327,31 @@ def test_av1_migratiescript_blijft_in_de_getoetste_transactie(tmp_path, monkeypa
         ).fetchone() is None
         toekomst = conn.execute("SELECT 1 FROM schema_versie WHERE versie=999").fetchone()
         assert toekomst == ((1,) if fout == "nieuwer_schema" else None)
+
+
+def test_gewone_schrijver_deelt_de_mapsloten_met_de_kern(tmp_path: Path) -> None:
+    """1.3.4: een gewone encoderschrijfactie houdt kern- en encodermap gedeeld vast. In 1.3.3
+    exclusief, waardoor elke kernschrijfactie (op de event loop) op de encoder wachtte."""
+    import fcntl
+    import os
+
+    (tmp_path / "core").mkdir()
+    cfg = replace(settings, config_root=tmp_path / "encode",
+                  database_path=tmp_path / "encode" / "app.db", backup_root=tmp_path / "archief")
+    db = Database(cfg)
+    db.initialize()
+    gezien: list[str] = []
+    with db.connection() as conn:
+        conn.execute("UPDATE instelling SET max_gelijktijdige_encodes=1 WHERE id=1")
+        for folder in (tmp_path / "core", tmp_path / "encode"):
+            fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)  # 1.3.3: BlockingIOError
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                with pytest.raises(BlockingIOError):  # migratie/herstel blijft uitgesloten
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                gezien.append(folder.name)
+            finally:
+                os.close(fd)
+        conn.commit()
+    assert gezien == ["core", "encode"]

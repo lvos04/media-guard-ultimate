@@ -6,6 +6,7 @@ import json
 import sqlite3
 import subprocess
 import sys
+import time
 from contextlib import closing
 from pathlib import Path
 
@@ -13,6 +14,7 @@ import pytest
 from fastapi.testclient import TestClient
 from test_upgradebewijs import ub
 
+from mediaguard import db as db_module
 from mediaguard import emergency
 from mediaguard.app import create_app
 from mediaguard.config import Settings
@@ -179,6 +181,8 @@ sys.exit(1)
                 with closing(sqlite3.connect(gewijzigd_pad)) as conn, conn:
                     conn.execute(toevoeging)
                 voor = ub.meet(tmp_path, intern=True)
+                # een nieuwer encoderschema ziet een ander proces binnen SCHEMA_RECHECK_S (1.3.4)
+                time.sleep(db_module.SCHEMA_RECHECK_S + 0.1)
                 assert worker.communicate("schrijf\n", timeout=10)[0] == ""
                 assert worker.returncode == 0
                 for route in ("/api/v1/health", "/healthz", "/readyz", "/connector/v1/health"):

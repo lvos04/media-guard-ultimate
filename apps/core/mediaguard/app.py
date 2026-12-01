@@ -234,7 +234,7 @@ class SchemaRecovery:
             await self.app(scope, receive, send)
             return
         try:
-            if scope["path"].startswith("/api/v1/hooks/"):
+            if scope["path"].startswith(("/api/v1/hooks/pre-grab", "/api/v1/hooks/pre-import")):
                 from mediaguard.hooks.api import BUSY_NL, POOL, SCHEMA_BUDGET_S
 
                 try:  # hooks: eigen threads en een vaste termijn (zie hooks/api.py)

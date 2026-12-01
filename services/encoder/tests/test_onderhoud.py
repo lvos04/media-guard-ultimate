@@ -214,7 +214,7 @@ def test_bezette_map_leidt_tot_begrensd_opnieuw_reserveren(tmp_path, monkeypatch
     eerste = None
 
     @contextmanager
-    def bezet_bij_hercontrole(*, blocking=True):
+    def bezet_bij_hercontrole(*, blocking=True, shared=False):
         nonlocal pogingen, eerste
         if not blocking:
             pogingen += 1
@@ -222,7 +222,7 @@ def test_bezette_map_leidt_tot_begrensd_opnieuw_reserveren(tmp_path, monkeypatch
                 eerste = time.monotonic()
             if time.monotonic() - eerste < 0.15:
                 raise BlockingIOError
-        with lock(blocking=blocking):
+        with lock(blocking=blocking, shared=shared):
             yield
 
     monkeypatch.setattr(db, "startup_lock", bezet_bij_hercontrole)
