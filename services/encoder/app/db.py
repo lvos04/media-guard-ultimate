@@ -38,7 +38,7 @@ class SchemaTooNew(MigrationError):
 
 
 @contextmanager
-def _folder_lock(folder: Path, *, blocking: bool) -> Iterator[None]:
+def _folder_lock(folder: Path, *, blocking: bool, shared: bool = False) -> Iterator[None]:
     folder = folder.resolve()
     folders: set[Path] = getattr(_locked, "folders", set())
     _locked.folders = folders
@@ -47,7 +47,8 @@ def _folder_lock(folder: Path, *, blocking: bool) -> Iterator[None]:
         return
     fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+        fcntl.flock(fd, mode if blocking else mode | fcntl.LOCK_NB)
         folders.add(folder)
         try:
             yield
@@ -155,7 +156,9 @@ class Database:
         with ExitStack() as held:
             while True:
                 # Open het juiste bestand onder de mapsloten, wacht op SQLite erbuiten.
-                with self.startup_lock(blocking=blocking):
+                # Gewone schrijvers delen de mapsloten (kern en encoder hebben elk een eigen
+                # database); alleen migratie, herstel en exclusieve bewerkingen sluiten uit.
+                with self.startup_lock(blocking=blocking, shared=not exclusive):
                     conn = held.enter_context(closing(
                         self.connect() if blocking else self._connect_nowait()
                     ))
@@ -164,7 +167,7 @@ class Database:
                     conn.execute("PRAGMA locking_mode=EXCLUSIVE")
                 conn.execute("BEGIN EXCLUSIVE" if exclusive else "BEGIN IMMEDIATE")
                 try:
-                    held.enter_context(self.startup_lock(blocking=False))
+                    held.enter_context(self.startup_lock(blocking=False, shared=not exclusive))
                 except BlockingIOError:
                     held.close()  # De andere slothouder kan zelf op SQLite wachten.
                     if not blocking:
@@ -184,12 +187,12 @@ class Database:
             yield conn
 
     @contextmanager
-    def startup_lock(self, *, blocking: bool = True) -> Iterator[None]:
+    def startup_lock(self, *, blocking: bool = True, shared: bool = False) -> Iterator[None]:
         # Zelfde volgorde en mappen als kern en AIO-bewaker.
         with ExitStack() as locks:
             for folder in (self._core_database().parent, self.path.parent):
                 if folder.is_dir():
-                    locks.enter_context(_folder_lock(folder, blocking=blocking))
+                    locks.enter_context(_folder_lock(folder, blocking=blocking, shared=shared))
             yield
 
     def check_schema(

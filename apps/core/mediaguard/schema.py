@@ -24,8 +24,12 @@ class SchemaTooNew(RuntimeError):
 
 
 @contextmanager
-def startup_lock(folder: Path, *, blocking: bool = True) -> Iterator[None]:
-    """Vergrendel de datamap zonder een nieuw bestand bij een geweigerde start."""
+def startup_lock(folder: Path, *, blocking: bool = True, shared: bool = False) -> Iterator[None]:
+    """Vergrendel de datamap zonder een nieuw bestand bij een geweigerde start.
+
+    ``shared``: een gewone schrijfactie. Die sluit alleen een exclusieve houder uit (migratie,
+    herstel, omwisseling), niet de gewone schrijvers van kern en encoder: hun SQLite-database
+    regelt dat zelf. Exclusief liet de kern op elke encoderschrijfactie wachten (1.3.3)."""
     folder = folder.resolve()
     folders: set[Path] = getattr(_locked, "folders", set())
     _locked.folders = folders
@@ -34,7 +38,8 @@ def startup_lock(folder: Path, *, blocking: bool = True) -> Iterator[None]:
         return
     fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+        fcntl.flock(fd, mode if blocking else mode | fcntl.LOCK_NB)
         folders.add(folder)
         try:
             yield
@@ -45,12 +50,13 @@ def startup_lock(folder: Path, *, blocking: bool = True) -> Iterator[None]:
 
 
 @contextmanager
-def startup_locks(core: Path, encode: Path, *, blocking: bool = True) -> Iterator[None]:
+def startup_locks(core: Path, encode: Path, *, blocking: bool = True,
+                  shared: bool = False) -> Iterator[None]:
     """Alle ingangen nemen de bestaande mappen in dezelfde volgorde."""
     with ExitStack() as locks:
         for folder in (core, encode):
             if folder.is_dir():
-                locks.enter_context(startup_lock(folder, blocking=blocking))
+                locks.enter_context(startup_lock(folder, blocking=blocking, shared=shared))
         yield
 
 

@@ -10,13 +10,13 @@ import logging
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request
 from starlette.requests import ClientDisconnect
 
 from mediaguard import jobs
 from mediaguard.audio import inventory
 from mediaguard.audio.evaluate import AudioPolicy, evaluate_inventory, validate_claims
-from mediaguard.context import AppContext, get_app_context
+from mediaguard.context import AppContext
 from mediaguard.db import dumps, utcnow
 from mediaguard.encoding import service as enc
 from mediaguard.encoding.client import EncoderError, get_encoder_client
@@ -131,10 +131,13 @@ async def pre_import(request: Request) -> dict[str, Any]:
     return await _decide(request, request.app.state.ctx, service.pre_import)
 
 
-@router.post("/arr-webhook/{instance_id}")
-async def arr_webhook(instance_id: str, request: Request,
-                      ctx: AppContext = Depends(get_app_context)) -> dict[str, Any]:
-    _authenticate(request, ctx, instance_id)
+@router.post("/arr-webhook/{instance_id}", status_code=202)
+async def arr_webhook(instance_id: str, request: Request) -> dict[str, Any]:
+    # Eerst duurzaam vastleggen (import_events), dan 202; de analyse volgt als job. Geen
+    # termijn met 503 zoals bij pre-grab/pre-import: Sonarr/Radarr sturen een webhook niet
+    # opnieuw (verslag 2026-12-01: OnGrab verloren). Alle databasewerk buiten de event loop.
+    ctx: AppContext = request.app.state.ctx
+    await asyncio.to_thread(_authenticate, request, ctx, instance_id)
     payload = await _json(request)
     return await asyncio.to_thread(service.store_webhook, ctx, instance_id, payload)
 

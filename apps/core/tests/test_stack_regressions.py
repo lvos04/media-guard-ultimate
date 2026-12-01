@@ -64,7 +64,7 @@ def test_webhook_test_event_is_visible(client, ctx):
     key = ensure_hook_key(ctx, "radarr-films")
     r = client.post("/api/v1/hooks/arr-webhook/radarr-films", json={"eventType": "Test"},
                     auth=("radarr-films", key))
-    assert r.status_code == 200 and r.json()["event_type"] == "Test"
+    assert r.status_code == 202 and r.json()["event_type"] == "Test"
     inst = client.get("/api/v1/instances/radarr-films").json()
     assert inst["webhook_last_test_at"]
     recent = client.get("/api/v1/events/recent").json()

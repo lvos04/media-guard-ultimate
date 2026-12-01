@@ -1,7 +1,9 @@
 """Start: python -m mediaguard  (rol via MG_ROLE)."""
 
+import faulthandler
 import logging
 import os
+import signal
 
 import uvicorn
 
@@ -27,6 +29,9 @@ class _QuietAccess(logging.Filter):
 if __name__ == "__main__":
     from mediaguard import logs
 
+    # De AIO-supervisor stuurt SIGUSR1 bij een gemiste levenscontrole: alle threads naar stderr
+    # (dus in het containerlog), ook als de event loop vastzit in C-code (SQLite, flock).
+    faulthandler.register(signal.SIGUSR1, all_threads=True)
     # Geheimen lezen mag vóór de schemacontrole. Logbestanden pas daarna openen.
     load_secret_files()
     application = create_app()

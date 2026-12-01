@@ -151,7 +151,7 @@ async def test_webhook_basic_auth_provenance_idempotent_and_analysis(client, ctx
     assert client.post(url, json=webhook_grab(),
                        headers=basic("sonarr-series", ANIME_KEY)).status_code == 401
     r = client.post(url, json=webhook_grab(), headers=basic("sonarr-anime", ANIME_KEY))
-    assert r.status_code == 200 and r.json()["status"] == "stored"
+    assert r.status_code == 202 and r.json()["status"] == "stored"
     dup = client.post(url, json=webhook_grab(), headers=basic("sonarr-anime", ANIME_KEY))
     assert dup.json()["status"] == "duplicate"
     prov = ctx.db.fetch_one("SELECT * FROM release_provenance WHERE event_type='Grab'")
