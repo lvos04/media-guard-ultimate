@@ -66,13 +66,49 @@ def test_kleine_verschuiving_onder_een_beeld(tmp_path: Path) -> None:
     assert problem is None and score is not None and score > 0.99
 
 
+def _vervaagd(source: Path, directory: Path) -> Path:
+    """Slechte encode: zelfde beelden, zonder dub, maar zwaar vervaagd."""
+    blurred = directory / "vervaagd.mkv"
+    _ffmpeg("-i", str(source), "-map", "0:v", "-map", "0:a:0", "-vf", "boxblur=4:2",
+            "-c:v", "ffv1", "-c:a", "copy", str(blurred))
+    return blurred
+
+
+def _eist_libvmaf() -> None:
+    if asyncio.run(kwaliteit.vmaf_available()):
+        return
+    version = subprocess.run(["ffmpeg", "-version"], capture_output=True, text=True).stdout
+    # de eigen FFmpeg-build (encoder-image, CI) heeft libvmaf: daar is overslaan een fout
+    assert "-mediaguard" not in version.split("\n", 1)[0], "libvmaf ontbreekt in het encoder-image"
+    pytest.skip("libvmaf ontbreekt in deze ffmpeg (zit wel in het encoder-image)")
+
+
 @needs_ffmpeg
 def test_vmaf_met_echt_libvmaf(tmp_path: Path) -> None:
-    if not asyncio.run(kwaliteit.vmaf_available()):
-        pytest.skip("libvmaf ontbreekt in deze ffmpeg (zit wel in het encoder-image)")
+    _eist_libvmaf()
     source, result = _bron_met_vroege_dub(tmp_path)
     score, problem = asyncio.run(kwaliteit.vmaf_sample(result, source, 2.0, 2.0))
     assert problem is None and score is not None and score > 95
+
+
+@needs_ffmpeg
+def test_vmaf_keurt_een_vervaagde_encode_af(tmp_path: Path) -> None:
+    """Negatieve proef: de uitlijning mag een slechte encode niet goedpraten."""
+    _eist_libvmaf()
+    source, _result = _bron_met_vroege_dub(tmp_path)
+    score, problem = asyncio.run(kwaliteit.vmaf_sample(_vervaagd(source, tmp_path), source, 2.0,
+                                                       2.0))
+    assert problem is None and score is not None
+    assert score < uitvoerder.VMAF_MINIMUM_DEFAULT
+
+
+@needs_ffmpeg
+def test_ssim_keurt_een_vervaagde_encode_af(tmp_path: Path) -> None:
+    """Terugval zonder libvmaf: zelfde negatieve proef op SSIM (draait overal)."""
+    source, _result = _bron_met_vroege_dub(tmp_path)
+    score, problem = asyncio.run(kwaliteit.ssim_sample(_vervaagd(source, tmp_path), source, 2.0,
+                                                       2.0))
+    assert problem is None and score is not None and score < 0.9
 
 
 @needs_ffmpeg
