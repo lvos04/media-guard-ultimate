@@ -339,6 +339,10 @@ def test_eerder_geverifieerd_eindbestand_doorloopt_opnieuw_de_eindcontrole(
     recover_orphaned_jobs(db, settings)
     percent = db.fetch_one("SELECT percent FROM job WHERE id=?", (job,))[0]
     assert percent > 0
+    # De laatste voortgangsmelding van poging 1 hangt af van de timing (99,6 of 99,9). Vast
+    # onder 99,9 zetten toetst deterministisch dat geverifieerd werk naar 99,9 gaat, nooit omlaag.
+    percent = min(percent, 97.3)
+    db.execute("UPDATE job SET percent=? WHERE id=?", (percent, job))
     opties = {}
     if afkeuring == "structuur":
         opties["verification_hook"] = lambda v: replace(v, passed=False, reason="proefafkeuring")
@@ -355,7 +359,8 @@ def test_eerder_geverifieerd_eindbestand_doorloopt_opnieuw_de_eindcontrole(
     assert file_sha256(resultaat) == resultaat_hash
     assert hervatpunten.eerder_geverifieerd(db, cache, job)
     fout = db.fetch_one("SELECT percent,foutsoort,fout FROM job WHERE id=?", (job,))
-    assert fout["percent"] == percent and fout["foutsoort"] == "Hervatfout"
+    # geverifieerd encodewerk blijft bewaard (f5bdfc4): voortgang naar 99,9, nooit lager
+    assert fout["percent"] == 99.9 > percent and fout["foutsoort"] == "Hervatfout"
     reden = "proefafkeuring" if afkeuring == "structuur" else "VMAF"
     assert reden in fout["fout"]
     assert reden in db.fetch_one("SELECT fout FROM job_poging WHERE job_id=? AND poging=2",
