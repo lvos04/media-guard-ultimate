@@ -577,8 +577,9 @@ def test_proefstuk_commando_en_vroeg_overslaan(tmp_path: Path, monkeypatch) -> N
 
     args = ["ffmpeg", "-y", "-i", "bron.mkv", "-c:v", "libsvtav1", "-f", "matroska", "uit.deel"]
     sample = uitvoerder.sample_arguments(args, 1200.0, "proef.mkv")
-    assert sample[:5] == ["ffmpeg", "-y", "-ss", "1200", "-i"]
-    assert sample[-3:] == ["-t", "60", "proef.mkv"]
+    assert sample[:5] == ["ffmpeg", "-y", "-ss", "1200.000", "-i"]
+    assert sample[-7:] == ["-t", "60", "-fps_mode", "passthrough", "-enc_time_base:v", "-1",
+                           "proef.mkv"]
     assert uitvoerder.nl_percent(0.1) == "0,1 %"
 
     database, _configured, job_ids = _planner_case(tmp_path)
