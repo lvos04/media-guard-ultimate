@@ -109,6 +109,15 @@
           ],
           "reden": "runtimestatus van de achtergrondtaken (taakwacht, hartslag, laatste controle): bij elke start opnieuw geschreven; de waarde van alle andere sleutels (o.a. hook_key:*) wordt wel vergeleken"
         },
+        "instances": {
+          "kolommen": [
+            "status",
+            "last_check_at",
+            "last_status_change_at",
+            "last_error"
+          ],
+          "reden": "gezondheidscontrole van Sonarr/Radarr (instances/registry.set_status, taak instance_health): bij elke start opnieuw gemeten, ook zonder upgrade; adres, sleutel, instellingen, versie en de rest van de rij worden wel vergeleken"
+        },
         "users": {
           "kolommen": [
             "last_login_at"

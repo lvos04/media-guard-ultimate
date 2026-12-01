@@ -513,6 +513,9 @@ TOEGESTAAN: dict[tuple[str, str], dict[str, Any]] = {
             "taskwatch:*", "mediaserver_started_at", "encoder_emergency_pushed",
             "quarantine_orphans", "recovery_heartbeat", "storage_probe")}},
     ("core/mediaguard.db", "users"): {"kolommen": {"last_login_at"}},
+    # gezondheidscontrole van Sonarr/Radarr bij elke start (registry.set_status), geen voortgang
+    ("core/mediaguard.db", "instances"): {
+        "kolommen": {"status", "last_check_at", "last_status_change_at", "last_error"}},
     ("encode/app.db", "functie"): {"kolommen": {"gewijzigd_op"}},
     ("encode/app.db", "noodstop"): {"kolommen": {"bijgewerkt"}},
     ("encode/app.db", "onderhoud_status"): {"kolommen": {"laatst_op"}},
