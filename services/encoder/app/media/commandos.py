@@ -337,8 +337,16 @@ GPU_PRESETS = {"2160": "slow", "1080": "veryslow", "720": "veryslow"}
 # Vooruitkijken (lookahead + extbrc + adaptieve I/B-frames): ± halve snelheid, zichtbaar
 # betere kwaliteit per MB. Weigert de driver het, dan valt de job binnen dezelfde poging
 # terug en blijft het voor deze sessie uit (zie uitvoerder).
-GPU_LOOKAHEAD_DEPTH = {"2160": 20, "1080": 40, "720": 40}
 _LOOKAHEAD_STATE: dict[str, bool] = {"broken": False}
+
+
+def lookahead_depth(klasse: str) -> int:
+    """Vooruitkijkdiepte (afstelling ``gpu_lookahead_diepte``, standaard 40, tot 100). 4K de
+    helft: elk vooruitgekeken 4K-p010-frame kost ± 12 MB videogeheugen op een A310 van 4 GB."""
+    from app import afstelling
+
+    depth = int(afstelling.get("gpu_lookahead_diepte"))
+    return max(10, depth // 2) if klasse == "2160" else depth
 
 
 def lookahead_enabled() -> bool:
@@ -352,8 +360,36 @@ def mark_lookahead_broken() -> None:
 
 
 def lookahead_args(klasse: str) -> list[str]:
-    return ["-extbrc", "1", "-look_ahead_depth", str(GPU_LOOKAHEAD_DEPTH[klasse]),
-            "-adaptive_i", "1", "-adaptive_b", "1", "-b_strategy", "1", "-bf", "7"]
+    """Variant A (gebruikersrapport 1.3.5): av1_qsv gebruikt -look_ahead_depth alleen samen
+    met -extbrc 1."""
+    return ["-extbrc", "1", "-look_ahead_depth", str(lookahead_depth(klasse))]
+
+
+def gpu_tuning_args() -> list[str]:
+    """Varianten B (adaptieve I/B-frames) en C (vaste GOP), elk apart instelbaar zodat ze op
+    de NAS afzonderlijk gemeten kunnen worden. Standaard uit: dan beslist de driver."""
+    from app import afstelling
+
+    args: list[str] = []
+    if afstelling.get("gpu_adaptief_ib"):
+        args += ["-adaptive_i", "1", "-adaptive_b", "1", "-b_strategy", "1"]
+    gop = int(afstelling.get("gpu_gop"))
+    if gop > 0:
+        args += ["-g", str(gop)]
+    return args
+
+
+def gpu_rate_args(target: int, *, vaapi: bool) -> list[str]:
+    """Standaard VBR (``-b:v`` met plafond). Variant D ``la_icq``: kwaliteitswaarde
+    (``-global_quality``) met hetzelfde plafond als ``-maxrate``; samen met de lookahead is
+    dat LA_ICQ. NIET GEVALIDEERD op een Arc: FFmpeg kan met -maxrate voor QVBR kiezen; de
+    encodelog ('ratecontrol') laat zien wat de driver echt doet."""
+    from app import afstelling
+
+    ceiling = ["-maxrate", f"{target * 5 // 2}k", "-bufsize", f"{target * 4}k"]
+    if not vaapi and afstelling.get("gpu_ratemodus") == "la_icq":
+        return ["-global_quality", str(int(afstelling.get("gpu_global_quality"))), *ceiling]
+    return ["-b:v", f"{target}k", *ceiling]
 # kbit/s: gemiddelde nooit lager (VBR). HDR 4K iets hoger vanwege 10-bit PQ-gradiënten.
 GPU_BITRATE_FLOOR = {"720": 900, "1080": 1500, "2160": 5000}
 GPU_BITRATE_FLOOR_HDR_2160 = 7000
@@ -426,11 +462,11 @@ def encode_gpu(
         and not gpuvarianten.is_vaapi(v)
     if use_lookahead:
         # lookahead heeft minstens zoveel frames in het videogeheugen nodig als hij vooruitkijkt
-        extra_hw_frames = max(extra_hw_frames, GPU_LOOKAHEAD_DEPTH[klasse] + 8)
+        extra_hw_frames = max(extra_hw_frames, lookahead_depth(klasse) + 8)
     if klasse == "2160":
         # 64 4K-p010-frames ≈ 800 MB videogeheugen per job; de A310 heeft 4 GB voor alles.
         extra_hw_frames = min(extra_hw_frames, GPU_UHD_HW_FRAMES + (
-            GPU_LOOKAHEAD_DEPTH["2160"] if use_lookahead else 0))
+            lookahead_depth("2160") if use_lookahead else 0))
     hdr10 = bool(info.get("is_hdr10"))
     floor = gpu_bitrate_floor(klasse, hdr10)
     if rate <= 0 and gpuvarianten.is_vaapi(v):
@@ -444,8 +480,7 @@ def encode_gpu(
         # VMAF-sturing (rapport 7 §4.4): de proefstukken bepalen deze factor; de
         # ondergrens blijft altijd gelden, het plafond voorkomt runaway-bitrates.
         target = max(floor, min(int(target * rate_factor), GPU_BITRATE_CEILING[klasse]))
-    rate_args = ["-b:v", f"{target}k", "-maxrate", f"{target * 5 // 2}k",
-                 "-bufsize", f"{target * 4}k"]
+    rate_args = gpu_rate_args(target, vaapi=gpuvarianten.is_vaapi(v))
     # HDR10 altijd 10-bit (p010), ook als de proef alleen met nv12 slaagde.
     pix = "nv12" if v.get("pix") == "nv12" and not hdr10 else "p010le"
     # veryslow was op een A310 met vier 4K-jobs tegelijk 0,1–0,3× realtime; medium voor 4K
@@ -499,6 +534,7 @@ def encode_gpu(
             *rate_args,
             *preset,
             *(lookahead_args(klasse) if use_lookahead else []),
+            *([] if gpuvarianten.is_vaapi(v) else gpu_tuning_args()),
             *kleur,
             *dv_strip_args(besluit),
             "-map_chapters",

@@ -52,7 +52,8 @@ KNOBS: tuple[Knob, ...] = (
          "Encode stoppen na zoveel minuten zonder voortgang",
          "Een encode die zo lang niet vooruitgaat, wordt gestopt met een duidelijke oorzaak."),
     Knob("vmaf_minimum", "float", 93.0, 50, 100, "MG_VMAF_MIN", "Minimale VMAF-score",
-         "Komt de gemeten kwaliteit (steekproef) lager uit, dan blijft het origineel staan."),
+         "De enige kwaliteitskeuring: komt de gemeten VMAF (gemiddelde, of de slechtste "
+         "steekproef meer dan 3 punten) lager uit, dan blijft het origineel staan."),
     Knob("ssim_minimum", "float", 0.94, 0.5, 1.0, None, "Minimale SSIM-score (terugval)",
          "Alleen als VMAF niet beschikbaar is: komt SSIM (0–1) lager uit, dan blijft het "
          "origineel staan."),
@@ -66,13 +67,30 @@ KNOBS: tuple[Knob, ...] = (
          "Vooruitkijken op de GPU (lookahead)",
          "Betere kwaliteit per MB op de Arc (± halve snelheid). Weigert de driver het, dan "
          "valt de encode vanzelf terug op de gewone instelling."),
+    Knob("gpu_lookahead_diepte", "int", 40, 10, 100, None,
+         "Lookahead-diepte (frames)",
+         "Hoeveel frames de Arc vooruitkijkt (variant A: -extbrc 1 -look_ahead_depth). Meer "
+         "is betere bitverdeling maar meer videogeheugen; 4K gebruikt de helft."),
+    Knob("gpu_adaptief_ib", "bool", False, None, None, None,
+         "Adaptieve I/B-frames op de GPU",
+         "Variant B: -adaptive_i 1 -adaptive_b 1 -b_strategy 1. Uit = de driver beslist."),
+    Knob("gpu_gop", "int", 0, 0, 600, None, "GOP-lengte op de GPU (frames)",
+         "Variant C: vaste afstand tussen keyframes (-g), bijvoorbeeld 240. 0 = de driver "
+         "beslist."),
+    Knob("gpu_ratemodus", "keuze", "vbr", None, None, None, "GPU-ratemodus",
+         "VBR (standaard): doelbitrate uit het proefstuk. LA_ICQ (variant D): vaste "
+         "kwaliteitswaarde met de lookahead, de bitrate van VBR als plafond (-maxrate).",
+         (("vbr", "VBR (doelbitrate)"), ("la_icq", "LA_ICQ (kwaliteitswaarde)"))),
+    Knob("gpu_global_quality", "int", 22, 1, 51, None, "GPU-kwaliteitswaarde (LA_ICQ)",
+         "Alleen bij ratemodus LA_ICQ (-global_quality); lager is beter en groter. "
+         "Te meten: 21–23."),
     Knob("gpu_vmaf_sturing", "bool", True, None, None, None,
          "GPU-bitrate sturen op VMAF",
          "Het proefstuk wordt gemeten; de bitrate gaat omhoog of omlaag tot de VMAF-doelwaarde "
          "(binnen ondergrens en plafond). Eenvoudige bronnen krijgen minder bits, lastige meer."),
     Knob("vmaf_doel", "float", 95.0, 85, 99, None, "VMAF-doelwaarde (GPU-sturing)",
-         "Waar de GPU-bitrate naartoe gestuurd wordt. De minimale VMAF hierboven blijft de "
-         "harde ondergrens."),
+         "Alleen sturing: hier gaat de GPU-bitrate van het proefstuk naartoe. Dit is geen "
+         "keuring; goed- of afkeuren gebeurt uitsluitend op de minimale VMAF-score hierboven."),
     Knob("gpu_plekken_auto", "bool", True, None, None, None,
          "GPU-plekken automatisch meten",
          "Na het vinden van de GPU (en na een driver- of instellingwijziging) meet MediaGuard "
@@ -152,6 +170,25 @@ def get(key: str) -> Any:
     return knob.default
 
 
+def source(key: str) -> str:
+    """Waar de geldende waarde vandaan komt: 'omgeving', 'ingesteld' of 'standaard'."""
+    if _env(BY_KEY[key]) is not None:
+        return "omgeving"
+    return "ingesteld" if key in _CACHE else "standaard"
+
+
+def explain(key: str) -> str:
+    """'80,0 (ingesteld; standaard 93,0)': de waarde die nu echt geldt, met herkomst."""
+    knob = BY_KEY[key]
+
+    def fmt(value: Any) -> str:
+        return f"{float(value):.1f}".replace(".", ",") if knob.kind == "float" else str(value)
+
+    herkomst = source(key)
+    extra = "" if herkomst == "standaard" else f"; standaard {fmt(knob.default)}"
+    return f"{fmt(get(key))} ({herkomst}{extra})"
+
+
 def refresh(database: Any) -> None:
     try:
         rows = database.fetch_all("SELECT sleutel,waarde FROM afstelling")
@@ -202,7 +239,7 @@ def view() -> dict[str, Any]:
             "sleutel": knob.key, "soort": knob.kind, "waarde": get(knob.key),
             "standaard": knob.default, "minimum": knob.minimum, "maximum": knob.maximum,
             "label_nl": knob.label_nl, "uitleg_nl": knob.help_nl,
-            "vastgezet_door_omgeving": override is not None,
+            "vastgezet_door_omgeving": override is not None, "bron": source(knob.key),
             **({"keuzes": [{"waarde": k, "label_nl": lab} for k, lab in knob.keuzes]}
                if knob.keuzes else {}),
         })
