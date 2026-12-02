@@ -43,7 +43,6 @@ ARG APT_MIRROR=
 # Bijwerken = hier aanpassen + toolchain.encode in deploy/release-manifest.json
 # (apps/core/tests/test_release_pipeline.py bewaakt dat ze gelijk zijn).
 ARG INTEL_MEDIA_DRIVER_VERSION=26.1.2+ds1-1
-ARG LIBMFX_GEN_VERSION=26.1.2-1
 ARG LIBVPL_VERSION=1:2.16.0-1
 ARG LIBIGDGMM_VERSION=22.9.0+ds1-1
 ARG LIBVA_VERSION=2.23.0-1ubuntu1
@@ -52,6 +51,16 @@ ARG LIBDRM_VERSION=2.4.131-1
 # libvmaf (Netflix/vmaf v3.0.0, gepinde commit). In een sandbox te vervangen door
 # `--build-context vmaf-src=<map met de broncode>`.
 ARG VMAF_COMMIT=17a67b238ce0539bdeafdc95961abac64fa16ea8
+# QSV-runtime (libmfx-gen) zelf gebouwd in plaats van Ubuntu's libmfx-gen1.2: Ubuntu bouwt
+# zonder MFX_ENABLE_AENC, en zonder AEnc weigert de runtime lookahead bij VBR (MG-136,
+# RAPPORT-LOOKAHEAD-2). 26.4.x: 26.1.2 met AEnc verloor beelden op lange titels.
+# MIT-licentie, bron github.com/intel/vpl-gpu-rt op tag + commit (de commit pint de inhoud).
+ARG VPL_GPU_RT_TAG=intel-onevpl-26.4.3
+ARG VPL_GPU_RT_COMMIT=749e3b69f3d1b2cc645cc5caf2ca6819fa053420
+FROM scratch AS vpl-gpu-rt-src
+ARG VPL_GPU_RT_COMMIT
+ADD https://github.com/intel/vpl-gpu-rt.git#${VPL_GPU_RT_COMMIT} /
+
 FROM scratch AS vmaf-src
 ARG VMAF_COMMIT
 ADD https://github.com/Netflix/vmaf.git#${VMAF_COMMIT} /
@@ -123,6 +132,39 @@ RUN set -eu; \
       | grep -q "VMAF score"; \
     rm -rf /tmp/src /tmp/ffmpeg.tar.xz /opt/ffmpeg/include /opt/ffmpeg/share /opt/ffmpeg/lib/pkgconfig
 
+# vpl-gpu-rt met AEnc (EncTools + adaptieve GOP/scènedetectie): alleen de twee libs gaan mee
+# naar de runtime, gestript; de bouwomgeving blijft in deze stage.
+FROM ${BASE_IMAGE} AS vpl-gpu-rt-build
+ARG APT_MIRROR
+ARG LIBVA_VERSION
+ARG LIBDRM_VERSION
+RUN --mount=type=secret,id=ca_bundle,required=false \
+    set -eu; APTOPT=""; \
+    if [ -n "${APT_MIRROR}" ]; then sed -i "s|http://archive.ubuntu.com/ubuntu|${APT_MIRROR}|g; s|http://security.ubuntu.com/ubuntu|${APT_MIRROR}|g" /etc/apt/sources.list.d/*.sources; fi; \
+    if [ -s /run/secrets/ca_bundle ]; then install -m 0644 /run/secrets/ca_bundle /tmp/apt-ca.crt; APTOPT="-o Acquire::https::CaInfo=/tmp/apt-ca.crt"; fi; \
+    apt-get $APTOPT update; \
+    apt-get $APTOPT install -y --no-install-recommends cmake g++ make pkg-config binutils \
+      "libva-dev=${LIBVA_VERSION}" "libva2=${LIBVA_VERSION}" "libva-drm2=${LIBVA_VERSION}" \
+      "libva-x11-2=${LIBVA_VERSION}" "libva-wayland2=${LIBVA_VERSION}" "libva-glx2=${LIBVA_VERSION}" \
+      "libdrm-dev=${LIBDRM_VERSION}" "libdrm2=${LIBDRM_VERSION}" "libdrm-common=${LIBDRM_VERSION}" \
+      "libdrm-intel1=${LIBDRM_VERSION}" "libdrm-amdgpu1=${LIBDRM_VERSION}" \
+      "libdrm-radeon1=${LIBDRM_VERSION}" "libdrm-nouveau2=${LIBDRM_VERSION}"; \
+    rm -rf /var/lib/apt/lists/* /tmp/apt-ca.crt
+COPY --from=vpl-gpu-rt-src / /tmp/vpl
+RUN set -eu; L=/out/usr/lib/x86_64-linux-gnu; \
+    cmake -S /tmp/vpl -B /tmp/vpl-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr \
+      -DCMAKE_INSTALL_LIBDIR=lib/x86_64-linux-gnu -DBUILD_TESTS=OFF -DBUILD_TOOLS=OFF \
+      -DMFX_ENABLE_KERNELS=ON -DMFX_ENABLE_ENCTOOLS=ON -DMFX_ENABLE_AENC=ON; \
+    cmake --build /tmp/vpl-build -j"$(nproc)"; \
+    DESTDIR=/tmp/vpl-out cmake --install /tmp/vpl-build; \
+    mkdir -p "$L/libmfx-gen" /out/usr/share/doc/vpl-gpu-rt; \
+    cp -a /tmp/vpl-out/usr/lib/x86_64-linux-gnu/libmfx-gen.so.1.2* "$L/"; \
+    cp /tmp/vpl-out/usr/lib/x86_64-linux-gnu/libmfx-gen/enctools.so "$L/libmfx-gen/"; \
+    strip --strip-unneeded "$L"/libmfx-gen.so.1.2.* "$L/libmfx-gen/enctools.so"; \
+    grep -qa 'N4aenc5ErrorE' "$L/libmfx-gen/enctools.so" || { echo "enctools.so zonder AEnc"; exit 1; }; \
+    cp /tmp/vpl/LICENSE /tmp/vpl/NOTICE /out/usr/share/doc/vpl-gpu-rt/; \
+    rm -rf /tmp/vpl /tmp/vpl-build /tmp/vpl-out; ls -la "$L" "$L/libmfx-gen"
+
 FROM ${BASE_IMAGE} AS runtime
 
 ARG DOVI_TOOL_VERSION=2.3.1
@@ -137,14 +179,13 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PATH=/opt/venv/bin:$PATH
 
-# Media-stack. intel-media-va-driver-non-free + libmfx-gen1.2 + libvpl2 zijn de
+# Media-stack. intel-media-va-driver-non-free + libmfx-gen (eigen build, hieronder) + libvpl2 zijn de
 # QSV/VA-API-runtime voor Intel Arc; zonder /dev/dri blijft alleen de CPU-baan
 # actief (fail-closed GPU-baan, zie app/mediaguard/capabilities.py).
 # Geen distro-ffmpeg meer: alleen de externe libs die de eigen FFmpeg-build gebruikt
 # (bepaald met ldd + dpkg -S op /opt/ffmpeg).
 ARG APT_MIRROR
 ARG INTEL_MEDIA_DRIVER_VERSION
-ARG LIBMFX_GEN_VERSION
 ARG LIBVPL_VERSION
 ARG LIBIGDGMM_VERSION
 ARG LIBVA_VERSION
@@ -162,7 +203,7 @@ RUN --mount=type=secret,id=ca_bundle,required=false \
       libx264-165 libx265-215 \
       mkvtoolnix mediainfo \
       "intel-media-va-driver-non-free=${INTEL_MEDIA_DRIVER_VERSION}" \
-      "libmfx-gen1.2=${LIBMFX_GEN_VERSION}" "libvpl2=${LIBVPL_VERSION}" \
+      "libvpl2=${LIBVPL_VERSION}" \
       "libigdgmm12=${LIBIGDGMM_VERSION}" vainfo \
       python3 python3-venv \
       acl attr util-linux procps ca-certificates curl tini fonts-dejavu-core; \
@@ -197,6 +238,8 @@ RUN groupadd -g "${MG_GID}" mediaguard \
 
 COPY docker/healthcheck.py /usr/local/bin/mg-healthcheck
 COPY --from=ffmpeg-build /opt/ffmpeg /opt/ffmpeg
+# QSV-runtime met AEnc (stage vpl-gpu-rt-build), in plaats van Ubuntu's libmfx-gen1.2
+COPY --from=vpl-gpu-rt-build /out/ /
 # Eén FFmpeg voor alle routes; het oude HDR10+-pad blijft als verwijzing bestaan.
 RUN ln -s /opt/ffmpeg/bin/ffmpeg /usr/local/bin/ffmpeg \
  && ln -s /opt/ffmpeg/bin/ffprobe /usr/local/bin/ffprobe \
@@ -211,7 +254,8 @@ RUN set -eu; L=/usr/lib/x86_64-linux-gnu; \
       test -e "$f" || { echo "QSV-runtime ontbreekt: $f"; exit 1; }; done; \
     ldd /opt/ffmpeg/bin/ffmpeg | grep -q 'libvpl.so.2 => /' ; \
     ldd /opt/ffmpeg/bin/ffmpeg | grep -q 'libva-drm.so.2 => /'; \
-    ! ldd $L/libmfx-gen.so.1.2 $L/dri/iHD_drv_video.so | grep -q 'not found'; \
+    ! ldd $L/libmfx-gen.so.1.2 $L/libmfx-gen/enctools.so $L/dri/iHD_drv_video.so | grep -q 'not found'; \
+    ! dpkg -s libmfx-gen1.2 >/dev/null 2>&1; test -s /usr/share/doc/vpl-gpu-rt/LICENSE; \
     ffmpeg -hide_banner -init_hw_device list | grep -qx qsv; \
     ffmpeg -hide_banner -init_hw_device list | grep -qx vaapi; \
     ffmpeg -hide_banner -h encoder=av1_qsv | grep -q p010le

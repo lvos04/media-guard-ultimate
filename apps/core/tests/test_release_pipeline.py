@@ -466,7 +466,7 @@ def test_gpu_driver_and_runtime_are_pinned():
     stages = {part.split()[2]: part for part in df.split("\nFROM ")[1:] if " AS " in part}
     runtime, build = stages["runtime"], stages["ffmpeg-build"]
     arg_of = {"intel-media-va-driver-non-free": "INTEL_MEDIA_DRIVER_VERSION",
-              "libmfx-gen1.2": "LIBMFX_GEN_VERSION", "libvpl2": "LIBVPL_VERSION",
+              "libvpl2": "LIBVPL_VERSION",
               "libigdgmm12": "LIBIGDGMM_VERSION", "libva2": "LIBVA_VERSION",
               "libva-drm2": "LIBVA_VERSION", "libva-x11-2": "LIBVA_VERSION",
               "libva-wayland2": "LIBVA_VERSION", "libdrm2": "LIBDRM_VERSION",
@@ -501,6 +501,18 @@ def test_gpu_driver_and_runtime_are_pinned():
             assert f"\nARG {arg}\n" in stage, f"ARG {arg} ontbreekt in stage {stage[:30]!r}"
     assert _manifest()["toolchain"]["encode"]["intel_media_driver"].startswith(
         pins["intel-media-va-driver-non-free"].split("+")[0])
+
+
+def test_qsv_runtime_is_own_aenc_build_pinned_on_tag_and_commit():
+    """MG-137: libmfx-gen komt uit een eigen vpl-gpu-rt-build met AEnc (lookahead bij VBR),
+    vastgezet op tag + commit en gelijk aan het manifest; het Ubuntu-pakket niet meer."""
+    vpl = _manifest()["toolchain"]["encode"]["vpl_gpu_rt"]
+    args = _args(ROOT / "services" / "encoder" / "Dockerfile")
+    df = (ROOT / "services" / "encoder" / "Dockerfile").read_text("utf-8")
+    assert vpl["tag"] == args["VPL_GPU_RT_TAG"] and vpl["commit"] == args["VPL_GPU_RT_COMMIT"]
+    assert re.fullmatch(r"[0-9a-f]{40}", vpl["commit"]) and vpl["license"] == "MIT"
+    assert "vpl-gpu-rt.git#${VPL_GPU_RT_COMMIT}" in df and "-DMFX_ENABLE_AENC=ON" in df
+    assert "COPY --from=vpl-gpu-rt-build /out/ /" in df and "libmfx-gen1.2=" not in df
 
 
 # -- hulpscripts ------------------------------------------------------------------------------

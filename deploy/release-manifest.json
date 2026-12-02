@@ -104,9 +104,15 @@
       "svt_av1": "2.3.0",
       "libvpl": "2.16.0",
       "intel_media_driver": "26.1.2 (intel-media-va-driver-non-free 26.1.2+ds1-1)",
+      "vpl_gpu_rt": {
+        "tag": "intel-onevpl-26.4.3",
+        "commit": "749e3b69f3d1b2cc645cc5caf2ca6819fa053420",
+        "repo": "https://github.com/intel/vpl-gpu-rt",
+        "license": "MIT",
+        "build": "eigen build met -DMFX_ENABLE_AENC=ON (stage vpl-gpu-rt-build); levert libmfx-gen.so.1.2 en libmfx-gen/enctools.so, vervangt libmfx-gen1.2 26.1.2-1; licentie in /usr/share/doc/vpl-gpu-rt"
+      },
       "gpu_runtime_apt": {
         "intel-media-va-driver-non-free": "26.1.2+ds1-1",
-        "libmfx-gen1.2": "26.1.2-1",
         "libvpl2": "1:2.16.0-1",
         "libigdgmm12": "22.9.0+ds1-1",
         "libva2": "2.23.0-1ubuntu1",
