@@ -292,7 +292,8 @@ Uitvoeringsknoppen van de AV1-engine (`GET/PUT /api/v1/encoder/afstelling`). De 
 | `encoder.ssim_minimum` | Minimale SSIM-score (terugval) | float | getalveld | engine | Ruimte › Instellingen › Uitvoering | generiek: afstelling-lijst (e2e werk-r035) |
 | `encoder.bitrate_ondergrens_schaal` | Schaal bitrate-ondergrens | float | getalveld | engine | Ruimte › Instellingen › Uitvoering | generiek: afstelling-lijst (e2e werk-r035) |
 | `encoder.gpu_hardware_decode` | Bron uitpakken op de GPU | bool | schakelaar | engine | Ruimte › Instellingen › Uitvoering | generiek: afstelling-lijst (e2e werk-r035) |
-| `encoder.gpu_lookahead` | Vooruitkijken op de GPU (lookahead) | bool | schakelaar | engine | Ruimte › Instellingen › Uitvoering | generiek: afstelling-lijst (e2e werk-r035) |
+| `encoder.gpu_lookahead_aenc` | Vooruitkijken op de GPU (lookahead) | bool | schakelaar | engine | Ruimte › Instellingen › Uitvoering | generiek: afstelling-lijst (e2e werk-r035) |
+| `encoder.gpu_lookahead_diepte` | Lookahead-diepte (frames) | int | getalveld | engine | Ruimte › Instellingen › Uitvoering | generiek: afstelling-lijst (e2e werk-r035) |
 | `encoder.gpu_adaptief_ib` | Adaptieve I/B-frames op de GPU | bool | schakelaar | engine | Ruimte › Instellingen › Uitvoering | generiek: afstelling-lijst (e2e werk-r035) |
 | `encoder.gpu_gop` | GOP-lengte op de GPU (frames) | int | getalveld | engine | Ruimte › Instellingen › Uitvoering | generiek: afstelling-lijst (e2e werk-r035) |
 | `encoder.gpu_ratemodus` | GPU-ratemodus | keuze | keuze | engine | Ruimte › Instellingen › Uitvoering | generiek: afstelling-lijst (e2e werk-r035) |

@@ -63,10 +63,22 @@ KNOBS: tuple[Knob, ...] = (
     Knob("gpu_hardware_decode", "bool", True, None, None, "MG_GPU_HW_DECODE",
          "Bron uitpakken op de GPU",
          "De Arc pakt de bron zelf uit; scheelt veel CPU. Valt bij een fout vanzelf terug."),
-    Knob("gpu_lookahead", "bool", True, None, None, "MG_GPU_LOOKAHEAD",
+    # MG-137: eigen sleutel. De oude ``gpu_lookahead`` (standaard aan tot 1.3.6, toen zonder
+    # werking) wordt genegeerd maar niet gewist, zodat terugzetten naar 1.3.6 veilig blijft:
+    # een oude opgeslagen ``true`` zet de nieuwe, niet op de A310 gemeten lookahead niet aan.
+    Knob("gpu_lookahead_aenc", "bool", False, None, None, None,
          "Vooruitkijken op de GPU (lookahead)",
-         "Niet ondersteund door de GPU-runtime (AV1 VDEnc), geen effect: bij VBR weigert de "
-         "runtime de lookahead, bij ICQ doet hij niets. MediaGuard stuurt hem daarom niet mee."),
+         "Alleen bij ratemodus VBR. De GPU kijkt vooruit (-extbrc 1, -look_ahead_depth) en "
+         "verdeelt de bits beter over drukke en rustige scènes: op proefclips 7–12 % minder "
+         "bits bij gelijke kwaliteit, op schone 1080p 10-bit geen winst. Kost snelheid: de "
+         "encode duurt ongeveer twee keer zo lang. Elke encode met lookahead wordt "
+         "gecontroleerd (aantal beelden gelijk aan de bron, geen decodeerfouten); mislukt hij "
+         "of klopt die controle niet, dan doet MediaGuard dezelfde job opnieuw zonder lookahead. "
+         "NIET GEVALIDEERD op de Arc A310: alleen gemeten op een Intel-iGPU."),
+    Knob("gpu_lookahead_diepte", "int", 40, 10, 100, None,
+         "Lookahead-diepte (frames)",
+         "Hoeveel beelden de GPU vooruitkijkt als lookahead aan staat. Meer kost meer "
+         "videogeheugen; 4K gebruikt de helft."),
     Knob("gpu_adaptief_ib", "bool", False, None, None, None,
          "Adaptieve I/B-frames op de GPU",
          "Variant B: -adaptive_i 1 -adaptive_b 1 -b_strategy 1. Uit = de driver beslist."),

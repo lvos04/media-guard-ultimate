@@ -21,7 +21,7 @@ TIJDELIJKE_STATUSSEN = {
     "afgebroken",
     "overgeslagen",
 }
-MEDIA_PROCESSEN = {"ffmpeg", "mkvmerge", "dovi_tool"}
+MEDIA_PROCESSEN = {"ffmpeg", "ffprobe", "mkvmerge", "dovi_tool"}  # ffprobe: corruptiepoort
 
 
 class QueueRecoveryError(RuntimeError):

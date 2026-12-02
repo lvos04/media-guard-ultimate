@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.3.7 (nog niet uitgebracht)
+
+- Nieuw: **lookahead bij AV1 op de GPU** (`gpu_lookahead_aenc`, standaard uit), alleen bij VBR. Het
+  encoderimage krijgt een eigen Intel-runtime (vpl-gpu-rt 26.4.3 met AEnc). Na elke encode met
+  lookahead controleert een corruptiepoort het aantal beelden en een volledige decode; bij afkeuring
+  draait dezelfde job opnieuw als VBR zonder lookahead. Het origineel blijft staan. NIET GEVALIDEERD
+  op de A310.
+
+Terugzetten naar 1.3.6:
+- Een GPU-job die met lookahead (AEnc) liep en onderbroken is, krijgt na terugzetten naar 1.3.6
+  de status „Hervatten gepauzeerd”: 1.3.6 kent de lookahead-opdracht van het hervatpunt niet.
+  De voortgang (hervatpunten) blijft staan en het origineel blijft onaangeroerd. Na terug
+  naar 1.3.7 gaat de job verder; wie op 1.3.6 blijft, plant hem opnieuw in via **AV1 Studio →
+  Wachtrij → Opnieuw proberen** (hij start dan zonder lookahead).
+- 1.3.6 negeert de nieuwe instelling `gpu_lookahead_aenc`; de oude rij `gpu_lookahead` blijft
+  ongewijzigd.
+
 ## 1.3.6 (hotfix)
 
 Voor wie van 1.2.2 of 1.3.5 komt. Het schema is gelijk aan dat van 1.3.5 (en 1.3.3); de VMAF-fix

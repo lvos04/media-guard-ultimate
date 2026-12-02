@@ -550,7 +550,7 @@ Allemaal op `/instellingen`, in de sectie hieronder; de geavanceerde instellinge
 | `encoder.ssim_minimum` | Minimale SSIM-score (terugval) | Instellingen#av1 › AV1-engine (`/av1/instellingen`, Uitvoering) |
 | `encoder.bitrate_ondergrens_schaal` | Schaal bitrate-ondergrens | Instellingen#av1 › AV1-engine (`/av1/instellingen`, Uitvoering) |
 | `encoder.gpu_hardware_decode` | Bron uitpakken op de GPU | Instellingen#av1 › AV1-engine (`/av1/instellingen`, Uitvoering) |
-| `encoder.gpu_lookahead` | Vooruitkijken op de GPU (lookahead) | Instellingen#av1 › AV1-engine (`/av1/instellingen`, Uitvoering) |
+| `encoder.gpu_lookahead_aenc` | Vooruitkijken op de GPU (lookahead) | Instellingen#av1 › AV1-engine (`/av1/instellingen`, Uitvoering) |
 | `encoder.gpu_vmaf_sturing` | GPU-bitrate sturen op VMAF | Instellingen#av1 › AV1-engine (`/av1/instellingen`, Uitvoering) |
 | `encoder.vmaf_doel` | VMAF-doelwaarde (GPU-sturing) | Instellingen#av1 › AV1-engine (`/av1/instellingen`, Uitvoering) |
 | `encoder.gpu_plekken_auto` | GPU-plekken automatisch meten | Instellingen#av1 › AV1-engine (`/av1/instellingen`, Uitvoering) |

@@ -1,6 +1,7 @@
-"""Gebruikersrapport 1.3.5 en MG-136: geen lookahead in het av1_qsv-commando (de VPL-runtime
-weigert hem bij VBR en negeert hem bij ICQ); varianten B (adaptieve I/B), C (GOP) en D (ICQ)
-apart instelbaar, VBR als standaard. Lokaal toetst dit de commandoregel, niet de kwaliteit."""
+"""Gebruikersrapport 1.3.5, MG-136 en MG-137: lookahead alleen als de gebruiker hem aanzet
+(VBR, eigen runtime met AEnc, zie test_lookahead_137); varianten B (adaptieve I/B), C (GOP)
+en D (ICQ) apart instelbaar, VBR als standaard. Lokaal toetst dit de commandoregel, niet de
+kwaliteit."""
 
 from __future__ import annotations
 
@@ -17,7 +18,8 @@ from app.media.beslissen import STANDAARD, beslis
 from app.media.probe import probe
 from app.mediaguard.policy import MediaGuardPolicy, to_profile_inst
 
-KNOBS = ("gpu_lookahead", "gpu_adaptief_ib", "gpu_gop", "gpu_ratemodus", "gpu_global_quality")
+KNOBS = ("gpu_lookahead_aenc", "gpu_lookahead_diepte", "gpu_adaptief_ib", "gpu_gop",
+         "gpu_ratemodus", "gpu_global_quality")
 
 
 @pytest.fixture
@@ -46,17 +48,16 @@ def _value(cmd: list[str], flag: str) -> str:
 
 
 def test_standaard_vbr_zonder_lookahead_en_zonder_b_c_d(knobs: dict[str, Any]) -> None:
-    for aan in (True, False):  # de instelling lookahead heeft geen effect meer
-        knobs["gpu_lookahead"] = aan
-        cmd = _cmd()
-        assert "-extbrc" not in cmd and "-look_ahead_depth" not in cmd
-        assert "-b:v" in cmd and "-maxrate" in cmd and "-global_quality" not in cmd
-        assert _value(cmd, "-low_power") == "1" and "-preset" in cmd
-        for flag in ("-adaptive_i", "-adaptive_b", "-b_strategy", "-g"):
-            assert flag not in cmd
-        assert cmd[-1] == "uit.mkv"
-    assert ("Niet ondersteund door de GPU-runtime (AV1 VDEnc), geen effect"
-            in afstelling.BY_KEY["gpu_lookahead"].help_nl)
+    knobs.pop("gpu_lookahead_aenc", None)  # MG-137: standaard uit
+    cmd = _cmd()
+    assert "-extbrc" not in cmd and "-look_ahead_depth" not in cmd and "-async_depth" not in cmd
+    assert "-b:v" in cmd and "-maxrate" in cmd and "-global_quality" not in cmd
+    assert _value(cmd, "-low_power") == "1" and "-preset" in cmd
+    for flag in ("-adaptive_i", "-adaptive_b", "-b_strategy", "-g"):
+        assert flag not in cmd
+    assert cmd[-1] == "uit.mkv"
+    assert afstelling.BY_KEY["gpu_lookahead_aenc"].default is False
+    assert "NIET GEVALIDEERD op de Arc A310" in afstelling.BY_KEY["gpu_lookahead_aenc"].help_nl
 
 
 def test_varianten_b_c_d_elk_apart(knobs: dict[str, Any]) -> None:

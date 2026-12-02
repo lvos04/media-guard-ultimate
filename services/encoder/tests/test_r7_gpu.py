@@ -191,7 +191,7 @@ def test_hdr_metadata_uit_de_gpu_runtime(monkeypatch: pytest.MonkeyPatch,
 def test_nieuwe_afstelling_is_instelbaar(tmp_path: Path) -> None:
     database, _configured, _ids = _planner_case(tmp_path)
     keys = {item["sleutel"] for item in afstelling.view()["items"]}
-    assert {"gpu_lookahead", "gpu_vmaf_sturing", "vmaf_doel", "gpu_plekken_auto",
+    assert {"gpu_lookahead_aenc", "gpu_vmaf_sturing", "vmaf_doel", "gpu_plekken_auto",
             "cpu_tweede_plek_proef"} <= keys
     afstelling.update(database, {"vmaf_doel": 120})
     assert afstelling.get("vmaf_doel") == 99

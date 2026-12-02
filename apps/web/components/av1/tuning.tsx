@@ -19,6 +19,19 @@ export interface TuningKnob {
   bron?: "omgeving" | "ingesteld" | "standaard";
 }
 
+export type TuningDraft = Record<string, number | boolean | string | null>;
+
+/** "Herstel standaard": de opgeslagen waarde wissen (PUT null), nooit de standaard zelf
+ * wegschrijven; anders blijft een oude standaard (bv. lookahead aan) na een update hangen. */
+export function resetToDefault(draft: TuningDraft, key: string): TuningDraft {
+  return { ...draft, [key]: null };
+}
+
+/** Waarde in beeld: concept (null = standaard) of de geldende waarde van de engine. */
+export function shownValue(k: TuningKnob, draft: TuningDraft): number | boolean | string {
+  return k.sleutel in draft ? (draft[k.sleutel] ?? k.standaard) : k.waarde;
+}
+
 /**
  * Uitvoeringsafstelling van de AV1-engine (4K-maxima, nachtvenster, vastloper, VMAF/SSIM,
  * bitrate-ondergrens, hardwaredecode, CPU-grens …), generiek uit GET /afstelling: elke nieuwe
@@ -30,7 +43,7 @@ export function TuningSection() {
   const toast = useToast();
   const { can } = useSession();
   const res = useEncoder<{ items: TuningKnob[] }>("/afstelling");
-  const [draft, setDraft] = useState<Record<string, number | boolean | string>>({});
+  const [draft, setDraft] = useState<TuningDraft>({});
   const [saving, setSaving] = useState(false);
   useEffect(() => { setDraft({}); }, [res.data]);
   if (!res.data) {
@@ -38,7 +51,7 @@ export function TuningSection() {
   }
   const editable = can("operator");
   const items = res.data.items ?? [];
-  const value = (k: TuningKnob) => (k.sleutel in draft ? draft[k.sleutel] : k.waarde);
+  const value = (k: TuningKnob) => shownValue(k, draft);
   const dirty = Object.keys(draft).length > 0;
   const save = async () => {
     setSaving(true);
@@ -77,7 +90,7 @@ export function TuningSection() {
                   {t("tuning.default", { value: k.soort === "bool" ? (k.standaard ? t("tuning.on") : t("tuning.off")) : k.soort === "keuze" ? (k.keuzes?.find((c) => c.waarde === k.standaard)?.label_nl ?? String(k.standaard)) : num(k.standaard as number, k.soort === "float" ? 1 : 0) })}
                   {range ? ` · ${range}` : ""}
                   {k.vastgezet_door_omgeving ? ` · ${t("tuning.envLocked")}` : ""}
-                  {!isDefault && !locked ? <> · <button type="button" className="link-more" style={{ border: 0, background: "none", padding: 0, fontSize: 14 }} onClick={() => setDraft((d) => ({ ...d, [k.sleutel]: k.standaard }))}>{t("tuning.toDefault")}</button></> : null}
+                  {!isDefault && !locked ? <> · <button type="button" className="link-more" style={{ border: 0, background: "none", padding: 0, fontSize: 14 }} onClick={() => setDraft((d) => resetToDefault(d, k.sleutel))}>{t("tuning.toDefault")}</button></> : null}
                 </div>
               </div>
               {k.soort === "keuze" ? (
