@@ -34,12 +34,14 @@ async function mockEngine(page: Page, calls: Array<{ method: string; path: strin
     const p = url.pathname.replace("/api/v1/encoder", "");
     if (req.method() !== "GET") {
       calls.push({ method: req.method(), path: p, body: req.postData() ? JSON.parse(req.postData() ?? "null") : null });
+      const ids = (JSON.parse(req.postData() ?? "null") as { ids?: number[] } | null)?.ids;
+      if (p === "/jobs/opnieuw-plannen" && ids) return json(route, { totaal: ids.length, gepland: ids.map((id) => ({ id })), overgeslagen: [] });
       if (p === "/jobs/opnieuw-plannen") return json(route, { totaal: 690, gepland: Array.from({ length: 689 }, (_, i) => ({ id: i })), overgeslagen: [{ id: 7, reden: "kan niet naar de GPU: DV-route" }] });
       return json(route, { id: 1, status: "wacht", baan: "gpu", encoder: "av1_qsv" });
     }
     if (p === "/jobs") {
       const st = url.searchParams.get("status");
-      const items = [job(11, "wacht"), job(12, "mislukt")];
+      const items = [job(11, "wacht"), job(12, "mislukt"), job(13, "bezig")];
       const rows = st ? items.filter((j) => j.status === st) : items;
       return json(route, { items: rows, totaal: rows.length, pagina: 1, per_pagina: 50 });
     }
@@ -49,17 +51,26 @@ async function mockEngine(page: Page, calls: Array<{ method: string; path: strin
   await page.route("**/api/v1/encoding/engine-states", (route) => json(route, { items: [] }));
 }
 
-test("Naar GPU stuurt {baan:'gpu'} voor wachtende jobs en meldt de rest duidelijk (bug 2)", async ({ page }) => {
+test("Naar GPU/CPU: wachtend via PATCH, mislukt via opnieuw plannen, lopend met melding (bug 2)", async ({ page }) => {
   const calls: Array<{ method: string; path: string; body: unknown }> = [];
   await login(page);
   await mockEngine(page, calls);
   await page.goto("/av1/wachtrij");
   await page.getByLabel("Job 11 selecteren").check();
   await page.getByLabel("Job 12 selecteren").check();
+  await page.getByLabel("Job 13 selecteren").check();
   await page.getByRole("button", { name: "Naar GPU" }).click();
-  await expect(page.getByText("1 jobs verplaatst naar GPU")).toBeVisible();
-  await expect(page.getByText("1 niet verplaatst naar GPU: alleen een wachtende job")).toBeVisible();
-  expect(calls).toEqual([{ method: "PATCH", path: "/jobs/11", body: { baan: "gpu" } }]);
+  await expect(page.getByText("2 jobs verplaatst naar GPU")).toBeVisible();
+  await expect(page.getByText("1 niet verplaatst naar GPU: een lopende of klare job")).toBeVisible();
+  expect(calls).toEqual([
+    { method: "PATCH", path: "/jobs/11", body: { baan: "gpu" } },
+    { method: "POST", path: "/jobs/opnieuw-plannen", body: { ids: [12], baan: "gpu" } },
+  ]);
+  calls.length = 0;
+  await page.getByLabel("Job 12 selecteren").check();
+  await page.getByRole("button", { name: "Naar CPU" }).click();
+  await expect(page.getByText("1 jobs verplaatst naar CPU")).toBeVisible();
+  expect(calls).toEqual([{ method: "POST", path: "/jobs/opnieuw-plannen", body: { ids: [12], baan: "cpu" } }]);
 });
 
 test("alle afgekeurde jobs in één keer opnieuw plannen naar de GPU (bug 3)", async ({ page }) => {

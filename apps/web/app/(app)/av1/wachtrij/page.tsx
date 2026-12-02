@@ -113,20 +113,35 @@ function QueuePage() {
       setPending(null);
     }
   };
-  // Alleen een wachtende job kan van baan wisselen; de engine bepaalt dan route, encoder en
-  // commando opnieuw (gebruikersrapport 1.3.5, bug 2). De rest krijgt een duidelijke melding.
+  // Naar GPU/CPU: een wachtende job krijgt een PATCH, een mislukte, afgebroken of afgekeurde job gaat
+  // via "opnieuw plannen" met de gekozen baan; lopende en klare jobs krijgen een melding met de reden.
+  // De engine bepaalt route, encoder en commando opnieuw (gebruikersrapport 1.3.5, bug 2).
   const moveTo = async (target: Lane) => {
     setPending(`lane-${target}`);
     try {
+      const lane = target.toUpperCase();
       const waiting = chosen.filter((j) => j.status === "wacht");
+      const replannable = chosen.filter((j) => ["mislukt", "afgebroken", "overgeslagen"].includes(j.status));
+      const refused = chosen.length - waiting.length - replannable.length;
       const results = await Promise.allSettled(waiting.map((j) => mutation(`/jobs/${j.id}`, "PATCH", { baan: target })));
       const failed = results.filter((r): r is PromiseRejectedResult => r.status === "rejected");
-      const moved = results.length - failed.length;
-      const notWaiting = chosen.length - waiting.length;
-      const lane = target.toUpperCase();
+      let moved = waiting.length - failed.length;
+      let skipped: Array<{ id: number; reden: string }> = [];
+      let replanError: unknown = null;
+      if (replannable.length) {
+        try {
+          const res = await mutation<{ gepland: unknown[]; overgeslagen: Array<{ id: number; reden: string }> }>("/jobs/opnieuw-plannen", "POST", { ids: replannable.map((j) => j.id), baan: target });
+          moved += res.gepland.length;
+          skipped = res.overgeslagen;
+        } catch (e) {
+          replanError = e;
+        }
+      }
       if (moved) toast.push("success", t("av1.queue.laneMoved", { count: moved, lane }));
-      if (notWaiting) toast.push("info", t("av1.queue.laneNotWaiting", { count: notWaiting, lane }));
+      if (refused) toast.push("info", t("av1.queue.laneBusy", { count: refused, lane }));
+      if (skipped.length) toast.push("info", t("av1.queue.laneSkipped", { count: skipped.length, lane, id: skipped[0].id, reason: skipped[0].reden }));
       if (failed.length) toast.push("danger", t("av1.queue.laneFailed", { count: failed.length, lane, message: errorText(failed[0].reason) }));
+      if (replanError) toast.push("danger", t("av1.queue.laneFailed", { count: replannable.length, lane, message: errorText(replanError) }));
       setSelected(new Set());
       await jobs.reload();
     } finally {
