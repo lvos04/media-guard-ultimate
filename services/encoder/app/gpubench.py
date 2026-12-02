@@ -1,7 +1,7 @@
 """GPU-plekken optimaliseren (rapport 7 §4.5).
 
 Hoeveel encodes tegelijk haalt de Arc de hoogste totale snelheid? Dat hangt af van de kaart,
-de driver en de variant. In plaats van te gokken meet de engine het
+de driver, de variant en lookahead. In plaats van te gokken meet de engine het
 zelf: 1, 2 en 4 korte proefencodes tegelijk op hetzelfde synthetische 1080p-beeld, met exact
 de echte encodeopbouw (commandos.encode_gpu), en kiest het kleinste aantal dat (vrijwel) de
 hoogste totale fps haalt. Alleen een volledig gelukte meting telt. Het resultaat is een bovengrens
@@ -169,9 +169,14 @@ def choose(results: list[dict[str, Any]]) -> int | None:
 
 
 def fingerprint(settings: Any, ffmpeg_version: str | None) -> str:
+    from app.media import commandos
+
     variant = settings.gpu_variant or gpuvarianten.STANDAARD
+    # lookahead (MG-137) kost snelheid en videogeheugen: aan vraagt een nieuwe meting; uit
+    # laat de bestaande vingerafdruk gelijk (geen onnodige hermeting na de upgrade)
+    extra = {"lookahead": True} if commandos.lookahead_enabled() else {}
     return json.dumps({"node": str(settings.render_node), "variant": variant.get("id"),
-                       "ffmpeg": ffmpeg_version, "opbouw": BENCH_BUILD,
+                       "ffmpeg": ffmpeg_version, "opbouw": BENCH_BUILD, **extra,
                        "driver": _driver_version()}, sort_keys=True)
 
 

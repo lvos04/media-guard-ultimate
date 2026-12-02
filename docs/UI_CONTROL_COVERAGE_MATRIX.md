@@ -198,6 +198,7 @@ geheimen gaan via Instellingen › Geheimen (`PUT/DELETE /settings/secrets/{name
 | `optimization.av1_threshold_2160_kbps` | AV1-drempel 2160p (kbps) | int | getalveld | global, media_type, instance | Instellingen › Optimalisatie | generiek: render+validatie via schema (E2E-pad gedekt door jobs.max_concurrency) |
 | `optimization.av1_threshold_720_kbps` | AV1-drempel 720p (kbps) | int | getalveld | global, media_type, instance | Instellingen › Optimalisatie | generiek: render+validatie via schema (E2E-pad gedekt door jobs.max_concurrency) |
 | `optimization.batch_size` | Batchgrootte | int | getalveld | global | Instellingen › Optimalisatie | generiek: render+validatie via schema (E2E-pad gedekt door jobs.max_concurrency) |
+| `optimization.continuous` | Continu optimaliseren | bool | schakelaar | global | Instellingen › Optimalisatie | generiek: render+validatie via schema (E2E-pad gedekt door jobs.max_concurrency) |
 | `optimization.downloads_need_confirmation` | Betere versies pas na akkoord downloaden | bool | schakelaar | global | Instellingen › Optimalisatie | generiek: render+validatie via schema (E2E-pad gedekt door jobs.max_concurrency) |
 | `optimization.dry_run_valid_hours` | Geldigheid dry-run (uren) | int | getalveld | global | Instellingen › Optimalisatie | generiek: render+validatie via schema (E2E-pad gedekt door jobs.max_concurrency) |
 | `optimization.estimated_av1_saving_percent` | Verwachte AV1-besparing H.264 (%) | int | getalveld | global | Instellingen › Optimalisatie | generiek: render+validatie via schema (E2E-pad gedekt door jobs.max_concurrency) |
@@ -293,7 +294,8 @@ Uitvoeringsknoppen van de AV1-engine (`GET/PUT /api/v1/encoder/afstelling`). De 
 | `encoder.ssim_minimum` | Minimale SSIM-score (terugval) | float | getalveld | engine | Ruimte › Instellingen › Uitvoering | generiek: afstelling-lijst (e2e werk-r035) |
 | `encoder.bitrate_ondergrens_schaal` | Schaal bitrate-ondergrens | float | getalveld | engine | Ruimte › Instellingen › Uitvoering | generiek: afstelling-lijst (e2e werk-r035) |
 | `encoder.gpu_hardware_decode` | Bron uitpakken op de GPU | bool | schakelaar | engine | Ruimte › Instellingen › Uitvoering | generiek: afstelling-lijst (e2e werk-r035) |
-| `encoder.gpu_lookahead` | Vooruitkijken op de GPU (lookahead) | bool | schakelaar | engine | Ruimte › Instellingen › Uitvoering | generiek: afstelling-lijst (e2e werk-r035) |
+| `encoder.gpu_lookahead_aenc` | Vooruitkijken op de GPU (lookahead) | bool | schakelaar | engine | Ruimte › Instellingen › Uitvoering | generiek: afstelling-lijst (e2e werk-r035) |
+| `encoder.gpu_lookahead_diepte` | Lookahead-diepte (frames) | int | getalveld | engine | Ruimte › Instellingen › Uitvoering | generiek: afstelling-lijst (e2e werk-r035) |
 | `encoder.gpu_adaptief_ib` | Adaptieve I/B-frames op de GPU | bool | schakelaar | engine | Ruimte › Instellingen › Uitvoering | generiek: afstelling-lijst (e2e werk-r035) |
 | `encoder.gpu_gop` | GOP-lengte op de GPU (frames) | int | getalveld | engine | Ruimte › Instellingen › Uitvoering | generiek: afstelling-lijst (e2e werk-r035) |
 | `encoder.gpu_ratemodus` | GPU-ratemodus | keuze | keuze | engine | Ruimte › Instellingen › Uitvoering | generiek: afstelling-lijst (e2e werk-r035) |

@@ -58,6 +58,7 @@ MODULES: list[str] = [
     "mediaguard.storage_forecast",
     "mediaguard.storage_ledger",
     "mediaguard.optimization.api",
+    "mediaguard.optimization.continuous",
     "mediaguard.encoding.api",
     "mediaguard.encoding.gateway",
     "mediaguard.encoding.autopilot",

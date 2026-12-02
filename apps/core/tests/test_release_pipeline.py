@@ -418,6 +418,46 @@ def spdx(pin):
     }
 
 
+def test_sbom_van_encode_en_aio_bevat_de_eigen_vpl_gpu_rt(tmp_path, monkeypatch):
+    """MG-137: syft leest dpkg en ziet de eigen vpl-gpu-rt-build niet; release-bewijs voegt
+    hem toe aan de SBOM van encode en aio (de AIO erft de runtime), niet aan de andere."""
+    spec = importlib.util.spec_from_file_location("bewijs_rt", ROOT / "scripts/release-bewijs.py")
+    assert spec and spec.loader
+    bewijs = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bewijs)
+    manifest = _manifest()
+    rt = manifest["toolchain"]["encode"]["vpl_gpu_rt"]
+
+    def scan(_syft, ref, path):
+        path.write_text(json.dumps({
+            "spdxVersion": "SPDX-2.3", "packages": [{"name": "libvpl2", "SPDXID": "SPDXRef-a"}],
+            "relationships": [{"spdxElementId": "SPDXRef-DOCUMENT", "relationshipType":
+                               "DESCRIBES", "relatedSpdxElement": "SPDXRef-image"}]}))
+
+    monkeypatch.setattr(bewijs, "digest", lambda ref: "sha256:" + "1" * 64)
+    monkeypatch.setattr(bewijs, "maak_sbom", scan)
+    monkeypatch.setattr(bewijs, "tag_bestaat", lambda ref: True)
+    uitvoer = tmp_path / "release"
+    bewijs.verzamel(manifest, "k-1", uitvoer, "syft")
+    for naam in manifest["images"]:
+        sbom = json.loads((uitvoer / f"{naam}.spdx.json").read_text())
+        rt_pakketten = [p for p in sbom["packages"] if p["name"] == "vpl-gpu-rt"]
+        if naam not in ("encode", "aio"):
+            assert not rt_pakketten
+            continue
+        (pakket,) = rt_pakketten
+        assert pakket["versionInfo"] == rt["tag"].rsplit("-", 1)[-1] == "26.4.3"
+        assert rt["commit"] in pakket["downloadLocation"]
+        assert pakket["licenseConcluded"] == pakket["licenseDeclared"] == "MIT"
+        assert pakket["externalRefs"][0]["referenceLocator"] == \
+            f"pkg:github/intel/vpl-gpu-rt@{rt['commit']}"
+        assert {"spdxElementId": "SPDXRef-image", "relationshipType": "CONTAINS",
+                "relatedSpdxElement": pakket["SPDXID"]} in sbom["relationships"]
+        bewijs.voeg_gpu_runtime_toe(uitvoer / f"{naam}.spdx.json", manifest)  # niet dubbel
+        assert len([p for p in json.loads((uitvoer / f"{naam}.spdx.json").read_text())[
+            "packages"] if p["name"] == "vpl-gpu-rt"]) == 1
+
+
 def test_custom_app_bijlage_verbindt_alleen_de_geteste_aio_met_het_manifest(tmp_path, monkeypatch):
     spec = importlib.util.spec_from_file_location("bewijs", ROOT / "scripts/release-bewijs.py")
     assert spec and spec.loader
@@ -489,7 +529,7 @@ def test_gpu_driver_and_runtime_are_pinned():
     stages = {part.split()[2]: part for part in df.split("\nFROM ")[1:] if " AS " in part}
     runtime, build = stages["runtime"], stages["ffmpeg-build"]
     arg_of = {"intel-media-va-driver-non-free": "INTEL_MEDIA_DRIVER_VERSION",
-              "libmfx-gen1.2": "LIBMFX_GEN_VERSION", "libvpl2": "LIBVPL_VERSION",
+              "libvpl2": "LIBVPL_VERSION",
               "libigdgmm12": "LIBIGDGMM_VERSION", "libva2": "LIBVA_VERSION",
               "libva-drm2": "LIBVA_VERSION", "libva-x11-2": "LIBVA_VERSION",
               "libva-wayland2": "LIBVA_VERSION", "libdrm2": "LIBDRM_VERSION",
@@ -519,11 +559,30 @@ def test_gpu_driver_and_runtime_are_pinned():
                 if re.match(r"lib(va|drm|vpl)|intel-media|libmfx|libigdgmm", pkg):
                     assert "=" in word, f"{pkg} staat er zonder versie"
     # elke stage die de pins gebruikt, declareert de ARG opnieuw (anders is hij leeg)
+    # mesa (via libva-glx2) alleen in de bouwstages, vast op dezelfde pocket als libdrm: anders
+    # eist een mesa-update uit -updates een nieuwere libdrm en stopt apt (CI-run 313)
+    assert _manifest()["toolchain"]["encode"]["mesa_build_only_apt"] == args["MESA_VERSION"]
+    for stage in (build, stages["vpl-gpu-rt-build"]):
+        for pkg in ("libglx-mesa0", "libgl1-mesa-dri", "mesa-libgallium", "libgbm1"):
+            assert f'"{pkg}=${{MESA_VERSION}}"' in stage, f"{pkg} niet gepind in de bouwstage"
+    assert "MESA_VERSION" not in runtime
     for stage in df.split("\nFROM ")[1:]:
-        for arg in set(re.findall(r"\$\{(LIB\w+_VERSION|INTEL_\w+_VERSION)\}", stage)):
+        for arg in set(re.findall(r"\$\{(LIB\w+_VERSION|INTEL_\w+_VERSION|MESA_VERSION)\}", stage)):
             assert f"\nARG {arg}\n" in stage, f"ARG {arg} ontbreekt in stage {stage[:30]!r}"
     assert _manifest()["toolchain"]["encode"]["intel_media_driver"].startswith(
         pins["intel-media-va-driver-non-free"].split("+")[0])
+
+
+def test_qsv_runtime_is_own_aenc_build_pinned_on_tag_and_commit():
+    """MG-137: libmfx-gen komt uit een eigen vpl-gpu-rt-build met AEnc (lookahead bij VBR),
+    vastgezet op tag + commit en gelijk aan het manifest; het Ubuntu-pakket niet meer."""
+    vpl = _manifest()["toolchain"]["encode"]["vpl_gpu_rt"]
+    args = _args(ROOT / "services" / "encoder" / "Dockerfile")
+    df = (ROOT / "services" / "encoder" / "Dockerfile").read_text("utf-8")
+    assert vpl["tag"] == args["VPL_GPU_RT_TAG"] and vpl["commit"] == args["VPL_GPU_RT_COMMIT"]
+    assert re.fullmatch(r"[0-9a-f]{40}", vpl["commit"]) and vpl["license"] == "MIT"
+    assert "vpl-gpu-rt.git#${VPL_GPU_RT_COMMIT}" in df and "-DMFX_ENABLE_AENC=ON" in df
+    assert "COPY --from=vpl-gpu-rt-build /out/ /" in df and "libmfx-gen1.2=" not in df
 
 
 # -- hulpscripts ------------------------------------------------------------------------------

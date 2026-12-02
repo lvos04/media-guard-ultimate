@@ -34,11 +34,19 @@ BUCKETS = {"keep": "behouden", "repair": "vervangen", "redownload": "zoeken",
 BUCKET_ORDER = ("behouden", "vervangen", "zoeken", "AV1", "onzeker", "overslaan")
 ACTIONABLE = {"repair", "redownload", "language-upgrade", "quality-upgrade", "av1", "verify"}
 SEARCH_ACTIONS = {"redownload", "language-upgrade", "quality-upgrade"}
+# plannen van de continue lus: alleen dáár vervallen de quota (handmatige plannen houden ze)
+CONTINUOUS_ACTOR = "svc:optimize-continu"
 
 
 def setting_defs() -> list[SettingDef]:
     scopes = ("global", "media_type", "instance")
     return [
+        SettingDef("optimization.continuous", "bool", False, CATEGORY,
+                   "Continu optimaliseren", "Optimize continuously",
+                   help_nl="MediaGuard maakt zelf steeds een nieuw plan en voert het uit: alles "
+                           "wat nog niet is gedaan wordt gedownload en omgezet.",
+                   help_en="MediaGuard keeps making and running a new plan by itself: "
+                           "everything not done yet is downloaded and converted."),
         SettingDef("optimization.max_active_downloads", "int", 3, CATEGORY,
                    "Max. actieve downloads", "Max active downloads", minimum=0, maximum=100,
                    scopes=scopes),
@@ -216,7 +224,9 @@ def forecast(ctx: AppContext, rows: list[Classified]) -> dict[str, Any]:
 
 
 def dry_run(ctx: AppContext, filters: dict[str, Any], actor: str,
-            limit: int | None = None) -> dict[str, Any]:
+            limit: int | None = None, *, only_actionable: bool = False) -> dict[str, Any]:
+    """``only_actionable``: alleen items met werk opslaan (continue modus: geen ~100k rijen
+    'niets te doen' per ronde); telling en prognose blijven over de hele bibliotheek."""
     provider = get_provider(ctx)
     rows: list[Classified] = []
     for item in provider.items(ctx, filters):
@@ -242,7 +252,8 @@ def dry_run(ctx: AppContext, filters: dict[str, Any], actor: str,
               r.est_bytes, r.est_saving,
               dumps({"series_id": r.item.series_id, "movie_id": r.item.movie_id,
                      "episode_ids": r.item.episode_ids, "media_type": r.item.media_type}),
-              "planned" if r.action in ACTIONABLE else "not_applicable") for r in rows])
+              "planned" if r.action in ACTIONABLE else "not_applicable") for r in rows
+             if not only_actionable or r.action in ACTIONABLE])
     return get_plan(ctx, plan_id) or {}
 
 
@@ -269,13 +280,22 @@ ITEM_STATUS_NL = {"planned": "gepland", "not_applicable": "niets te doen",
                   "auto_identity": "MediaGuard controleert zelf", "kept_info": "blijft staan",
                   "search_sent": "zoekopdracht verstuurd", "encode_submitted": "naar AV1",
                   "encode_skipped": "AV1 overgeslagen", "blocked": "geblokkeerd",
-                  "failed": "mislukt", "awaiting_download_confirmation":
+                  "failed": "mislukt", "search_recent": "kort geleden al gezocht",
+                  "awaiting_download_confirmation":
                   "wacht op jouw akkoord voor downloaden"}
+
+
+def is_continuous(ctx: AppContext, plan_id: int) -> bool:
+    row = ctx.db.fetch_one("SELECT created_by FROM optimization_plans WHERE id=?", (plan_id,))
+    return row is not None and row["created_by"] == CONTINUOUS_ACTOR
 
 
 def downloads_confirmed(ctx: AppContext, plan_id: int) -> bool:
     """Zonder interactie (standaard): betere versies gaan vanzelf, begrensd door de quota
-    per dag/uur. Alleen als de gebruiker expliciet om akkoord vraagt, wacht het plan."""
+    per dag/uur. Alleen als de gebruiker expliciet om akkoord vraagt, wacht het plan.
+    Plan van de continue lus: geen akkoord nodig (de gebruiker koos 'alles downloaden')."""
+    if is_continuous(ctx, plan_id):
+        return True
     if not bool(ctx.config.value("optimization.downloads_need_confirmation")):
         return True
     return bool(ctx.state_get(f"optimization_downloads_ok:{plan_id}"))

@@ -7038,7 +7038,7 @@
   "info": {
     "description": "Rollen: viewer < operator < admin. API-sleutels (header X-Api-Key) hebben rol viewer of operator, nooit admin.",
     "title": "MediaGuard Ultimate API",
-    "version": "1.3.6"
+    "version": "1.3.7"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -20906,6 +20906,29 @@
         "summary": "Set Preferences",
         "tags": [
           "notify"
+        ]
+      }
+    },
+    "/api/v1/optimization/continuous": {
+      "get": {
+        "operationId": "get_status_api_v1_optimization_continuous_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Status Api V1 Optimization Continuous Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Status",
+        "tags": [
+          "optimization"
         ]
       }
     },
