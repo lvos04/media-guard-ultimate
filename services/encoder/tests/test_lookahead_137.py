@@ -498,3 +498,109 @@ async def test_zonder_lookahead_geen_poort(
     monkeypatch.setattr(uitvoerder.hervatpunten, "encode", fake_encode)
     monkeypatch.setattr(uitvoerder, "lookahead_gate", gate)
     await uitvoerder.run_job(database, configured, job_id, storage_validator=lambda: None)
+
+
+_GPU_WEG = ["[AVHWDeviceContext @ 0x5] Failed to initialise VAAPI connection: -1 (unknown libva "
+            "error).", "Device creation failed: -5."]
+
+
+@pytest.mark.asyncio
+async def test_gpu_weg_bij_hervatten_bewaart_fragmenten_en_pauzeert(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, knobs: dict[str, Any],
+) -> None:
+    """Review ronde 2, A: een apparaatfout is geen lookahead-oorzaak, ook al zegt de
+    Nederlandse oorzaaktekst 'QSV/VA-API'. Zoals 1.3.6: pauzeren, fragmenten blijven."""
+    knobs["gpu_lookahead_aenc"] = True
+    database, configured, job_id = _gpu_job(tmp_path)
+    tekst = uitvoerder.describe_process_failure(
+        "encoderproces faalde", {"tool": "ffmpeg", "returncode": 1, "lines": _GPU_WEG})
+    assert "qsv/va-api" in tekst.lower() and not uitvoerder.lookahead_failure(tekst)
+    calls: list[list[str]] = []
+    holder: dict[str, Path] = {}
+
+    async def fake_encode(args: list[str], *_a: Any, **_k: Any) -> bool:
+        calls.append(list(args))
+        if len(calls) == 1:
+            holder["map"] = _fragmenten(Path(args[-1]), 90)
+            raise hervatpunten.Hervatfout(tekst)
+        uitvoerder.LAST_PROCESS_FAILURE[job_id] = {"tool": "ffmpeg", "returncode": 1,
+                                                   "lines": _GPU_WEG}
+        return False
+
+    monkeypatch.setattr(uitvoerder.hervatpunten, "encode", fake_encode)
+    await uitvoerder.run_job(database, configured, job_id, storage_validator=lambda: None)
+    assert len(calls) == 1
+    assert len(list(holder["map"].glob("beeld-*.mkv"))) == 90
+    assert "met lookahead afgekeurd" not in _logs(database, job_id)
+    # gepauzeerd zoals 1.3.6: foutsoort Hervatfout ("Hervatten gepauzeerd"), geen ExecutionError
+    row = database.fetch_one("SELECT foutsoort,fout FROM job WHERE id=?", (job_id,))
+    assert row[0] == "Hervatfout" and row[1].startswith("Hervatten gepauzeerd")
+
+
+def test_lookahead_oorzaak_alleen_uit_de_ruwe_foutregel() -> None:
+    def tekst(line: str) -> str:
+        return uitvoerder.describe_process_failure(
+            "encoderproces faalde", {"tool": "ffmpeg", "returncode": 1, "lines": [line]})
+
+    assert uitvoerder.lookahead_failure(
+        tekst("[av1_qsv @ 0x1] Error during encoding: Invalid FrameType (-15)"))
+    assert uitvoerder.lookahead_failure(tekst("[av1_qsv @ 0x1] MFX_ERR_UNDEFINED_BEHAVIOR"))
+    for line in ("Device creation failed: -5.", "Failed to open /dev/dri/renderD128",
+                 "[av1_qsv @ 0x1] Error creating a MFX session: -9.",
+                 "No device available for encoder (hardware device)",
+                 "[av1_qsv @ 0x1] Error submitting the frame for encoding",
+                 "[av1_qsv @ 0x1] MFX_ERR_UNDEFINED_BEHAVIOR: No space left on device"):
+        assert not uitvoerder.lookahead_failure(tekst(line)), line
+
+
+@pytest.mark.asyncio
+async def test_crash_zonder_voortgang_valt_eenmaal_terug_zonder_lookahead(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, knobs: dict[str, Any],
+) -> None:
+    """Review ronde 2, B: een segfault (exitcode -11) zonder vastgelegde voortgang valt
+    terug naar VBR zonder lookahead; er gaat niets verloren."""
+    knobs["gpu_lookahead_aenc"] = True
+    database, configured, job_id = _gpu_job(tmp_path)
+    seen: list[list[str]] = []
+
+    async def crash(_db: Any, job: int, arguments: list[str], *_a: Any, **_k: Any) -> bool:
+        seen.append(list(arguments))
+        uitvoerder.LAST_PROCESS_FAILURE[job] = {"tool": "ffmpeg", "returncode": -11,
+                                                "lines": []}
+        return False
+
+    monkeypatch.setattr(uitvoerder, "_run_process", crash)
+    assert not await uitvoerder.run_job(database, configured, job_id,
+                                        storage_validator=lambda: None)
+    encodes = [a for a in seen if "av1_qsv" in a]
+    assert "-look_ahead_depth" in encodes[0]
+    assert len(encodes) >= 2 and all("-look_ahead_depth" not in a for a in encodes[1:])
+    assert "met lookahead afgekeurd (encoderproces faalde (ffmpeg, exitcode -11)" in _logs(
+        database, job_id)
+
+
+def test_poort_stopt_bij_afbreken_tijdens_noodstop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review ronde 2, C: afbreken geldt ook terwijl de noodstop de poort bevriest."""
+    database, _configured, job_id = _gpu_job(tmp_path)
+    record = _fake_ffprobe(tmp_path / "bin", monkeypatch, 60)
+    monkeypatch.setattr(uitvoerder.noodstop, "active", lambda: True)
+
+    async def scenario() -> None:
+        gate = asyncio.ensure_future(uitvoerder.lookahead_gate(
+            database, job_id, Path("bron.mkv"), Path("uit.mkv"), 600, 1))
+        for _ in range(100):
+            await asyncio.sleep(0.1)
+            if record.exists():
+                break
+        await asyncio.sleep(1.5)  # bevroren
+        database.execute("UPDATE job SET afbreken_gevraagd=1 WHERE id=?", (job_id,))
+        started = time.monotonic()
+        with pytest.raises(uitvoerder.JobAborted):
+            await gate
+        assert time.monotonic() - started < 10
+        await asyncio.sleep(0.2)
+        assert not _alive(json.loads(record.read_text())[0])
+
+    asyncio.run(scenario())

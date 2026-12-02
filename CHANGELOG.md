@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.3.7 (ontwerp, nog niet uitgebracht)
+
+Terugzetten naar 1.3.6:
+- Een GPU-job die met lookahead (AEnc) liep en onderbroken is, krijgt na terugzetten naar 1.3.6
+  de status „Hervatten gepauzeerd”: 1.3.6 kent de lookahead-opdracht van het hervatpunt niet.
+  De voortgang (hervatpunten) blijft staan en het origineel blijft onaangeroerd. Na terug
+  naar 1.3.7 gaat de job verder; wie op 1.3.6 blijft, plant hem opnieuw in via **AV1 Studio →
+  Wachtrij → Opnieuw proberen** (hij start dan zonder lookahead).
+- 1.3.6 negeert de nieuwe instelling `gpu_lookahead_aenc`; de oude rij `gpu_lookahead` blijft
+  ongewijzigd.
+
 ## 1.3.5 (hotfix)
 
 Versie 1.3.4 is overgeslagen: die is nooit uitgebracht, omdat de rooktest vóór publicatie

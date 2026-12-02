@@ -1320,7 +1320,8 @@ async def _gate_count(database: Database, job_id: int, path: Path, threads: int,
         await asyncio.wait({output}, timeout=1.0)
         if output.done():
             break
-        if noodstop.active():
+        aborted = await asyncio.to_thread(_abort_requested, database, job_id)
+        if noodstop.active() and not aborted:  # afbreken geldt ook tijdens de noodstop
             if frozen_since is None and terminate_process_group(process.pid, signal.SIGSTOP):
                 frozen_since = loop.time()
             continue
@@ -1328,7 +1329,7 @@ async def _gate_count(database: Database, job_id: int, path: Path, threads: int,
             terminate_process_group(process.pid, signal.SIGCONT)
             deadline[0] += loop.time() - frozen_since  # bevroren tijd telt niet mee
             frozen_since = None
-        if await asyncio.to_thread(_abort_requested, database, job_id):
+        if aborted:
             stop = JobAborted()
         elif _SHUTDOWN_REQUESTED:
             stop = ProcessInterrupted("corruptiepoort onderbroken door service- of systeemstop")
@@ -1367,18 +1368,27 @@ async def lookahead_gate(database: Database, job_id: int, source: Path, result: 
     return None
 
 
-# Oorzaken die bij lookahead horen (upstream #370 'Invalid FrameType', een MFX-/QSV-fout van
-# de encoder). Opslag- en schijfoorzaken horen er nooit bij: die pauzeren zoals in 1.3.6.
-_LOOKAHEAD_FAILURE_MARKERS = ("invalid frametype", "mfx", "av1_qsv @", "qsv/va-api")
+# Oorzaken die bij lookahead horen (upstream #370 'Invalid FrameType', een MFX-fout van de
+# encoder), alleen zoals ffmpeg ze in de ruwe foutregel meldt: de Nederlandse oorzaaktekst
+# ("de GPU weigerde de encode (QSV/VA-API)") staat bij élke GPU-weigering. Opslag- en
+# apparaatoorzaken horen er nooit bij: die pauzeren zoals in 1.3.6 (fragmenten blijven).
+_LOOKAHEAD_FAILURE_MARKERS = ("invalid frametype", "mfx_err")
 _STORAGE_FAILURE_MARKERS = ("no space", "enospc", "geen ruimte", "input/output error",
                             "i/o error", "lees- of schrijffout", "permission denied",
                             "geen rechten", "read-only file system", "disk quota")
+_DEVICE_FAILURE_MARKERS = ("device creation failed", "/dev/dri", "vaapi", "hardware device",
+                           "failed to create a va", "mfx session", "mfx_err_device")
+
+
+def storage_failure(text: str) -> bool:
+    low = text.lower()
+    return any(m in low for m in _STORAGE_FAILURE_MARKERS)
 
 
 def lookahead_failure(text: str) -> bool:
     low = text.lower()
-    return (any(m in low for m in _LOOKAHEAD_FAILURE_MARKERS)
-            and not any(m in low for m in _STORAGE_FAILURE_MARKERS))
+    return (any(m in low for m in _LOOKAHEAD_FAILURE_MARKERS) and not storage_failure(low)
+            and not any(m in low for m in _DEVICE_FAILURE_MARKERS))
 
 
 def _discard_encode_output(cache_dir: Path, partial: Path) -> None:
@@ -2017,8 +2027,12 @@ async def run_job(
                                 "opnieuw als VBR zonder lookahead.")
             elif problem is None:
                 last = LAST_PROCESS_FAILURE.get(job_id)
-                text = describe_process_failure("encoderproces faalde", last) if last else ""
-                if lookahead_failure(text):
+                text = (describe_process_failure("encoderproces faalde", last) if last
+                        else "encoderproces faalde")
+                # Zonder vastgelegde voortgang gaat er niets verloren: elke fout (ook een
+                # crash zonder herkenbare melding) mag eenmaal zonder lookahead, behalve opslag.
+                if lookahead_failure(text) or (job_id not in HERVAT_PERCENT
+                                               and not storage_failure(text)):
                     problem = text
             if problem is not None and log_text is None:
                 log_text = (f"GPU-encode met lookahead afgekeurd ({problem}); uitvoer niet "
