@@ -63,7 +63,10 @@ KNOBS: tuple[Knob, ...] = (
     Knob("gpu_hardware_decode", "bool", True, None, None, "MG_GPU_HW_DECODE",
          "Bron uitpakken op de GPU",
          "De Arc pakt de bron zelf uit; scheelt veel CPU. Valt bij een fout vanzelf terug."),
-    Knob("gpu_lookahead", "bool", False, None, None, "MG_GPU_LOOKAHEAD",
+    # MG-137: eigen sleutel. De oude ``gpu_lookahead`` (standaard aan tot 1.3.6, toen zonder
+    # werking) wordt genegeerd maar niet gewist, zodat terugzetten naar 1.3.6 veilig blijft:
+    # een oude opgeslagen ``true`` zet de nieuwe, niet op de A310 gemeten lookahead niet aan.
+    Knob("gpu_lookahead_aenc", "bool", False, None, None, None,
          "Vooruitkijken op de GPU (lookahead)",
          "Alleen bij ratemodus VBR. De GPU kijkt vooruit (-extbrc 1, -look_ahead_depth) en "
          "verdeelt de bits beter over drukke en rustige scènes: op proefclips 7–12 % minder "

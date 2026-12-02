@@ -39,6 +39,35 @@ def maak_sbom(syft, ref, output):
         raise ValueError(f"Geen geldige SPDX-SBOM voor {ref}.")
 
 
+def voeg_gpu_runtime_toe(pad, manifest):
+    """syft leest dpkg; de eigen vpl-gpu-rt-build (MG-137) staat daar niet in. Neem hem als
+    SPDX-pakket op (tag, commit, MIT, purl), zodat een CVE-scan op de SBOM hem ziet."""
+    rt = manifest["toolchain"]["encode"]["vpl_gpu_rt"]
+    sbom = json.loads(pad.read_text(encoding="utf-8"))
+    pakketten = sbom.setdefault("packages", [])
+    if any(p.get("name") == "vpl-gpu-rt" for p in pakketten):
+        return
+    spdx_id = "SPDXRef-Package-vpl-gpu-rt"
+    pakketten.append({
+        "name": "vpl-gpu-rt", "SPDXID": spdx_id,
+        "versionInfo": rt["tag"].rsplit("-", 1)[-1],
+        "supplier": "Organization: Intel Corporation",
+        "downloadLocation": f"git+{rt['repo']}.git@{rt['commit']}",
+        "filesAnalyzed": False, "licenseConcluded": rt["license"],
+        "licenseDeclared": rt["license"], "copyrightText": "NOASSERTION",
+        "comment": rt["build"],
+        "externalRefs": [{"referenceCategory": "PACKAGE-MANAGER", "referenceType": "purl",
+                          "referenceLocator": f"pkg:github/intel/vpl-gpu-rt@{rt['commit']}"}],
+    })
+    relaties = sbom.setdefault("relationships", [])
+    houder = next((r["relatedSpdxElement"] for r in relaties
+                   if r.get("spdxElementId") == "SPDXRef-DOCUMENT"
+                   and r.get("relationshipType") == "DESCRIBES"), "SPDXRef-DOCUMENT")
+    relaties.append({"spdxElementId": houder, "relationshipType": "CONTAINS",
+                     "relatedSpdxElement": spdx_id})
+    pad.write_text(json.dumps(sbom, indent=2) + "\n", encoding="utf-8")
+
+
 def verzamel(manifest, candidate, output, syft, registry_prefix=None):
     output.mkdir(parents=True)
     images = {}
@@ -53,6 +82,8 @@ def verzamel(manifest, candidate, output, syft, registry_prefix=None):
         pin = digest(bron)
         sbom = f"{naam}.spdx.json"
         maak_sbom(syft, f"{final}@{pin}", output / sbom)
+        if naam in ("encode", "aio"):  # de AIO bouwt FROM het encode-image
+            voeg_gpu_runtime_toe(output / sbom, manifest)
         images[naam] = {"image": final, "digest": pin, "sbom": sbom}
         print(f"{naam}: manifestdigest en SBOM vastgelegd.")
     resultaat = {"version": manifest["version"], "platform": PLATFORM, "images": images}

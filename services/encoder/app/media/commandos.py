@@ -342,7 +342,7 @@ def lookahead_enabled() -> bool:
     (MG-136). Bij ICQ is hij niet gemeten en blijft hij weg."""
     from app import afstelling
 
-    return bool(afstelling.get("gpu_lookahead")) and afstelling.get("gpu_ratemodus") == "vbr"
+    return bool(afstelling.get("gpu_lookahead_aenc")) and afstelling.get("gpu_ratemodus") == "vbr"
 
 
 def lookahead_depth(klasse: str) -> int:

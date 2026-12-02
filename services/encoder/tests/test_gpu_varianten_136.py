@@ -18,8 +18,8 @@ from app.media.beslissen import STANDAARD, beslis
 from app.media.probe import probe
 from app.mediaguard.policy import MediaGuardPolicy, to_profile_inst
 
-KNOBS = ("gpu_lookahead", "gpu_lookahead_diepte", "gpu_adaptief_ib", "gpu_gop", "gpu_ratemodus",
-         "gpu_global_quality")
+KNOBS = ("gpu_lookahead_aenc", "gpu_lookahead_diepte", "gpu_adaptief_ib", "gpu_gop",
+         "gpu_ratemodus", "gpu_global_quality")
 
 
 @pytest.fixture
@@ -48,7 +48,7 @@ def _value(cmd: list[str], flag: str) -> str:
 
 
 def test_standaard_vbr_zonder_lookahead_en_zonder_b_c_d(knobs: dict[str, Any]) -> None:
-    knobs.pop("gpu_lookahead", None)  # MG-137: standaard uit
+    knobs.pop("gpu_lookahead_aenc", None)  # MG-137: standaard uit
     cmd = _cmd()
     assert "-extbrc" not in cmd and "-look_ahead_depth" not in cmd and "-async_depth" not in cmd
     assert "-b:v" in cmd and "-maxrate" in cmd and "-global_quality" not in cmd
@@ -56,8 +56,8 @@ def test_standaard_vbr_zonder_lookahead_en_zonder_b_c_d(knobs: dict[str, Any]) -
     for flag in ("-adaptive_i", "-adaptive_b", "-b_strategy", "-g"):
         assert flag not in cmd
     assert cmd[-1] == "uit.mkv"
-    assert afstelling.BY_KEY["gpu_lookahead"].default is False
-    assert "NIET GEVALIDEERD op de Arc A310" in afstelling.BY_KEY["gpu_lookahead"].help_nl
+    assert afstelling.BY_KEY["gpu_lookahead_aenc"].default is False
+    assert "NIET GEVALIDEERD op de Arc A310" in afstelling.BY_KEY["gpu_lookahead_aenc"].help_nl
 
 
 def test_varianten_b_c_d_elk_apart(knobs: dict[str, Any]) -> None:

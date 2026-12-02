@@ -395,6 +395,46 @@ def test_release_bewijs_dekt_alle_images_en_gebruikt_hun_digest(tmp_path, monkey
     assert not (mislukt / "digests.json").exists()
 
 
+def test_sbom_van_encode_en_aio_bevat_de_eigen_vpl_gpu_rt(tmp_path, monkeypatch):
+    """MG-137: syft leest dpkg en ziet de eigen vpl-gpu-rt-build niet; release-bewijs voegt
+    hem toe aan de SBOM van encode en aio (de AIO erft de runtime), niet aan de andere."""
+    spec = importlib.util.spec_from_file_location("bewijs_rt", ROOT / "scripts/release-bewijs.py")
+    assert spec and spec.loader
+    bewijs = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bewijs)
+    manifest = _manifest()
+    rt = manifest["toolchain"]["encode"]["vpl_gpu_rt"]
+
+    def scan(_syft, ref, path):
+        path.write_text(json.dumps({
+            "spdxVersion": "SPDX-2.3", "packages": [{"name": "libvpl2", "SPDXID": "SPDXRef-a"}],
+            "relationships": [{"spdxElementId": "SPDXRef-DOCUMENT", "relationshipType":
+                               "DESCRIBES", "relatedSpdxElement": "SPDXRef-image"}]}))
+
+    monkeypatch.setattr(bewijs, "digest", lambda ref: "sha256:" + "1" * 64)
+    monkeypatch.setattr(bewijs, "maak_sbom", scan)
+    monkeypatch.setattr(bewijs, "tag_bestaat", lambda ref: True)
+    uitvoer = tmp_path / "release"
+    bewijs.verzamel(manifest, "k-1", uitvoer, "syft")
+    for naam in manifest["images"]:
+        sbom = json.loads((uitvoer / f"{naam}.spdx.json").read_text())
+        rt_pakketten = [p for p in sbom["packages"] if p["name"] == "vpl-gpu-rt"]
+        if naam not in ("encode", "aio"):
+            assert not rt_pakketten
+            continue
+        (pakket,) = rt_pakketten
+        assert pakket["versionInfo"] == rt["tag"].rsplit("-", 1)[-1] == "26.4.3"
+        assert rt["commit"] in pakket["downloadLocation"]
+        assert pakket["licenseConcluded"] == pakket["licenseDeclared"] == "MIT"
+        assert pakket["externalRefs"][0]["referenceLocator"] == \
+            f"pkg:github/intel/vpl-gpu-rt@{rt['commit']}"
+        assert {"spdxElementId": "SPDXRef-image", "relationshipType": "CONTAINS",
+                "relatedSpdxElement": pakket["SPDXID"]} in sbom["relationships"]
+        bewijs.voeg_gpu_runtime_toe(uitvoer / f"{naam}.spdx.json", manifest)  # niet dubbel
+        assert len([p for p in json.loads((uitvoer / f"{naam}.spdx.json").read_text())[
+            "packages"] if p["name"] == "vpl-gpu-rt"]) == 1
+
+
 def test_custom_app_bijlage_verbindt_alleen_de_geteste_aio_met_het_manifest(tmp_path, monkeypatch):
     spec = importlib.util.spec_from_file_location("bewijs", ROOT / "scripts/release-bewijs.py")
     assert spec and spec.loader

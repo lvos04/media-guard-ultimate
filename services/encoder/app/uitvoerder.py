@@ -9,7 +9,6 @@ import os
 import shutil
 import signal
 import sqlite3
-import subprocess
 from collections import deque
 from collections.abc import Callable
 from contextlib import suppress
@@ -1291,34 +1290,95 @@ def sample_arguments(arguments: list[str], start: float, output: str) -> list[st
     return out
 
 
-def _frame_count(arguments: list[str], key: str, timeout: float) -> tuple[int | None, str]:
-    """(aantal, foutregels) van het eerste echte videospoor (V: geen omslagafbeelding)."""
+class GateTimeout(Exception):
+    """De corruptiepoort werd niet binnen de tijd afgerond."""
+
+
+async def _gate_count(database: Database, job_id: int, path: Path, threads: int,
+                      deadline: list[float]) -> tuple[int | None, str]:
+    """(gedecodeerde beelden, foutregels) van het eerste echte videospoor (V: geen
+    omslagafbeelding). Een geregistreerd mediaproces zoals de encode: binnen de CPU-grens en
+    het threadbudget; afbreken stopt het, de noodstop bevriest het, een dienststop beëindigt het."""
+    from app.cpuconfine import confine_prefix, encode_percent, job_part
+
+    command = ["ffprobe", "-v", "error", "-threads", str(max(1, threads)), "-select_streams",
+               "V:0", "-count_frames", "-show_entries", "stream=nb_read_frames", "-of",
+               "csv=p=0", str(path)]
+    if _SHUTDOWN_REQUESTED:
+        raise ProcessInterrupted("corruptiepoort niet gestart: service- of systeemstop")
+    process = await asyncio.create_subprocess_exec(
+        *(confine_prefix(encode_percent(database), job_part(database, job_id))
+          if shutil.which("ffprobe") else []), *command,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True)
+    await asyncio.to_thread(database.execute, "UPDATE job SET proces_pid=? WHERE id=?",
+                            (process.pid, job_id))
+    loop = asyncio.get_running_loop()
+    output = asyncio.ensure_future(process.communicate())
+    frozen_since: float | None = None
+    stop: BaseException | None = None
+    while not output.done():
+        await asyncio.wait({output}, timeout=1.0)
+        if output.done():
+            break
+        if noodstop.active():
+            if frozen_since is None and terminate_process_group(process.pid, signal.SIGSTOP):
+                frozen_since = loop.time()
+            continue
+        if frozen_since is not None:
+            terminate_process_group(process.pid, signal.SIGCONT)
+            deadline[0] += loop.time() - frozen_since  # bevroren tijd telt niet mee
+            frozen_since = None
+        if await asyncio.to_thread(_abort_requested, database, job_id):
+            stop = JobAborted()
+        elif _SHUTDOWN_REQUESTED:
+            stop = ProcessInterrupted("corruptiepoort onderbroken door service- of systeemstop")
+        elif loop.time() > deadline[0]:
+            stop = GateTimeout()
+        if stop is not None:
+            terminate_process_group(process.pid, signal.SIGKILL)
+            await output
+            raise stop
+    stdout, stderr = output.result()
+    if _SHUTDOWN_REQUESTED and process.returncode:
+        raise ProcessInterrupted("corruptiepoort onderbroken door service- of systeemstop")
+    errors = stderr.decode("utf-8", "replace").strip()
     try:
-        done = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "V:0", *arguments,
-                               "-show_entries", f"stream={key}", "-of", "csv=p=0"],
-                              capture_output=True, text=True, timeout=timeout, check=False)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return None, str(exc)
-    try:
-        return int(done.stdout.strip().split(",")[0]), done.stderr.strip()
+        return int(stdout.decode().strip().split(",")[0]), errors
     except ValueError:
-        return None, done.stderr.strip() or f"exitcode {done.returncode}"
+        return None, errors or f"exitcode {process.returncode}"
 
 
-def lookahead_gate(source: Path, result: Path, timeout: float) -> str | None:
+async def lookahead_gate(database: Database, job_id: int, source: Path, result: Path,
+                         timeout: float, threads: int = 1) -> str | None:
     """Corruptiepoort na een GPU-encode met lookahead (MG-137, RAPPORT-LOOKAHEAD-2: 26.1.2 met
-    AEnc verloor beelden en gaf decodeerfouten op lange titels). Het resultaat wordt volledig
-    gedecodeerd (libdav1d): elke foutregel of een ander aantal beelden dan de bron keurt af.
-    De bron telt pakketten (geen decode): bij progressieve video één per beeld. Reden of None."""
-    expected, _ = _frame_count(["-count_packets", str(source)], "nb_read_packets", timeout)
+    AEnc verloor beelden en gaf decodeerfouten op lange titels). Bron én resultaat worden
+    gedecodeerd geteld, zoals de hervatpunten: pakketten tellen klopt niet bij open GOP
+    (RASL-beelden na een CRA vallen weg) of losse veldpakketten. Elke foutregel in het
+    resultaat of een ander aantal beelden keurt af. Reden of None; GateTimeout bij te lang."""
+    deadline = [asyncio.get_running_loop().time() + timeout]  # gedeeld door beide tellingen
+    expected, _ = await _gate_count(database, job_id, source, threads, deadline)
     if expected is None:
         return "aantal beelden van de bron onbekend"
-    frames, errors = _frame_count(["-count_frames", str(result)], "nb_read_frames", timeout)
+    frames, errors = await _gate_count(database, job_id, result, threads, deadline)
     if errors:
         return f"decodeerfout in het resultaat: {errors.splitlines()[0][:200]}"
     if frames != expected:
         return f"{frames} van {expected} beelden"
     return None
+
+
+# Oorzaken die bij lookahead horen (upstream #370 'Invalid FrameType', een MFX-/QSV-fout van
+# de encoder). Opslag- en schijfoorzaken horen er nooit bij: die pauzeren zoals in 1.3.6.
+_LOOKAHEAD_FAILURE_MARKERS = ("invalid frametype", "mfx", "av1_qsv @", "qsv/va-api")
+_STORAGE_FAILURE_MARKERS = ("no space", "enospc", "geen ruimte", "input/output error",
+                            "i/o error", "lees- of schrijffout", "permission denied",
+                            "geen rechten", "read-only file system", "disk quota")
+
+
+def lookahead_failure(text: str) -> bool:
+    low = text.lower()
+    return (any(m in low for m in _LOOKAHEAD_FAILURE_MARKERS)
+            and not any(m in low for m in _STORAGE_FAILURE_MARKERS))
 
 
 def _discard_encode_output(cache_dir: Path, partial: Path) -> None:
@@ -1932,22 +1992,39 @@ async def run_job(
             # MG-137: lookahead kan halverwege afbreken ('Invalid FrameType') of, met een
             # verkeerde runtime, beelden verliezen. Dan geldt het resultaat niet: dezelfde job
             # opnieuw als VBR zonder lookahead; het origineel blijft tot de gewone keuring.
+            # Alleen een oorzaak van lookahead gooit de uitvoer en de hervatpunten weg; een
+            # volle schijf, I/O-fout of andere Hervatfout gaat door zoals in 1.3.6 (pauzeren,
+            # fragmenten bewaren).
             problem: str | None = None
             try:
                 succeeded = await encode(arguments)
             except (ExecutionError, hervatpunten.Hervatfout) as exc:
+                if not lookahead_failure(str(exc)):
+                    raise
                 succeeded, problem = False, str(exc)
             if _abort_requested(database, job_id):
                 raise JobAborted()
+            log_text = None
             if succeeded:
-                problem = await asyncio.to_thread(
-                    lookahead_gate, encode_source, partial, max(600.0, 2 * duration))
+                timeout = max(600.0, 2 * duration)
+                try:
+                    problem = await lookahead_gate(
+                        database, job_id, encode_source, partial, timeout,
+                        int(profile.get("cpu_budget_threads") or 1))
+                except GateTimeout:
+                    log_text = (f"Corruptiepoort na lookahead niet afgerond binnen "
+                                f"{int(timeout)} s (time-out); uitvoer niet gebruikt, "
+                                "opnieuw als VBR zonder lookahead.")
             elif problem is None:
-                problem = "encode afgebroken"
-            if problem is not None:
-                append_job_log(database, job_id, "waarschuwing",
-                               f"GPU-encode met lookahead afgekeurd ({problem}); uitvoer niet "
-                               "gebruikt, opnieuw als VBR zonder lookahead.")
+                last = LAST_PROCESS_FAILURE.get(job_id)
+                text = describe_process_failure("encoderproces faalde", last) if last else ""
+                if lookahead_failure(text):
+                    problem = text
+            if problem is not None and log_text is None:
+                log_text = (f"GPU-encode met lookahead afgekeurd ({problem}); uitvoer niet "
+                            "gebruikt, opnieuw als VBR zonder lookahead.")
+            if log_text is not None:
+                append_job_log(database, job_id, "waarschuwing", log_text)
                 await asyncio.to_thread(_discard_encode_output, cache_dir, partial)
                 HERVAT_PERCENT.pop(job_id, None)
                 LAST_PROCESS_FAILURE.pop(job_id, None)
@@ -1965,6 +2042,8 @@ async def run_job(
                            "Bron uitpakken op de GPU mislukte; opnieuw met uitpakken op de "
                            "processor (hardwaredecode staat voor deze sessie uit).")
             partial.unlink(missing_ok=True)
+            if lookahead_used:
+                gpu_state["lookahead"] = False  # zonder poort hierna: dus ook zonder lookahead
             arguments = gpu_command(gpu_state["factor"], hw=False)
             succeeded = await encode(arguments)
         if not succeeded:
