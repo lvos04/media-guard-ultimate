@@ -257,17 +257,28 @@ async def _adopt_engine_results(ctx: AppContext, waiting: list[int]) -> int:
 EMERGENCY_PUSH_STATE = "encoder_emergency_pushed"
 
 
-async def push_emergency_stop(ctx: AppContext, *, force: bool = False) -> dict[str, Any]:
+def _older(stamp: Any, max_age_s: float | None) -> bool:
+    if max_age_s is None:
+        return False
+    try:
+        return (datetime.now(UTC) - datetime.fromisoformat(str(stamp))).total_seconds() \
+            >= max_age_s
+    except (TypeError, ValueError):
+        return True
+
+
+async def push_emergency_stop(ctx: AppContext, *, force: bool = False,
+                              max_age_s: float | None = None) -> dict[str, Any]:
     """Zet de noodstop door naar de AV1-engine (rapport 6, N1).
 
     De engine bewaart de stand zelf; core zet hem direct bij een wijziging door en bij elke
-    poll opnieuw zolang hij afwijkt van de laatst geslaagde push (of na een engineherstart:
-    de engine meldt dan een andere stand, zie ``force``)."""
+    poll opnieuw zolang hij afwijkt van de laatst geslaagde push. ``max_age_s``: ook een
+    gelijke stand opnieuw zetten als de laatste push ouder is (vangnet na een engineherstel)."""
     state = ctx.state_get("emergency_stop", {}) or {}
     desired = {"active": bool(state.get("active")), "reason": str(state.get("reason") or "")}
     last = ctx.state_get(EMERGENCY_PUSH_STATE)
     if not force and isinstance(last, dict) and last.get("active") == desired["active"] \
-            and last.get("reason") == desired["reason"]:
+            and last.get("reason") == desired["reason"] and not _older(last.get("at"), max_age_s):
         return {"pushed": False, **desired}
     try:
         result = await get_encoder_client(ctx).set_emergency_stop(desired["active"],

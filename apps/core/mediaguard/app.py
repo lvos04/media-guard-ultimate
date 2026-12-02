@@ -235,13 +235,21 @@ class SchemaRecovery:
             return
         try:
             if scope["path"].startswith(("/api/v1/hooks/pre-grab", "/api/v1/hooks/pre-import")):
-                from mediaguard.hooks.api import BUSY_NL, POOL, SCHEMA_BUDGET_S
+                from mediaguard.hooks.api import (
+                    BUSY_DEFER,
+                    BUSY_NL,
+                    POOL,
+                    PRE_IMPORT,
+                    SCHEMA_BUDGET_S,
+                )
 
                 try:  # hooks: eigen threads en een vaste termijn (zie hooks/api.py)
                     recovery = await asyncio.wait_for(asyncio.get_running_loop().run_in_executor(
                         POOL, self.database.check_schema), SCHEMA_BUDGET_S)
                 except TimeoutError:
-                    await JSONResponse({"detail": BUSY_NL}, status_code=503)(scope, receive, send)
+                    busy = (JSONResponse(BUSY_DEFER) if scope["path"] == PRE_IMPORT
+                            else JSONResponse({"detail": BUSY_NL}, status_code=503))
+                    await busy(scope, receive, send)
                     return
             else:
                 recovery = await run_in_threadpool(self.database.check_schema)

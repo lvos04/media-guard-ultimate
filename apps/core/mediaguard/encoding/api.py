@@ -28,6 +28,7 @@ def register_settings() -> None:
 
 
 IDLE_POLL_SECONDS = 300
+EMERGENCY_REFRESH_S = 600.0
 
 
 async def _poll_loop(ctx: AppContext) -> None:
@@ -49,9 +50,9 @@ async def _poll_loop(ctx: AppContext) -> None:
             # Vangnet: een push die mislukte (encoder offline) wordt hier herhaald.
             await service.push_encoder_settings(ctx)
             await resources.push(ctx)
-            # Vangnet na een engineherstart of mislukte push: elke poll de noodstop opnieuw
-            # zetten (idempotent aan de engine-kant).
-            await service.push_emergency_stop(ctx, force=True)
+            # Vangnet na een mislukte push of engineherstel: alleen bij een afwijking, en
+            # anders hooguit elke 10 minuten (1.3.6: elke poll gaf een PUT in het log).
+            await service.push_emergency_stop(ctx, max_age_s=EMERGENCY_REFRESH_S)
             await service.reconcile_engine_commits(ctx)
         except Exception:  # noqa: BLE001
             LOGGER.exception("encoder-instellingen doorzetten mislukt")

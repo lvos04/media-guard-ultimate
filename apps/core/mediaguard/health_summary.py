@@ -27,6 +27,8 @@ from mediaguard.db import utcnow
 
 router = APIRouter(prefix="/api/v1/health", tags=["health"])
 CACHE_SECONDS = 12.0
+#: zo oud mag de getoonde stand zijn terwijl een nieuwe berekening loopt
+STALE_SECONDS = 300.0
 ENCODER_CACHE_SECONDS = 15.0
 # 'bezig' = echt aan het encoderen/controleren, zoals 'Nu bezig' het toont (rapport 3, R13);
 # aangemelde/wachtende jobs staan in de wachtrij, niet in 'bezig'
@@ -243,12 +245,20 @@ async def summary(_: Principal = Depends(require_viewer),
         return cached[1]  # type: ignore[no-any-return]
     # rapport 2 / N25: gelijktijdige verzoeken delen één berekening (was 3,5 s per verzoek)
     pending = ctx.services.get("health_summary_inflight")
-    if pending is not None and not pending.done():
-        return await asyncio.shield(pending)  # type: ignore[no-any-return]
-    task = asyncio.ensure_future(build(ctx))
-    ctx.services["health_summary_inflight"] = task
+    if pending is None or pending.done():
+        pending = asyncio.ensure_future(_refresh(ctx))
+        # een achtergrondverversing zonder wachtende vraag: de fout wel ophalen (geen waarschuwing)
+        pending.add_done_callback(lambda t: t.cancelled() or t.exception())
+        ctx.services["health_summary_inflight"] = pending
+    if cached and time.monotonic() - cached[0] < STALE_SECONDS:
+        # 1.3.6 (verslag 2026-12-02: 2-10 s): de vorige stand direct, verversen op de achtergrond
+        return cached[1]  # type: ignore[no-any-return]
+    return await asyncio.shield(pending)  # type: ignore[no-any-return]
+
+
+async def _refresh(ctx: AppContext) -> dict[str, Any]:
     try:
-        result = await task
+        result = await build(ctx)
     finally:
         ctx.services.pop("health_summary_inflight", None)
     ctx.services["health_summary_cache"] = (time.monotonic(), result)
