@@ -536,8 +536,15 @@ def test_gpu_driver_and_runtime_are_pinned():
                 if re.match(r"lib(va|drm|vpl)|intel-media|libmfx|libigdgmm", pkg):
                     assert "=" in word, f"{pkg} staat er zonder versie"
     # elke stage die de pins gebruikt, declareert de ARG opnieuw (anders is hij leeg)
+    # mesa (via libva-glx2) alleen in de bouwstages, vast op dezelfde pocket als libdrm: anders
+    # eist een mesa-update uit -updates een nieuwere libdrm en stopt apt (CI-run 313)
+    assert _manifest()["toolchain"]["encode"]["mesa_build_only_apt"] == args["MESA_VERSION"]
+    for stage in (build, stages["vpl-gpu-rt-build"]):
+        for pkg in ("libglx-mesa0", "libgl1-mesa-dri", "mesa-libgallium", "libgbm1"):
+            assert f'"{pkg}=${{MESA_VERSION}}"' in stage, f"{pkg} niet gepind in de bouwstage"
+    assert "MESA_VERSION" not in runtime
     for stage in df.split("\nFROM ")[1:]:
-        for arg in set(re.findall(r"\$\{(LIB\w+_VERSION|INTEL_\w+_VERSION)\}", stage)):
+        for arg in set(re.findall(r"\$\{(LIB\w+_VERSION|INTEL_\w+_VERSION|MESA_VERSION)\}", stage)):
             assert f"\nARG {arg}\n" in stage, f"ARG {arg} ontbreekt in stage {stage[:30]!r}"
     assert _manifest()["toolchain"]["encode"]["intel_media_driver"].startswith(
         pins["intel-media-va-driver-non-free"].split("+")[0])

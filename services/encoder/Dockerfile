@@ -47,6 +47,10 @@ ARG LIBVPL_VERSION=1:2.16.0-1
 ARG LIBIGDGMM_VERSION=22.9.0+ds1-1
 ARG LIBVA_VERSION=2.23.0-1ubuntu1
 ARG LIBDRM_VERSION=2.4.131-1
+# Alleen bouwstages: libva-dev -> libva-glx2 -> libgl1 trekt mesa mee. Zonder pin kiest apt de
+# mesa uit -updates, die een nieuwere libdrm eist dan LIBDRM_VERSION (26.2.4 eist >= 2.4.134).
+# Vast op de releasepocket, net als libva/libdrm; het runtime-image bevat geen mesa.
+ARG MESA_VERSION=26.0.3-1ubuntu1
 
 # libvmaf (Netflix/vmaf v3.0.0, gepinde commit). In een sandbox te vervangen door
 # `--build-context vmaf-src=<map met de broncode>`.
@@ -81,6 +85,7 @@ ARG APT_MIRROR
 ARG LIBVPL_VERSION
 ARG LIBVA_VERSION
 ARG LIBDRM_VERSION
+ARG MESA_VERSION
 RUN --mount=type=secret,id=ca_bundle,required=false \
     set -eu; APTOPT=""; \
     if [ -n "${APT_MIRROR}" ]; then sed -i "s|http://archive.ubuntu.com/ubuntu|${APT_MIRROR}|g; s|http://security.ubuntu.com/ubuntu|${APT_MIRROR}|g" /etc/apt/sources.list.d/*.sources; fi; \
@@ -95,6 +100,8 @@ RUN --mount=type=secret,id=ca_bundle,required=false \
       "libdrm-dev=${LIBDRM_VERSION}" "libdrm2=${LIBDRM_VERSION}" "libdrm-common=${LIBDRM_VERSION}" \
       "libdrm-intel1=${LIBDRM_VERSION}" "libdrm-amdgpu1=${LIBDRM_VERSION}" \
       "libdrm-radeon1=${LIBDRM_VERSION}" "libdrm-nouveau2=${LIBDRM_VERSION}" \
+      "libglx-mesa0=${MESA_VERSION}" "libgl1-mesa-dri=${MESA_VERSION}" \
+      "mesa-libgallium=${MESA_VERSION}" "libgbm1=${MESA_VERSION}" \
       libx264-dev libx265-dev zlib1g-dev libbz2-dev liblzma-dev; \
     rm -rf /var/lib/apt/lists/* /tmp/apt-ca.crt
 COPY --from=vmaf-src /libvmaf /tmp/vmaf/libvmaf
@@ -138,6 +145,7 @@ FROM ${BASE_IMAGE} AS vpl-gpu-rt-build
 ARG APT_MIRROR
 ARG LIBVA_VERSION
 ARG LIBDRM_VERSION
+ARG MESA_VERSION
 RUN --mount=type=secret,id=ca_bundle,required=false \
     set -eu; APTOPT=""; \
     if [ -n "${APT_MIRROR}" ]; then sed -i "s|http://archive.ubuntu.com/ubuntu|${APT_MIRROR}|g; s|http://security.ubuntu.com/ubuntu|${APT_MIRROR}|g" /etc/apt/sources.list.d/*.sources; fi; \
@@ -148,7 +156,9 @@ RUN --mount=type=secret,id=ca_bundle,required=false \
       "libva-x11-2=${LIBVA_VERSION}" "libva-wayland2=${LIBVA_VERSION}" "libva-glx2=${LIBVA_VERSION}" \
       "libdrm-dev=${LIBDRM_VERSION}" "libdrm2=${LIBDRM_VERSION}" "libdrm-common=${LIBDRM_VERSION}" \
       "libdrm-intel1=${LIBDRM_VERSION}" "libdrm-amdgpu1=${LIBDRM_VERSION}" \
-      "libdrm-radeon1=${LIBDRM_VERSION}" "libdrm-nouveau2=${LIBDRM_VERSION}"; \
+      "libdrm-radeon1=${LIBDRM_VERSION}" "libdrm-nouveau2=${LIBDRM_VERSION}" \
+      "libglx-mesa0=${MESA_VERSION}" "libgl1-mesa-dri=${MESA_VERSION}" \
+      "mesa-libgallium=${MESA_VERSION}" "libgbm1=${MESA_VERSION}"; \
     rm -rf /var/lib/apt/lists/* /tmp/apt-ca.crt
 COPY --from=vpl-gpu-rt-src / /tmp/vpl
 RUN set -eu; L=/out/usr/lib/x86_64-linux-gnu; \
