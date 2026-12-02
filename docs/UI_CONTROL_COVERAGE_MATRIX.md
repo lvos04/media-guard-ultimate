@@ -294,11 +294,10 @@ Uitvoeringsknoppen van de AV1-engine (`GET/PUT /api/v1/encoder/afstelling`). De 
 | `encoder.bitrate_ondergrens_schaal` | Schaal bitrate-ondergrens | float | getalveld | engine | Ruimte › Instellingen › Uitvoering | generiek: afstelling-lijst (e2e werk-r035) |
 | `encoder.gpu_hardware_decode` | Bron uitpakken op de GPU | bool | schakelaar | engine | Ruimte › Instellingen › Uitvoering | generiek: afstelling-lijst (e2e werk-r035) |
 | `encoder.gpu_lookahead` | Vooruitkijken op de GPU (lookahead) | bool | schakelaar | engine | Ruimte › Instellingen › Uitvoering | generiek: afstelling-lijst (e2e werk-r035) |
-| `encoder.gpu_lookahead_diepte` | Lookahead-diepte (frames) | int | getalveld | engine | Ruimte › Instellingen › Uitvoering | generiek: afstelling-lijst (e2e werk-r035) |
 | `encoder.gpu_adaptief_ib` | Adaptieve I/B-frames op de GPU | bool | schakelaar | engine | Ruimte › Instellingen › Uitvoering | generiek: afstelling-lijst (e2e werk-r035) |
 | `encoder.gpu_gop` | GOP-lengte op de GPU (frames) | int | getalveld | engine | Ruimte › Instellingen › Uitvoering | generiek: afstelling-lijst (e2e werk-r035) |
 | `encoder.gpu_ratemodus` | GPU-ratemodus | keuze | keuze | engine | Ruimte › Instellingen › Uitvoering | generiek: afstelling-lijst (e2e werk-r035) |
-| `encoder.gpu_global_quality` | GPU-kwaliteitswaarde (LA_ICQ) | int | getalveld | engine | Ruimte › Instellingen › Uitvoering | generiek: afstelling-lijst (e2e werk-r035) |
+| `encoder.gpu_global_quality` | GPU-kwaliteitswaarde (ICQ) | int | getalveld | engine | Ruimte › Instellingen › Uitvoering | generiek: afstelling-lijst (e2e werk-r035) |
 | `encoder.gpu_vmaf_sturing` | GPU-bitrate sturen op VMAF | bool | schakelaar | engine | Ruimte › Instellingen › Uitvoering | generiek: afstelling-lijst (e2e werk-r035) |
 | `encoder.vmaf_doel` | VMAF-doelwaarde (GPU-sturing) | float | getalveld | engine | Ruimte › Instellingen › Uitvoering | generiek: afstelling-lijst (e2e werk-r035) |
 | `encoder.gpu_plekken_auto` | GPU-plekken automatisch meten | bool | schakelaar | engine | Ruimte › Instellingen › Uitvoering | generiek: afstelling-lijst (e2e werk-r035) |

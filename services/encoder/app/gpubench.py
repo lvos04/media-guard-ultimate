@@ -1,14 +1,14 @@
 """GPU-plekken optimaliseren (rapport 7 §4.5).
 
 Hoeveel encodes tegelijk haalt de Arc de hoogste totale snelheid? Dat hangt af van de kaart,
-de driver, lookahead (videogeheugen) en de variant. In plaats van te gokken meet de engine het
+de driver en de variant. In plaats van te gokken meet de engine het
 zelf: 1, 2 en 4 korte proefencodes tegelijk op hetzelfde synthetische 1080p-beeld, met exact
 de echte encodeopbouw (commandos.encode_gpu), en kiest het kleinste aantal dat (vrijwel) de
 hoogste totale fps haalt. Alleen een volledig gelukte meting telt. Het resultaat is een bovengrens
 voor de planner; het in MediaGuard ingestelde aantal blijft het maximum.
 
 Zonder interactie: de meting draait één keer na het vinden van de GPU, en opnieuw als de
-'vingerafdruk' verandert (andere kaart/variant/driverversie of lookahead aan/uit), alleen als
+'vingerafdruk' verandert (andere kaart/variant/driverversie of opbouw), alleen als
 de GPU-baan op dat moment niets doet.
 """
 
@@ -64,10 +64,10 @@ def make_clip(target: Path) -> str | None:
     return None
 
 
-def bench_commands(clip: Path, out_dir: Path, variant: dict[str, Any], render_node: str, *,
-                   lookahead: bool) -> Any:
+def bench_commands(clip: Path, out_dir: Path, variant: dict[str, Any],
+                   render_node: str) -> Any:
     """Bouwer per proefproces met exact de echte encodeopbouw (commandos.encode_gpu, zoals de
-    uitvoerder hem gebruikt): zelfde variant, lookahead, ratemodus en hardwaredecode.
+    uitvoerder hem gebruikt): zelfde variant, ratemodus en hardwaredecode.
     Gebruikersrapport 1.3.5 (bug 7): de oude, eigen proefregel schreef naar '-f null' en
     faalde met 'Nothing was written into output file' terwijl echte encodes liepen."""
     from app.media import commandos
@@ -83,7 +83,7 @@ def bench_commands(clip: Path, out_dir: Path, variant: dict[str, Any], render_no
         target = out_dir / f"proef-{index}.mkv"
         built = commandos.encode_gpu(
             info, decision, dict(STANDAARD), str(clip), str(target), render_node=render_node,
-            variant=variant, hw_decode=commandos.hw_decode_supported(info), lookahead=lookahead)
+            variant=variant, hw_decode=commandos.hw_decode_supported(info))
         return [*built[:-1], "-f", "matroska", str(target)], target
 
     return make
@@ -168,10 +168,10 @@ def choose(results: list[dict[str, Any]]) -> int | None:
     return min(int(r["plekken"]) for r in good if float(r["fps"]) >= best * GOOD_ENOUGH)
 
 
-def fingerprint(settings: Any, ffmpeg_version: str | None, lookahead: bool) -> str:
+def fingerprint(settings: Any, ffmpeg_version: str | None) -> str:
     variant = settings.gpu_variant or gpuvarianten.STANDAARD
     return json.dumps({"node": str(settings.render_node), "variant": variant.get("id"),
-                       "ffmpeg": ffmpeg_version, "lookahead": lookahead, "opbouw": BENCH_BUILD,
+                       "ffmpeg": ffmpeg_version, "opbouw": BENCH_BUILD,
                        "driver": _driver_version()}, sort_keys=True)
 
 
@@ -219,7 +219,6 @@ def lane_cap(database: Any, desired: int) -> int:
 async def run(database: Any, settings: Any, *, configured: int,
               ffmpeg_version: str | None = None) -> dict[str, Any]:
     """Meet 1/2/4 plekken (≤ ingesteld aantal) en sla de keuze op."""
-    from app.media import commandos
 
     if _RUNNING["busy"]:
         return {"bezig": True}
@@ -228,7 +227,6 @@ async def run(database: Any, settings: Any, *, configured: int,
         import tempfile
 
         variant = settings.gpu_variant or gpuvarianten.STANDAARD
-        lookahead = commandos.lookahead_enabled() and not gpuvarianten.is_vaapi(variant)
         counts = [c for c in CANDIDATES if c <= max(1, configured)] or [1]
         results: list[dict[str, Any]] = []
         base = Path(settings.cache_root) if Path(settings.cache_root).is_dir() else None
@@ -238,7 +236,7 @@ async def run(database: Any, settings: Any, *, configured: int,
             if problem is None:
                 try:
                     make = bench_commands(folder / "bron.mkv", folder, variant,
-                                          str(settings.render_node), lookahead=lookahead)
+                                          str(settings.render_node))
                 except ValueError as exc:
                     problem = str(exc)
             if problem is not None:
@@ -254,7 +252,7 @@ async def run(database: Any, settings: Any, *, configured: int,
         complete = all(r.get("ok") for r in results) and len(results) == len(counts)
         best = choose(results) if complete else None
         value = {"gemeten_op": _now(), "vingerafdruk": fingerprint(
-            settings, ffmpeg_version, lookahead), "resultaten": results, "beste": best,
+            settings, ffmpeg_version), "resultaten": results, "beste": best,
             "ingesteld": configured, "opbouw": BENCH_BUILD,
             "uitleg_nl": (f"Gemeten: {', '.join(_describe(r) for r in results)}. "
                           + (f"MediaGuard gebruikt {best} GPU-plek(ken)." if best else
@@ -278,15 +276,11 @@ def due(database: Any, settings: Any, gpu_enabled: bool, gpu_busy: bool,
         ffmpeg_version: str | None) -> bool:
     """Moet er (opnieuw) gemeten worden? Alleen met een werkende, stille GPU-baan."""
     from app import afstelling
-    from app.media import commandos
 
     if not gpu_enabled or gpu_busy or not afstelling.get("gpu_plekken_auto"):
         return False
-    variant = settings.gpu_variant or gpuvarianten.STANDAARD
-    lookahead = commandos.lookahead_enabled() and not gpuvarianten.is_vaapi(variant)
     state = load(database)
-    if state is None or state.get("vingerafdruk") != fingerprint(
-            settings, ffmpeg_version, lookahead):
+    if state is None or state.get("vingerafdruk") != fingerprint(settings, ffmpeg_version):
         return True
     if state.get("beste") is None:
         # mislukte meting: na een dag opnieuw proberen in plaats van nooit meer

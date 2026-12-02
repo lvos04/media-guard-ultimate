@@ -65,12 +65,8 @@ KNOBS: tuple[Knob, ...] = (
          "De Arc pakt de bron zelf uit; scheelt veel CPU. Valt bij een fout vanzelf terug."),
     Knob("gpu_lookahead", "bool", True, None, None, "MG_GPU_LOOKAHEAD",
          "Vooruitkijken op de GPU (lookahead)",
-         "Betere kwaliteit per MB op de Arc (± halve snelheid). Weigert de driver het, dan "
-         "valt de encode vanzelf terug op de gewone instelling."),
-    Knob("gpu_lookahead_diepte", "int", 40, 10, 100, None,
-         "Lookahead-diepte (frames)",
-         "Hoeveel frames de Arc vooruitkijkt (variant A: -extbrc 1 -look_ahead_depth). Meer "
-         "is betere bitverdeling maar meer videogeheugen; 4K gebruikt de helft."),
+         "Niet ondersteund door de GPU-runtime (AV1 VDEnc), geen effect: bij VBR weigert de "
+         "runtime de lookahead, bij ICQ doet hij niets. MediaGuard stuurt hem daarom niet mee."),
     Knob("gpu_adaptief_ib", "bool", False, None, None, None,
          "Adaptieve I/B-frames op de GPU",
          "Variant B: -adaptive_i 1 -adaptive_b 1 -b_strategy 1. Uit = de driver beslist."),
@@ -78,12 +74,12 @@ KNOBS: tuple[Knob, ...] = (
          "Variant C: vaste afstand tussen keyframes (-g), bijvoorbeeld 240. 0 = de driver "
          "beslist."),
     Knob("gpu_ratemodus", "keuze", "vbr", None, None, None, "GPU-ratemodus",
-         "VBR (standaard): doelbitrate uit het proefstuk. LA_ICQ (variant D): vaste "
-         "kwaliteitswaarde met de lookahead, zonder bitrateplafond en zonder VMAF-sturing "
+         "VBR (standaard): doelbitrate uit het proefstuk. ICQ (variant D): vaste "
+         "kwaliteitswaarde (-global_quality), zonder lookahead, bitrateplafond of VMAF-sturing "
          "(met -maxrate valt av1_qsv terug op een vaste QP).",
-         (("vbr", "VBR (doelbitrate)"), ("la_icq", "LA_ICQ (kwaliteitswaarde)"))),
-    Knob("gpu_global_quality", "int", 22, 1, 51, None, "GPU-kwaliteitswaarde (LA_ICQ)",
-         "Alleen bij ratemodus LA_ICQ (-global_quality); lager is beter en groter. "
+         (("vbr", "VBR (doelbitrate)"), ("icq", "ICQ (kwaliteitswaarde)"))),
+    Knob("gpu_global_quality", "int", 22, 1, 51, None, "GPU-kwaliteitswaarde (ICQ)",
+         "Alleen bij ratemodus ICQ (-global_quality); lager is beter en groter. "
          "Te meten: 21–23."),
     Knob("gpu_vmaf_sturing", "bool", True, None, None, None,
          "GPU-bitrate sturen op VMAF",

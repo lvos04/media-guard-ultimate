@@ -1794,13 +1794,12 @@ async def run_job(
             base_factor = 1.0
         gpu_state = {"factor": base_factor}
 
-        def gpu_command(factor: float, *, hw: bool | None = None,
-                        lookahead: bool | None = None) -> list[str]:
+        def gpu_command(factor: float, *, hw: bool | None = None) -> list[str]:
             built = commandos.encode_gpu(
                 command_probe, decision, profile, str(encode_source), str(partial),
                 render_node=str(settings.render_node), variant=settings.gpu_variant,
                 hw_decode=commandos.hw_decode_supported(command_probe) if hw is None else hw,
-                lookahead=lookahead, rate_factor=factor)
+                rate_factor=factor)
             return [*built[:-1], "-f", "matroska", built[-1]]
 
         hervat_encode = oud_deel or bool(checkpoint and (
@@ -1819,8 +1818,7 @@ async def run_job(
             if hervat_encode and checkpoint and checkpoint.gpu:
                 keuze = checkpoint.gpu
                 gpu_state["factor"] = keuze.factor
-                arguments = gpu_command(keuze.factor, hw=keuze.hardwaredecode,
-                                        lookahead=keuze.vooruitkijken)
+                arguments = gpu_command(keuze.factor, hw=keuze.hardwaredecode)
             else:
                 arguments = gpu_command(base_factor)
         else:
@@ -1897,23 +1895,6 @@ async def run_job(
             return await run_media(args)
 
         succeeded = prior_result or await encode(arguments)
-        if (not succeeded and command_override is None and decision.encoder == "av1_qsv"
-                and "-look_ahead_depth" in arguments):
-            # Lookahead/extbrc (rapport 7 §4.4) kent niet elke driver: zelfde poging zonder.
-            # Alleen als het zónder wel lukt, ligt het aan de lookahead en blijft hij voor deze
-            # sessie uit. Voorheen zette elke mislukte GPU-encode (vastloper, bronfout) hem
-            # stil uit, waardoor hij ontbrak terwijl de instelling aan stond (rapport 1.3.5).
-            append_job_log(database, job_id, "waarschuwing",
-                           "GPU-encode met vooruitkijken (lookahead) mislukte; opnieuw zonder.")
-            partial.unlink(missing_ok=True)
-            arguments = gpu_command(gpu_state["factor"], lookahead=False)
-            succeeded = await encode(arguments)
-            if succeeded:
-                commandos.mark_lookahead_broken()
-                append_job_log(database, job_id, "waarschuwing",
-                               "Zonder lookahead lukte het wel: de GPU-driver weigert hem bij "
-                               "deze ratemodus; lookahead staat daarvoor uit tot de volgende "
-                               "start van de engine (bij LA_ICQ kan hij wel).")
         if (not succeeded and command_override is None and decision.encoder == "av1_qsv"
                 and "-hwaccel" in arguments):
             # Hardwaredecode is op echte hardware niet overal getest: faalt hij, dan
