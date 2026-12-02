@@ -604,3 +604,23 @@ def test_poort_stopt_bij_afbreken_tijdens_noodstop(
         assert not _alive(json.loads(record.read_text())[0])
 
     asyncio.run(scenario())
+
+
+def test_poort_draait_met_lage_cpu_en_io_voorrang(tmp_path: Path,
+                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+    """Releasereview 1.3.7: de poort decodeert de hele bron; zelfde lage voorrang als de encode
+    en VMAF (nice 10 + ionice c2 n7), na de CPU-afbakening."""
+    database, _c, job_id = _gpu_job(tmp_path)
+    seen: list[tuple[str, ...]] = []
+
+    async def fake_exec(*argv: str, **_k: Any) -> Any:
+        seen.append(argv)
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(uitvoerder.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(uitvoerder.asyncio, "create_subprocess_exec", fake_exec)
+    with pytest.raises(RuntimeError):
+        _gate(database, job_id, Path("b.mkv"), Path("u.mkv"), 600)
+    argv = list(seen[0])
+    start = argv.index("ffprobe")
+    assert argv[start - 8:start] == ["nice", "-n", "10", "ionice", "-c", "2", "-n", "7"], argv

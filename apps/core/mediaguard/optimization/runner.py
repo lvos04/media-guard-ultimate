@@ -255,6 +255,16 @@ async def run_batch(ctx: AppContext, plan_id: int) -> dict[str, Any]:
     # per baan (CPU en GPU apart): CPU-werk kan de GPU niet meer uithongeren
     budget = lanes.LaneBudget.load(ctx, buffer=False)
     reserve = int(ctx.config.value("optimization.staging_reserve_gb")) * GB
+    # zelfde overslaanregels als de AV1-autopilot: net bekeken altijd (het bestand wordt
+    # anders tijdens het kijken vervangen); continu ook eerdere resultaten en backoff
+    watched: set[str] = set()
+    known: set[str] = set()
+    if any(r["action"] == "av1" for r in rows):
+        from mediaguard.encoding.autopilot import _known_paths
+        from mediaguard.mediaserver.service import watched_paths
+
+        watched = watched_paths(ctx)
+        known = _known_paths(ctx) if continuous else set()
     processed, deferred = 0, []
     for item in rows:
         context = loads(item.get("context_json"), {}) or {}
@@ -317,6 +327,14 @@ async def run_batch(ctx: AppContext, plan_id: int) -> dict[str, Any]:
                 state["bytes_today"] += int(item["est_bytes"] or 0)
             except Exception as exc:  # noqa: BLE001 - per item vastleggen
                 status, result["error"] = "failed", f"{type(exc).__name__}: {exc}"
+        elif action == "av1" and item["path"] in watched:
+            status = "encode_skipped"
+            result["reason"] = ("Kort geleden bekeken; MediaGuard zet het later naar AV1 om "
+                                "(autopilot of een volgende ronde)")
+        elif action == "av1" and item["path"] in known:
+            status = "encode_skipped"
+            result["reason"] = ("Eerder al aangeboden (afgekeurd, mislukt, bezig of in backoff); "
+                                "de autopilot bepaalt of en wanneer het opnieuw mag")
         elif action == "av1":
             if not write_ok:
                 deferred.append("bibliotheek nog vergrendeld")

@@ -1308,7 +1308,7 @@ async def _gate_count(database: Database, job_id: int, path: Path, threads: int,
         raise ProcessInterrupted("corruptiepoort niet gestart: service- of systeemstop")
     process = await asyncio.create_subprocess_exec(
         *(confine_prefix(encode_percent(database), job_part(database, job_id))
-          if shutil.which("ffprobe") else []), *command,
+          if shutil.which("ffprobe") else []), *_low_io_priority(command),  # als measure_prefix
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True)
     await asyncio.to_thread(database.execute, "UPDATE job SET proces_pid=? WHERE id=?",
                             (process.pid, job_id))

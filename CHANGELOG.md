@@ -23,6 +23,15 @@ Terugzetten naar 1.3.6:
   Wachtrij → Opnieuw proberen** (hij start dan zonder lookahead).
 - 1.3.6 negeert de nieuwe instelling `gpu_lookahead_aenc`; de oude rij `gpu_lookahead` blijft
   ongewijzigd.
+- Continu optimaliseren: 1.3.6 kent `optimization.continuous` niet en maakt dus geen nieuwe rondes
+  meer. Een lopend continu plan (aangemaakt door `svc:optimize-continu`) loopt daar als gewoon plan
+  verder, maar dan mét de gewone grenzen (tijdvenster, actieve downloads, GB per dag, zoekopdrachten
+  per uur) en, als die staat aan staat, het akkoord voor downloaden; verstuurde zoekopdrachten en
+  encodes blijven staan. Items met status „kort geleden al gezocht” worden in 1.3.6 met de ruwe
+  statuscode getoond. De opruiming van 1.3.6 bewaart maar de laatste 3 plannen, dus oudere
+  continue plannen en hun zoekhistorie verdwijnen daar; schakel vóór het terugzetten **Continu
+  optimaliseren** uit en laat een lopend plan eerst afronden of pauzeer het. Bij terug naar 1.3.7
+  gaat de lus vanzelf verder met een nieuw plan.
 
 ## 1.3.6 (hotfix)
 
