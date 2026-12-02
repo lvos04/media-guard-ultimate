@@ -1,10 +1,13 @@
 """Uitvoering van een bevestigd optimalisatieplan, in batches en binnen limieten.
 
 Respecteert: noodstop, tijdvenster, max actieve downloads, max GB/dag, zoekquota per
-uur, max gelijktijdige encodes (CPU/GPU) en stagingreserve. In de continue modus
-(``optimization.continuous``) vervallen de quota (tijdvenster, actieve downloads, GB/dag,
-zoekopdrachten/uur, akkoord voor downloaden); noodstop, stagingreserve (ook voor
-downloads), encoderbanen en de poorten van de encode blijven. Bestaande goede media blijft
+uur, max gelijktijdige encodes (CPU/GPU) en stagingreserve. Voor plannen van de continue
+lus (``optimization.continuous``) vervallen de quota (tijdvenster, actieve downloads, GB/dag,
+zoekopdrachten/uur, akkoord voor downloaden); daar gelden vaste grenzen: hooguit
+``CONTINUOUS_SEARCHES_PER_MIN`` zoekopdrachten per minuut, hooguit ``CONTINUOUS_MAX_PENDING``
+lopende downloads, en de schijfreserve op staging én de bibliotheekschijf (waar de downloads
+landen) met de lopende downloads meegeteld. Noodstop, ``library.write_enabled``,
+encoderbanen en de poorten van de encode blijven. Bestaande goede media blijft
 bruikbaar: zoeken vervangt pas na import, AV1 pas na verificatie + recovery-commit.
 """
 
@@ -13,11 +16,12 @@ from __future__ import annotations
 import logging
 import shutil
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from mediaguard.db import dumps, loads, utcnow
 from mediaguard.encoding import service as enc
-from mediaguard.optimization.planner import SEARCH_ACTIONS, in_window
+from mediaguard.optimization.planner import CONTINUOUS_ACTOR, SEARCH_ACTIONS, in_window
 from mediaguard.policy.ports import arr_client
 
 if TYPE_CHECKING:
@@ -27,6 +31,10 @@ LOGGER = logging.getLogger(__name__)
 GB = 1024**3
 # continue modus: hetzelfde item niet elke ronde opnieuw laten zoeken (dubbele grabs)
 SEARCH_COOLDOWN_HOURS = 24
+# vaste grenzen van de continue modus (besluit regisseur 2026-12-02, bewust niet instelbaar)
+CONTINUOUS_SEARCHES_PER_MIN = 6  # indexers niet in backoff jagen; ook geen golf na 24 uur
+CONTINUOUS_MAX_PENDING = 10  # lopende downloads die nog niet geïmporteerd zijn
+GRAB_WAIT_MIN = 15  # zolang na een zoekopdracht kan er nog een grab komen
 
 
 def _since(hours: float) -> str:
@@ -104,6 +112,38 @@ def limits_state(ctx: AppContext) -> dict[str, Any]:
     }
 
 
+def pending_downloads(ctx: AppContext) -> list[int]:
+    """Geschatte grootte van zoekopdrachten (24 uur) die nog schijfruimte gaan kosten: nog
+    geen grab binnen ``GRAB_WAIT_MIN``, of een grab zonder import of mislukking. Telt over
+    alle batches en plannen heen.
+    shortcut: koppelt grab aan item op serie/film (Arr-webhooks), niet per aflevering;
+    per aflevering pas als de grab-provenance episode-ID's betrouwbaar per item heeft."""
+    rows = ctx.db.fetch_all(
+        "SELECT i.est_bytes FROM optimization_items i WHERE i.status='search_sent' AND "
+        "i.started_at>=? AND (i.started_at>=? OR EXISTS (SELECT 1 FROM release_provenance g "
+        "WHERE g.instance_id=i.instance_id AND g.event_type='Grab' AND "
+        "g.received_at>=i.started_at AND (g.movie_id=json_extract(i.context_json,"
+        "'$.movie_id') OR g.series_id=json_extract(i.context_json,'$.series_id')) AND "
+        "NOT EXISTS (SELECT 1 FROM import_events m WHERE m.instance_id=g.instance_id AND "
+        "m.download_id=g.download_id AND m.event_type IN ('Download','Upgrade')) AND NOT "
+        "EXISTS (SELECT 1 FROM release_provenance f WHERE f.instance_id=g.instance_id AND "
+        "f.download_id=g.download_id AND f.event_type IN ('DownloadFailed',"
+        "'DownloadIgnored'))))",
+        (_since(SEARCH_COOLDOWN_HOURS), _since(GRAB_WAIT_MIN / 60)))
+    return [int(r["est_bytes"] or 0) for r in rows]
+
+
+def free_bytes(path: str | None) -> int:
+    """Vrije ruimte op de schijf van ``path`` (eerste bestaande map erboven); 0 bij twijfel."""
+    p = Path(path or "/")
+    while not p.exists() and p != p.parent:
+        p = p.parent
+    try:
+        return shutil.disk_usage(p).free
+    except OSError:
+        return 0
+
+
 async def _search(ctx: AppContext, item: dict[str, Any], context: dict[str, Any]) -> str:
     client = arr_client(ctx, item["instance_id"])
     if client is None:
@@ -134,6 +174,15 @@ WAITING_NL = {
     "onvoldoende stagingruimte (incl. reserve)": "te weinig vrije werkruimte; verder zodra "
                                                  "er ruimte is",
     "noodstop actief": "noodstop staat aan",
+    "bibliotheek nog vergrendeld": "de bibliotheek is nog niet vrijgegeven (vóór de overstap); "
+                                   "er gaat geen zoekopdracht naar Sonarr/Radarr",
+    "zoektempo (continu)": f"continu zoekt MediaGuard hooguit {CONTINUOUS_SEARCHES_PER_MIN} "
+                           "keer per minuut; verder zo",
+    "max lopende downloads (continu)": f"er lopen al {CONTINUOUS_MAX_PENDING} downloads; "
+                                       "verder zodra er een is geïmporteerd",
+    "onvoldoende schijfruimte (incl. reserve)": "te weinig vrije ruimte voor nog een download "
+                                                "(lopende downloads meegeteld); verder zodra "
+                                                "er ruimte is",
     "wacht op akkoord voor downloaden": "betere versies downloaden start pas als jij dat "
                                         "bevestigt; de AV1-omzetting loopt via de autopilot",
     "buiten tijdvenster": "buiten het ingestelde tijdvenster; verder binnen het venster",
@@ -164,12 +213,14 @@ def _recent_searches(ctx: AppContext) -> set[tuple[Any, Any, Any]]:
 
 
 async def run_batch(ctx: AppContext, plan_id: int) -> dict[str, Any]:
-    plan = ctx.db.fetch_one("SELECT status FROM optimization_plans WHERE id=?", (plan_id,))
+    plan = ctx.db.fetch_one("SELECT status, created_by FROM optimization_plans WHERE id=?",
+                            (plan_id,))
     if plan is None or plan["status"] != "running":
         return {"stopped": True, "reason": f"plan status {plan['status'] if plan else '?'}"}
     if ctx.emergency_stopped():
         return {"waiting": "noodstop actief", "processed": 0}
-    continuous = bool(ctx.config.value("optimization.continuous"))
+    # alleen plannen van de continue lus; uitzetten stopt een lopend continu plan niet
+    continuous = plan["created_by"] == CONTINUOUS_ACTOR
     if not continuous and not in_window(ctx):
         return {"waiting": "buiten tijdvenster", "processed": 0}
     batch = int(ctx.config.value("optimization.batch_size"))
@@ -191,6 +242,13 @@ async def run_batch(ctx: AppContext, plan_id: int) -> dict[str, Any]:
     if searching and not continuous:
         state["active_downloads"] = await live_active_downloads(ctx)
     recent = _recent_searches(ctx) if searching and continuous else set()
+    if searching and continuous:
+        pending = pending_downloads(ctx)
+        write_ok = bool(ctx.config.value("library.write_enabled"))
+        minute = ctx.db.fetch_one(
+            "SELECT COUNT(*) AS n FROM optimization_items WHERE status='search_sent' AND "
+            "started_at>=?", (_since(1 / 60),))
+        state["searches_last_minute"] = int(minute["n"] if minute else 0)
     from mediaguard.encoding import lanes
 
     # per baan (CPU en GPU apart): CPU-werk kan de GPU niet meer uithongeren
@@ -209,16 +267,28 @@ async def run_batch(ctx: AppContext, plan_id: int) -> dict[str, Any]:
                 status = "search_recent"
                 result["reason"] = (f"In de afgelopen {SEARCH_COOLDOWN_HOURS} uur al gezocht; "
                                     "een volgende ronde zoekt opnieuw als het nog nodig is")
-            elif state["staging_free_bytes"] < reserve + int(item["est_bytes"] or 0):
-                # zonder GB-per-dag-grens houdt alleen de schijfreserve de schijf vrij
-                deferred.append("onvoldoende stagingruimte (incl. reserve)")
+            elif not write_ok:  # zelfde poort als de AV1-autopilot
+                deferred.append("bibliotheek nog vergrendeld")
+                continue
+            elif state["searches_last_minute"] >= CONTINUOUS_SEARCHES_PER_MIN:
+                deferred.append("zoektempo (continu)")
+                continue
+            elif len(pending) >= CONTINUOUS_MAX_PENDING:
+                deferred.append("max lopende downloads (continu)")
+                continue
+            elif min(state["staging_free_bytes"], free_bytes(item["path"])) - sum(pending) \
+                    < reserve + int(item["est_bytes"] or 0):
+                # zonder GB-per-dag-grens houdt de schijfreserve de schijf vrij; downloads
+                # landen op de bibliotheekschijf, lopende downloads tellen mee
+                deferred.append("onvoldoende schijfruimte (incl. reserve)")
                 continue
             else:
                 try:
                     result["command"] = await _search(ctx, item, context)
                     status = "search_sent"
                     recent.add(key)
-                    state["staging_free_bytes"] -= int(item["est_bytes"] or 0)
+                    pending.append(int(item["est_bytes"] or 0))
+                    state["searches_last_minute"] += 1
                 except Exception as exc:  # noqa: BLE001 - per item vastleggen
                     status, result["error"] = "failed", f"{type(exc).__name__}: {exc}"
         elif action in SEARCH_ACTIONS:

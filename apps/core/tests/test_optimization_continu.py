@@ -14,7 +14,8 @@ from test_encoding_support import FakeInstance, FakeRegistry, install
 from test_optimization import items
 
 from mediaguard import jobs
-from mediaguard.optimization import continuous, planner
+from mediaguard.optimization import api as opt_api
+from mediaguard.optimization import continuous, planner, runner
 from mediaguard.optimization.provider import LibraryItem, StaticProvider
 
 GB = 1024**3
@@ -165,11 +166,10 @@ async def test_schijfreserve_en_noodstop_gelden_ook_continu(client, ctx, opt, mo
     ctx.config.set("global", "", "optimization.staging_reserve_gb", 100, "t")
     _aan(ctx)
     plan_id = continuous.round_once(ctx)["plan_id"]
-    from mediaguard.optimization import runner
-
     r = await runner.run_batch(ctx, plan_id)
     assert r["processed"] > 0  # alleen 'verify' (geen schijfruimte nodig)
-    assert "onvoldoende stagingruimte (incl. reserve)" in r["deferred"]
+    assert "onvoldoende schijfruimte (incl. reserve)" in r["deferred"]  # zoeken
+    assert "onvoldoende stagingruimte (incl. reserve)" in r["deferred"]  # AV1
     assert not opt.arr.commands
     statuses = {i["provider_id"]: i["status"] for i in planner.items(ctx, plan_id)}
     assert statuses["1"] == statuses["5"] == "planned"
@@ -221,3 +221,192 @@ async def test_lus_blokkeert_de_core_niet(app, ctx, opt, monkeypatch):
     assert len(_plans(ctx)) == 1  # de ronde liep echt, tijdens de metingen
     assert max(lat) < 0.5, f"/health max {max(lat):.3f} s"
     assert lag < 0.5, f"event loop lag {lag:.3f} s"
+
+
+# --- ronde 2 (review MG-CONTINU): reproducties van de tegenspreker + vaste grenzen ---------
+
+def _cutoff_items(tmp_path, n):
+    f = tmp_path / "lib"
+    f.mkdir(exist_ok=True)
+    src = f / "Show - S02E01.mkv"
+    src.write_bytes(b"x")
+    return [LibraryItem(provider_id=str(100 + i), title=f"cutoff {i}", cutoff_unmet=True,
+                        instance_id="sonarr-anime", media_kind="episode_file",
+                        media_type="anime", series_id=12, path=str(src), size=3 * GB,
+                        audio_languages=["en", "ja"], episode_ids=[100 + i]) for i in range(n)]
+
+
+async def test_reserve_geldt_over_batches_en_op_de_downloadschijf(client, ctx, opt, monkeypatch):
+    """Vrij = reserve + ruimte voor precies één download: er gaat er ook maar één uit, ook al
+    meet elke batch opnieuw (lopende downloads tellen mee), en de bibliotheekschijf telt."""
+    seen = []
+    ctx.config.set("global", "", "optimization.staging_reserve_gb", 100, "t")
+    ctx.config.set("global", "", "optimization.batch_size", 1, "t")
+    _aan(ctx)
+    plan_id = continuous.round_once(ctx)["plan_id"]
+    est = max(int(i["est_bytes"] or 0) for i in planner.items(ctx, plan_id, limit=1000)
+              if i["action"] in runner.SEARCH_ACTIONS)
+    free = 100 * GB + est + 1
+
+    def du(p):
+        seen.append(str(p))
+        return shutil._ntuple_diskusage(10**13, 10**13 - free, free)  # type: ignore[attr-defined]
+
+    monkeypatch.setattr("mediaguard.optimization.runner.shutil.disk_usage", du)
+    for _ in range(12):
+        await runner.run_batch(ctx, plan_id)
+    sent = [i for i in planner.items(ctx, plan_id, limit=1000) if i["status"] == "search_sent"]
+    assert sum(int(i["est_bytes"] or 0) for i in sent) <= free - 100 * GB
+    assert len(sent) == 1
+    assert any("/lib/" in p for p in seen), seen  # de schijf van de bibliotheek
+
+
+async def test_write_enabled_uit_geen_plan_en_geen_zoekopdracht(client, ctx, opt):
+    _aan(ctx)
+    ctx.config.set("global", "", "library.write_enabled", False, "t")
+    assert continuous.round_once(ctx) == {
+        "waiting": "bibliotheek nog vergrendeld (vóór de overstap)"}
+    assert _plans(ctx) == []
+    assert client.get("/api/v1/optimization/continuous").json()["blocked"] == \
+        "bibliotheek nog vergrendeld (vóór de overstap)"
+    # ook een continu plan dat al liep, stuurt dan niets naar Arr
+    ctx.config.set("global", "", "library.write_enabled", True, "t")
+    plan_id = continuous.round_once(ctx)["plan_id"]
+    ctx.config.set("global", "", "library.write_enabled", False, "t")
+    r = await runner.run_batch(ctx, plan_id)
+    assert not opt.arr.commands
+    assert "bibliotheek nog vergrendeld" in r["deferred"]
+
+
+def test_race_handmatig_plan_tijdens_ronde(client, ctx, opt, tmp_path):
+    base = items(tmp_path)
+    state = {"done": False}
+
+    class Race(StaticProvider):
+        def items(self, c, f):  # type: ignore[no-untyped-def]
+            if not state["done"]:
+                state["done"] = True  # gebruiker start een plan terwijl de ronde leest
+                p = planner.dry_run(ctx, {}, "user:x")
+                opt_api.start_plan(ctx, p, "user:x")
+            return super().items(c, f)
+
+    ctx.services["library_provider"] = Race(base)
+    _aan(ctx)
+    assert continuous.round_once(ctx) == {"waiting": "plan loopt"}
+    plans = _plans(ctx)
+    assert [p["created_by"] for p in plans if p["status"] == "running"] == ["user:x"]
+    assert [p["status"] for p in plans if p["created_by"] == continuous.ACTOR] == ["cancelled"]
+
+
+def test_run_weigert_als_er_al_een_plan_loopt(client, ctx, opt):
+    _aan(ctx)
+    continuous.round_once(ctx)
+    plan = client.post("/api/v1/optimization/dry-run", json={}).json()
+    r = client.post("/api/v1/optimization/run", json={"plan_id": plan["id"], "confirm": True})
+    assert r.status_code == 409 and "al een optimalisatieplan" in r.json()["detail"]
+    assert sum(1 for p in _plans(ctx) if p["status"] == "running") == 1
+
+
+async def test_zoektempo_hooguit_6_per_minuut(client, ctx, opt, tmp_path):
+    ctx.services["library_provider"] = StaticProvider(_cutoff_items(tmp_path, 15))
+    ctx.config.set("global", "", "optimization.staging_reserve_gb", 0, "t")
+    _aan(ctx)
+    plan_id = continuous.round_once(ctx)["plan_id"]
+    r = await runner.run_batch(ctx, plan_id)
+    assert len(opt.arr.commands) == runner.CONTINUOUS_SEARCHES_PER_MIN == 6
+    assert "zoektempo (continu)" in r["deferred"]
+    r = await runner.run_batch(ctx, plan_id)  # zelfde minuut: niets erbij
+    assert len(opt.arr.commands) == 6
+
+
+async def test_hooguit_10_lopende_downloads_tot_import(client, ctx, opt, tmp_path, monkeypatch):
+    monkeypatch.setattr(runner, "CONTINUOUS_SEARCHES_PER_MIN", 100)
+    ctx.services["library_provider"] = StaticProvider(_cutoff_items(tmp_path, 15))
+    ctx.config.set("global", "", "optimization.staging_reserve_gb", 0, "t")
+    _aan(ctx)
+    plan_id = continuous.round_once(ctx)["plan_id"]
+    r = await runner.run_batch(ctx, plan_id)
+    assert len(opt.arr.commands) == runner.CONTINUOUS_MAX_PENDING == 10
+    assert "max lopende downloads (continu)" in r["deferred"]
+    # na de grabwachttijd telt alleen nog een grab zonder import
+    old = (datetime.now(UTC) - timedelta(minutes=30)).isoformat(timespec="seconds")
+    ctx.db.execute("UPDATE optimization_items SET started_at=? WHERE status='search_sent'",
+                   (old,))
+    now = datetime.now(UTC).isoformat(timespec="seconds")
+    ctx.db.execute(
+        "INSERT INTO release_provenance(instance_id,event_type,download_id,series_id,"
+        "idempotency_key,received_at) VALUES ('sonarr-anime','Grab','d1',12,'g1',?)", (now,))
+    assert len(runner.pending_downloads(ctx)) == 10
+    await runner.run_batch(ctx, plan_id)
+    assert len(opt.arr.commands) == 10
+    ctx.db.execute(
+        "INSERT INTO import_events(instance_id,event_type,download_id,series_id,"
+        "idempotency_key,payload_json,received_at) VALUES ('sonarr-anime','Download','d1',12,"
+        "'i1','{}',?)", (now,))
+    assert runner.pending_downloads(ctx) == []
+    await runner.run_batch(ctx, plan_id)
+    assert len(opt.arr.commands) == 15
+
+
+async def test_handmatig_plan_houdt_quota_ook_als_continu_aan_staat(client, ctx, opt):
+    ctx.config.set("global", "", "optimization.max_searches_per_hour", 0, "t")
+    _aan(ctx)
+    plan = planner.dry_run(ctx, {}, "user:x")
+    opt_api.start_plan(ctx, plan, "user:x")
+    r = await runner.run_batch(ctx, int(plan["id"]))
+    assert not opt.arr.commands and "zoekquotum per uur bereikt" in r["deferred"]
+
+
+def test_continu_uit_stopt_lopend_continu_plan_niet(ctx, opt):
+    _aan(ctx)
+    plan_id = continuous.round_once(ctx)["plan_id"]
+    ctx.config.set("global", "", "optimization.continuous", False, "t")
+    assert continuous.round_once(ctx) == {"waiting": "uit"}
+    assert planner.get_plan(ctx, plan_id)["status"] == "running"
+    assert planner.is_continuous(ctx, plan_id)
+
+
+def test_opruimen_bewaart_laatste_3_en_alle_voortgang(ctx, opt):
+    _aan(ctx)
+    now = datetime.now(UTC)
+    ids = []
+    for n in range(6):
+        pid = continuous.round_once(ctx, now + timedelta(hours=13 * n))["plan_id"]
+        ids.append(pid)
+        if n == 0:  # voortgang in het oudste plan
+            ctx.db.execute("UPDATE optimization_items SET status='search_sent' WHERE plan_id=? "
+                           "AND provider_id='1'", (pid,))
+        ctx.db.execute("UPDATE optimization_plans SET status='completed' WHERE id=?", (pid,))
+    continuous.prune(ctx)  # (loopt ook na elke ronde)
+    left = {p["id"] for p in _plans(ctx)}
+    assert set(ids[-3:]) <= left  # de laatste 3 afgeronde blijven heel
+    assert ids[0] in left and ids[1] not in left and ids[2] not in left
+    rows = ctx.db.fetch_dicts("SELECT status FROM optimization_items WHERE plan_id=?", (ids[0],))
+    assert [r["status"] for r in rows] == ["search_sent"]
+    # het nachtonderhoud laat continue plannen aan de lus over
+    from mediaguard.maintenance.housekeeping import prune
+
+    prune(ctx)
+    assert ids[0] in {p["id"] for p in _plans(ctx)}
+
+
+async def test_lock_tijdens_grote_ronde(client, ctx, opt, tmp_path):
+    """Meting van de tegenspreker (klein): schrijfactie op de event loop tijdens een ronde van
+    60k items blijft kort (de invoeg-transactie houdt het procesbrede slot vast)."""
+    p = tmp_path / "x.mkv"
+    p.write_bytes(b"x")
+    its = [LibraryItem(provider_id=str(i), title=f"t{i}", codec="h264", height=1080,
+                       bitrate_kbps=12000, instance_id="sonarr-anime", media_kind="episode_file",
+                       media_type="anime", series_id=12, path=str(p), size=3 * GB,
+                       audio_languages=["en", "ja"], episode_ids=[i]) for i in range(60000)]
+    ctx.services["library_provider"] = StaticProvider(its)
+    _aan(ctx)
+    task = asyncio.create_task(asyncio.to_thread(continuous.round_once, ctx))
+    worst = 0.0
+    while not task.done():
+        t = time.monotonic()
+        ctx.db.execute("UPDATE system_state SET key=key WHERE 0")
+        worst = max(worst, time.monotonic() - t)
+        await asyncio.sleep(0.005)
+    assert (await task)["started"]
+    assert worst < 2.0, f"schrijfactie op de loop wachtte {worst:.3f} s"

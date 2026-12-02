@@ -145,10 +145,15 @@ def prune(ctx: AppContext) -> dict[str, int]:
             "WHERE r.instance_id=library_sync_runs.instance_id ORDER BY id DESC LIMIT 50)"
         ).rowcount
     # oude optimalisatieplannen (elk ~100k rijen): de laatste 3 + lopende blijven; eerst de
-    # items in batches, dan pas het plan (anders één lange cascade-delete)
+    # items in batches, dan pas het plan (anders één lange cascade-delete). Plannen van de
+    # continue lus ruimt die lus zelf op (met behoud van voortgang): optimization/continuous.py
+    from mediaguard.optimization.planner import CONTINUOUS_ACTOR
+
     old_plans = [int(r["id"]) for r in ctx.db.fetch_all(
-        "SELECT id FROM optimization_plans WHERE status NOT IN ('running','paused') AND id NOT "
-        "IN (SELECT id FROM optimization_plans ORDER BY id DESC LIMIT 3)")]
+        "SELECT id FROM optimization_plans WHERE status NOT IN ('running','paused') AND "
+        "COALESCE(created_by,'')<>? AND id NOT IN (SELECT id FROM optimization_plans WHERE "
+        "COALESCE(created_by,'')<>? ORDER BY id DESC LIMIT 3)",
+        (CONTINUOUS_ACTOR, CONTINUOUS_ACTOR))]
     for plan_id in old_plans:
         _batched_delete(ctx, "optimization_items", "plan_id=?", (plan_id,), key="id")
     out["optimization_plans"] = _batched_delete(

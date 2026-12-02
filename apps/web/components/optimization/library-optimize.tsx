@@ -113,7 +113,7 @@ export function LibraryOptimize({ params }: { params: URLSearchParams }) {
   );
 }
 
-interface ContinuousStatus { enabled: boolean; next_at: string | null; plan_status: string | null }
+interface ContinuousStatus { enabled: boolean; next_at: string | null; plan_status: string | null; blocked: string | null }
 
 /** Continu optimaliseren (core optimization/continuous.py): schakelaar + volgende ronde. */
 function ContinuousCard({ onChange }: { onChange: () => void }) {
@@ -137,7 +137,7 @@ function ContinuousCard({ onChange }: { onChange: () => void }) {
                 <label className="list-title" htmlFor="opt-continuous">{t("opt.continuous.toggle")}</label>
                 <div className="list-sub" style={{ whiteSpace: "normal" }}>{t("opt.continuous.help")}</div>
                 {c.enabled ? <div className="list-sub" role="status" data-testid="opt-continuous-next">
-                  {c.plan_status && c.next_at ? t("opt.continuous.latest", { when: dateTime(c.next_at) }) : c.next_at ? t("opt.continuous.next", { when: dateTime(c.next_at) }) : t("opt.continuous.soon")}
+                  {c.blocked ? t("opt.continuous.blocked", { reason: c.blocked }) : c.plan_status && c.next_at ? t("opt.continuous.latest", { when: dateTime(c.next_at) }) : c.next_at ? t("opt.continuous.next", { when: dateTime(c.next_at) }) : t("opt.continuous.soon")}
                 </div> : null}
               </div>
               <Switch id="opt-continuous" checked={c.enabled} label={t("opt.continuous.toggle")} disabled={!can("operator") || pending === "cont"} onChange={(v) => void toggle(v)} />

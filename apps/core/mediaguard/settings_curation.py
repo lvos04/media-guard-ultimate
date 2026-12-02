@@ -91,8 +91,8 @@ SIMPLE: dict[str, tuple[str, str | None, str | None, str | None]] = {
         "downloads", "Continu optimaliseren: alles downloaden en omzetten",
         "Optimize continuously: download and convert everything",
         "MediaGuard maakt zelf steeds een nieuw plan en voert het uit: alles wat nog niet is "
-        "gedaan wordt gedownload en omgezet. De grenzen hieronder gelden dan niet; noodstop en "
-        "schijfreserve wel."),
+        "gedaan wordt gedownload en omgezet. Voor die plannen gelden de grenzen hieronder niet, "
+        "wel vaste grenzen, de schijfreserve, de noodstop en de vrijgave van de bibliotheek."),
     "optimization.max_active_downloads": (
         "downloads", "Maximaal downloads tegelijk (optimaliseren)",
         "Max simultaneous downloads (optimising)", None),

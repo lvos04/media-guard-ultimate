@@ -120,20 +120,33 @@ def run(body: RunBody, principal: Principal = Depends(require_operator),
         raise HTTPException(409, "Dry-run is verlopen; maak een nieuwe dry-run")
     if ctx.emergency_stopped():
         raise HTTPException(409, "Noodstop actief")
-    job_id = start_plan(ctx, plan, principal.actor)
+    try:
+        job_id = start_plan(ctx, plan, principal.actor)
+    except PlanBusy as exc:
+        raise HTTPException(409, str(exc)) from exc
     return {"plan_id": body.plan_id, "job_id": job_id, "status": "running"}
+
+
+class PlanBusy(RuntimeError):
+    """Er loopt (of pauzeert) al een ander plan: nooit twee plannen tegelijk."""
 
 
 def start_plan(ctx: AppContext, plan: dict[str, Any], actor: str) -> int:
     """Eén startroute voor de knop en de continue modus (geen tweede uitvoerpad)."""
     plan_id = int(plan["id"])
+    # claim en controle in één statement (atomair): geen tweede plan naast een lopend plan
+    claimed = ctx.db.execute(
+        "UPDATE optimization_plans SET status='running', confirmed_by=?, confirmed_at=?, "
+        "updated_at=? WHERE id=? AND status='dry_run' AND NOT EXISTS (SELECT 1 FROM "
+        "optimization_plans o WHERE o.status IN ('running','paused') AND o.id<>?)",
+        (actor, utcnow(), utcnow(), plan_id, plan_id))
+    if not claimed:
+        raise PlanBusy("Er loopt al een optimalisatieplan; pauzeer of stop dat eerst")
     job_id = jobs.enqueue(ctx.db, "optimize.run", {"plan_id": plan_id},
                           target_type="optimization_plan", target_id=plan_id,
                           idempotency_key=f"optimize.run:{plan_id}:{utcnow()}",
                           max_attempts=100000, created_by=actor)
-    ctx.db.execute("UPDATE optimization_plans SET status='running', run_job_id=?, "
-                   "confirmed_by=?, confirmed_at=?, updated_at=? WHERE id=?",
-                   (job_id, actor, utcnow(), utcnow(), plan_id))
+    ctx.db.execute("UPDATE optimization_plans SET run_job_id=? WHERE id=?", (job_id, plan_id))
     audit(ctx.db, actor=actor, action="optimization.run",
           target_type="optimization_plan", target_id=plan_id,
           new_value={"summary": plan["summary"], "forecast": plan["forecast"]},

@@ -34,6 +34,8 @@ BUCKETS = {"keep": "behouden", "repair": "vervangen", "redownload": "zoeken",
 BUCKET_ORDER = ("behouden", "vervangen", "zoeken", "AV1", "onzeker", "overslaan")
 ACTIONABLE = {"repair", "redownload", "language-upgrade", "quality-upgrade", "av1", "verify"}
 SEARCH_ACTIONS = {"redownload", "language-upgrade", "quality-upgrade"}
+# plannen van de continue lus: alleen dáár vervallen de quota (handmatige plannen houden ze)
+CONTINUOUS_ACTOR = "svc:optimize-continu"
 
 
 def setting_defs() -> list[SettingDef]:
@@ -283,11 +285,16 @@ ITEM_STATUS_NL = {"planned": "gepland", "not_applicable": "niets te doen",
                   "wacht op jouw akkoord voor downloaden"}
 
 
+def is_continuous(ctx: AppContext, plan_id: int) -> bool:
+    row = ctx.db.fetch_one("SELECT created_by FROM optimization_plans WHERE id=?", (plan_id,))
+    return row is not None and row["created_by"] == CONTINUOUS_ACTOR
+
+
 def downloads_confirmed(ctx: AppContext, plan_id: int) -> bool:
     """Zonder interactie (standaard): betere versies gaan vanzelf, begrensd door de quota
     per dag/uur. Alleen als de gebruiker expliciet om akkoord vraagt, wacht het plan.
-    Continue modus: geen akkoord nodig (de gebruiker koos 'alles downloaden')."""
-    if bool(ctx.config.value("optimization.continuous")):
+    Plan van de continue lus: geen akkoord nodig (de gebruiker koos 'alles downloaden')."""
+    if is_continuous(ctx, plan_id):
         return True
     if not bool(ctx.config.value("optimization.downloads_need_confirmation")):
         return True

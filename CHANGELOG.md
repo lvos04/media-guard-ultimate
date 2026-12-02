@@ -1,5 +1,15 @@
 # Changelog
 
+## Nog niet uitgebracht
+
+- Nieuw: **Continu optimaliseren** (Optimalisatie, standaard uit). MediaGuard maakt zelf steeds
+  een nieuw plan en voert het uit. Voor die plannen gelden de downloadgrenzen niet, wel vaste
+  grenzen: hooguit 6 zoekopdrachten per minuut, 10 lopende downloads, en de schijfreserve op
+  de bibliotheekschijf met de lopende downloads meegeteld. Noodstop en de vrijgave van de
+  bibliotheek blijven gelden; er loopt nooit meer dan één plan (`/run` geeft 409). Handmatige
+  plannen houden hun quota. Uitzetten stopt een lopend continu plan niet. Oude continue plannen
+  worden opgeruimd; zoekopdrachten en encodes blijven bewaard.
+
 ## 1.3.5 (hotfix)
 
 Versie 1.3.4 is overgeslagen: die is nooit uitgebracht, omdat de rooktest vóór publicatie

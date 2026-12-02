@@ -27,18 +27,51 @@ from mediaguard.optimization import planner
 
 LOGGER = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/optimization", tags=["optimization"])
-ACTOR = "svc:optimize-continu"
+ACTOR = planner.CONTINUOUS_ACTOR
 STATE = "optimization_continuous"
 CHECK_S = 60  # alleen kijken (één statusquery); werk pas als er een ronde nodig is
 START_DELAY_S = 60
 MIN_GAP_S = 3600  # minstens zoveel tussen twee rondes die iets deden
 MAX_GAP_S = 12 * 3600  # langste wachttijd na lege rondes
 ACTIVE = ("running", "paused")
-USEFUL = ("search_sent", "encode_submitted")
+USEFUL = ("search_sent", "encode_submitted")  # voortgang: blijft bij het opruimen staan
+KEEP_PLANS = 3  # zoveel afgeronde continue plannen blijven volledig bewaard
 
 
 def enabled(ctx: AppContext) -> bool:
     return bool(ctx.config.value("optimization.continuous"))
+
+
+def blocked_reason(ctx: AppContext) -> str | None:
+    """Waarom de lus nu geen plan maakt (dezelfde poorten als de AV1-autopilot)."""
+    if ctx.emergency_stopped():
+        return "noodstop actief"
+    if not bool(ctx.config.value("library.write_enabled")):
+        return "bibliotheek nog vergrendeld (vóór de overstap)"
+    return None
+
+
+def prune(ctx: AppContext) -> int:
+    """Oude continue plannen opruimen: de laatste ``KEEP_PLANS`` afgeronde en alle lopende
+    blijven heel; van oudere gaan alleen items zónder voortgang weg (zoekopdracht of encode
+    blijft, net als jobs en vervangingen, die niet aan deze tabellen hangen). Een plan
+    verdwijnt pas als er geen item meer aan hangt."""
+    from mediaguard.maintenance.housekeeping import _batched_delete
+
+    old = [int(r["id"]) for r in ctx.db.fetch_all(
+        "SELECT id FROM optimization_plans WHERE created_by=? AND status NOT IN "
+        "('running','paused') AND id NOT IN (SELECT id FROM optimization_plans WHERE "
+        "created_by=? AND status NOT IN ('running','paused') ORDER BY id DESC LIMIT ?)",
+        (ACTOR, ACTOR, KEEP_PLANS))]
+    marks = ",".join("?" for _ in USEFUL)
+    removed = 0
+    for plan_id in old:
+        removed += _batched_delete(ctx, "optimization_items",
+                                   f"plan_id=? AND status NOT IN ({marks})",
+                                   (plan_id, *USEFUL), key="id")
+        ctx.db.execute("DELETE FROM optimization_plans WHERE id=? AND NOT EXISTS (SELECT 1 "
+                       "FROM optimization_items WHERE plan_id=?)", (plan_id, plan_id))
+    return removed
 
 
 def gap_s(empty_rounds: int) -> int:
@@ -69,8 +102,9 @@ def round_once(ctx: AppContext, now: datetime | None = None) -> dict[str, Any]:
     now = now or datetime.now(UTC)
     if not enabled(ctx):
         return {"waiting": "uit"}
-    if ctx.emergency_stopped():
-        return {"waiting": "noodstop actief"}
+    reason = blocked_reason(ctx)
+    if reason:
+        return {"waiting": reason}
     st: dict[str, Any] = ctx.state_get(STATE, {}) or {}
     active = [dict(r) for r in ctx.db.fetch_all(
         "SELECT * FROM optimization_plans WHERE status IN ('running','paused') ORDER BY id")]
@@ -98,15 +132,21 @@ def round_once(ctx: AppContext, now: datetime | None = None) -> dict[str, Any]:
     st = {"plan_id": int(plan["id"]), "started_at": _iso(now), "evaluated": False,
           "empty_rounds": empty_rounds, "planned": planned}
     if planned:
-        from mediaguard.optimization.api import start_plan
+        from mediaguard.optimization.api import PlanBusy, start_plan
 
-        start_plan(ctx, plan, ACTOR)
+        try:
+            start_plan(ctx, plan, ACTOR)
+        except PlanBusy:  # de gebruiker startte intussen zelf een plan: dat gaat voor
+            ctx.db.execute("UPDATE optimization_plans SET status='cancelled', updated_at=? "
+                           "WHERE id=?", (utcnow(), int(plan["id"])))
+            return {"waiting": "plan loopt"}
     else:  # niets te doen: plan meteen klaar, volgende ronde na de backoff
         ctx.db.execute("UPDATE optimization_plans SET status='completed', updated_at=? "
                        "WHERE id=?", (utcnow(), int(plan["id"])))
         st.update(evaluated=True, empty_rounds=empty_rounds + 1,
                   next_at=_iso(now + timedelta(seconds=gap_s(empty_rounds + 1))))
     ctx.state_set(STATE, st)
+    prune(ctx)
     return {"started": bool(planned), "plan_id": int(plan["id"]), "planned": planned}
 
 
@@ -119,7 +159,7 @@ def status(ctx: AppContext) -> dict[str, Any]:
         hours = int(ctx.config.value("optimization.dry_run_valid_hours"))
         created = _at(str(row["created_at"]))
         next_at = _iso(created + timedelta(hours=hours)) if created else None
-    return {"enabled": enabled(ctx), "next_at": next_at,
+    return {"enabled": enabled(ctx), "next_at": next_at, "blocked": blocked_reason(ctx),
             "plan_id": int(row["id"]) if row is not None else st.get("plan_id"),
             "plan_status": row["status"] if row is not None else None,
             "empty_rounds": int(st.get("empty_rounds") or 0),
