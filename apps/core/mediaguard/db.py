@@ -189,11 +189,16 @@ class Database:
         if self.check_schema():
             raise schema.SchemaTooNew()
 
-    def startup_lock(self, *, blocking: bool = True,
-                     shared: bool = False) -> contextlib.AbstractContextManager[None]:
+    def startup_lock(self, *, blocking: bool = True, shared: bool = False,
+                     timeout: float | None = None) -> contextlib.AbstractContextManager[None]:
+        conn = getattr(self._local, "conn", None)
+        if conn is not None and conn.in_transaction:
+            # Deze draad houdt al het SQLite-schrijfslot. Het mapslot nu nog nemen keert de
+            # volgorde om (een andere houder wacht op SQLite, deze draad op hem).
+            return contextlib.nullcontext()
         return schema.startup_locks(
             self.path.parent, schema.encoder_dir(self.path.parent), blocking=blocking,
-            shared=shared,
+            shared=shared, timeout=timeout,
         )
 
     def initialize(self, *, pre_update_set: Path | None = None,
@@ -204,11 +209,11 @@ class Database:
             return
         folder = self.path.parent
         if not folder.is_dir():
-            with self.startup_lock():
+            with self.startup_lock(timeout=MIGRATION_LOCK_WAIT_S):
                 if self.check_schema():
                     return
                 folder.mkdir(parents=True, exist_ok=True)
-        with self.startup_lock():
+        with self.startup_lock(timeout=MIGRATION_LOCK_WAIT_S):
             if not self.offline_guard:
                 from mediaguard.maintenance.preupdate import resume_standalone_start
 
@@ -414,8 +419,11 @@ class Database:
             raise RuntimeError(f"back-up vóór migratie mislukt: {exc}") from exc
 
     def maintenance(self, *, vacuum: bool = False) -> None:
-        """Dagelijks: statistieken bijwerken en de WAL inkorten; wekelijks ook VACUUM."""
-        with self.startup_lock(), self._lock:
+        """Dagelijks: statistieken bijwerken en de WAL inkorten; wekelijks ook VACUUM.
+
+        Zonder startslot (1.3.6): SQLite houdt andere schrijvers zelf tegen, en het slot liet
+        kern en recovery tijdens een lange VACUUM ook op elke gewone schrijfactie wachten."""
+        with self._lock:
             conn = self._connect()
             # ANALYZE houdt het schrijfslot vast: per index hooguit ~1000 rijen bekijken, zodat
             # het bij een grote bibliotheek een fractie van een seconde duurt (rapport 31)
@@ -435,33 +443,36 @@ class Database:
     # -- helpers --------------------------------------------------------------------
     @contextmanager
     def _write_transaction(self, *, blocking: bool = True) -> Iterator[sqlite3.Connection]:
-        with self.startup_lock(blocking=blocking, shared=True):
-            if not self._lock.acquire(blocking=blocking):
-                raise BlockingIOError
+        # Geen startslot (1.3.6): het nachtonderhoud hield het exclusief vast en elke
+        # schrijfactie van kern (collect_handoffs op de event loop) en recovery wachtte er
+        # zonder einde op: herstartlus. Een migratie draait alleen bij het opstarten, vóór de
+        # eerste schrijfactie; _check_write_schema onder BEGIN IMMEDIATE vangt een nieuwer schema.
+        if not self._lock.acquire(blocking=blocking):
+            raise BlockingIOError
+        try:
+            conn = self._connect()
+            if conn.in_transaction:
+                yield conn
+                return
+            if not blocking:
+                conn.execute("PRAGMA busy_timeout=0")
             try:
-                conn = self._connect()
-                if conn.in_transaction:
-                    yield conn
-                    return
-                if not blocking:
-                    conn.execute("PRAGMA busy_timeout=0")
-                try:
-                    conn.execute("BEGIN IMMEDIATE")
-                finally:
-                    if not blocking:
-                        conn.execute("PRAGMA busy_timeout=30000")
-                try:
-                    # Ook een migratie die alleen het SQLite-slot gebruikt kan tijdens
-                    # het wachten op BEGIN IMMEDIATE zijn vastgelegd.
-                    self._check_write_schema(conn)
-                    yield conn
-                    conn.execute("COMMIT")
-                except BaseException:
-                    if conn.in_transaction:
-                        conn.execute("ROLLBACK")
-                    raise
+                conn.execute("BEGIN IMMEDIATE")
             finally:
-                self._lock.release()
+                if not blocking:
+                    conn.execute("PRAGMA busy_timeout=30000")
+            try:
+                # Ook een migratie die alleen het SQLite-slot gebruikt kan tijdens
+                # het wachten op BEGIN IMMEDIATE zijn vastgelegd.
+                self._check_write_schema(conn)
+                yield conn
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+        finally:
+            self._lock.release()
 
     def transaction(self) -> contextlib.AbstractContextManager[sqlite3.Connection]:
         return self._write_transaction()
