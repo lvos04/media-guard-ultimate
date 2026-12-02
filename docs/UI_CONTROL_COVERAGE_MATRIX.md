@@ -1,10 +1,6 @@
 # UI Control Coverage Matrix (Q2.3)
 
-<<<<<<< HEAD
 Gegenereerd op 2026-12-02 met `scripts/gen-coverage-matrix.py` uit het instellingenregister van core (231 instellingen; scopes: global, media_type, instance, library, profile, series, movie, season, episode, file, job).
-=======
-Gegenereerd op 2026-12-02 met `scripts/gen-coverage-matrix.py` uit het instellingenregister van core (230 instellingen; scopes: global, media_type, instance, library, profile, series, movie, season, episode, file, job).
->>>>>>> ca82126 (Werk de UI-coverage-matrix bij met de nieuwe GPU-afstelling)
 
 **Mechanisme.** Elke geregistreerde instelling krijgt automatisch een UI-control: `apps/web/app/(app)/instellingen/page.tsx`
 rendert het volledige schema (`SettingField` in `apps/web/components/mg/setting-field.tsx`) met naam, key, uitleg, effect,
