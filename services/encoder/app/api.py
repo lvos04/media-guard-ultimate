@@ -37,7 +37,7 @@ from app.bronnen import (
 )
 from app.config import Settings
 from app.cpubudget import effective_cpu_percent
-from app.db import Database
+from app.db import LOOP_LOCK_WAIT_S, Database
 from app.geheimen import SecretError, SecretStore
 from app.health import cached_dependency_report
 from app.hervatpunten import heeft_tussenresultaat
@@ -2087,24 +2087,32 @@ def create_api_router() -> APIRouter:
         hervat = not (replanned and replanned["encoder_changed"]) and (
             row["foutsoort"] == "Hervatfout" or heeft_tussenresultaat(
                 _settings(request).cache_root / str(job_id), row["percent"]))
-        if not hervat:
-            try:
-                await asyncio.to_thread(remove_job_temporary_output, _settings(request), job_id)
-            except QueueRecoveryError as exc:
-                raise HTTPException(409, str(exc)) from exc
-        if replanned is not None and not mg_service.apply_replan(database, replanned):
-            raise HTTPException(409, "De job is intussen van status veranderd")
-        database.execute(
-            """
-            UPDATE job SET status='wacht',fout=NULL,foutsoort=NULL,afbreken_gevraagd=0,
-                           percent=?,proces_pid=NULL,worker_id=NULL,klaar_op=NULL,
-                           cache_reservering=0,
-                           zelfde_fout_pogingen=CASE WHEN ? THEN 0 ELSE zelfde_fout_pogingen END
-            WHERE id=?
-            """,
-            (row["percent"] if hervat else 0,
-             int(bool(replanned and replanned["encoder_changed"])), job_id),
-        )
+
+        def write() -> None:
+            # Eerst het mapslot (hooguit LOOP_LOCK_WAIT_S), dan pas cache, besluit en job: een
+            # time-out (503) valt vóór de eerste schrijfactie, nooit halverwege.
+            with database.startup_lock(shared=True, timeout=LOOP_LOCK_WAIT_S):
+                if not hervat:
+                    try:
+                        remove_job_temporary_output(_settings(request), job_id)
+                    except QueueRecoveryError as exc:
+                        raise HTTPException(409, str(exc)) from exc
+                if replanned is not None and not mg_service.apply_replan(database, replanned):
+                    raise HTTPException(409, "De job is intussen van status veranderd")
+                database.execute(
+                    """
+                    UPDATE job SET status='wacht',fout=NULL,foutsoort=NULL,afbreken_gevraagd=0,
+                                   percent=?,proces_pid=NULL,worker_id=NULL,klaar_op=NULL,
+                                   cache_reservering=0,
+                                   zelfde_fout_pogingen=CASE WHEN ? THEN 0
+                                                        ELSE zelfde_fout_pogingen END
+                    WHERE id=?
+                    """,
+                    (row["percent"] if hervat else 0,
+                     int(bool(replanned and replanned["encoder_changed"])), job_id),
+                )
+
+        await asyncio.to_thread(write)
         return {"id": job_id, "status": "wacht",
                 **_replan_view(replanned)}
 

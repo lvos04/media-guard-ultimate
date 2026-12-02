@@ -5,6 +5,10 @@ De bron wordt nooit aangeraakt."""
 from __future__ import annotations
 
 import copy
+import fcntl
+import logging
+import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -170,3 +174,64 @@ def test_alle_afgekeurde_in_een_keer_opnieuw_plannen_naar_de_gpu(
     assert picked["overgeslagen"][0]["id"] == 99999
     assert client.post("/api/jobs/opnieuw-plannen", json={},
                        headers=HEADERS).status_code == 422
+
+
+def _snapshot(database: Database) -> list[tuple[Any, ...]]:
+    return [tuple(row) for table in ("job", "besluit")
+            for row in database.fetch_all(f"SELECT * FROM {table} ORDER BY id")]  # noqa: S608
+
+
+@pytest.mark.usefixtures("anime_altijd_gpu")
+def test_bezet_mapslot_geeft_binnen_5_s_een_503_en_schrijft_niets(
+    mg_client: MgClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Review 1.3.6: houdt de kern het mapslot exclusief vast (nachtronde, back-up), dan
+    wachten requeue, apply_replan en move_waiting op de event loop hooguit 5 s. Daarna 503
+    "bezig met onderhoud" met de houder in het log; database, cache en bron blijven gelijk."""
+    client, database, configured = mg_client
+    sources, jobs = [], []
+    for nummer in range(3):
+        source = copy_into_media(configured, mg_fixture("mg-dual-audio.mkv"),
+                                 f"anime/S03/e{nummer}.mkv")
+        sources.append((source, file_sha256(source)))
+        jobs.append(_create(client, source, f"mapslot-{nummer}"))
+    waiting, failed, rejected = jobs
+    database.execute("UPDATE job SET status='mislukt',fout='schijf vol' WHERE id=?", (failed,))
+    database.execute("UPDATE job SET status='mislukt',fout='Kwaliteit te laag: VMAF 80,1' "
+                     "WHERE id=?", (rejected,))
+    cache = configured.cache_root / str(failed)
+    cache.mkdir(parents=True, exist_ok=True)
+    (cache / "deel.ivf").write_bytes(b"x")
+    _gpu_on(client, monkeypatch)
+    calls = [
+        ("patch", f"/api/jobs/{waiting}", {"baan": "gpu"}),  # move_waiting
+        ("post", f"/api/jobs/{failed}/opnieuw", None),  # requeue + apply_replan
+        ("post", "/api/jobs/opnieuw-plannen", {"ids": [rejected], "baan": "gpu"}),
+    ]
+    before = _snapshot(database)
+    holder = os.open(database.path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        with caplog.at_level(logging.ERROR, logger="app.db"):
+            for method, url, body in calls:
+                start = time.monotonic()
+                response = client.request(method.upper(), url, json=body, headers=HEADERS)
+                elapsed = time.monotonic() - start
+                assert response.status_code == 503, (url, response.text)
+                assert "bezig met onderhoud" in response.text
+                assert 4.5 <= elapsed < 9, (url, elapsed)
+        assert _snapshot(database) == before
+        assert (cache / "deel.ivf").exists()
+        assert f"houder: pid {os.getpid()} (exclusief" in caplog.text
+    finally:
+        os.close(holder)
+
+    # slot vrij: alles werkt weer
+    for method, url, body in calls:
+        response = client.request(method.upper(), url, json=body, headers=HEADERS)
+        assert response.status_code == 200, (url, response.text)
+    assert not cache.exists()
+    for job_id in jobs:
+        assert _plan(database, job_id) == ("wacht", "gpu", "av1_qsv", "gpu", None)
+    for source, sha in sources:
+        assert file_sha256(source) == sha

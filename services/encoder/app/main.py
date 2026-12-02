@@ -22,7 +22,7 @@ from app.ai_controller import AiController, reconcile_safety_fingerprint
 from app.api import create_api_router
 from app.config import ConfigError, Settings, settings
 from app.cpubudget import unify_cpu_percent
-from app.db import SCHEMA_MESSAGE, SCHEMA_REASON, Database, SchemaTooNew
+from app.db import SCHEMA_MESSAGE, SCHEMA_REASON, Database, FolderLockTimeout, SchemaTooNew
 from app.health import dependency_report
 from app.integraties import IntegrationMonitor
 from app.live import clients_connected, register_websocket
@@ -316,6 +316,13 @@ def create_app(
     @application.exception_handler(SchemaTooNew)
     async def schema_error(request: Request, _: SchemaTooNew) -> JSONResponse:
         return SchemaRecoveryMiddleware.response(request.scope)
+
+    @application.exception_handler(FolderLockTimeout)
+    async def folder_lock_busy(_: Request, exc: FolderLockTimeout) -> JSONResponse:
+        # De houder staat al in het log; er is niets geschreven, de job is ongewijzigd.
+        return JSONResponse(
+            {"detail": "AV1-engine is bezig met onderhoud; probeer het zo opnieuw"},
+            status_code=503, headers={"Retry-After": "30"})
 
     @application.get("/livez", include_in_schema=False)
     async def livez() -> dict[str, str]:
