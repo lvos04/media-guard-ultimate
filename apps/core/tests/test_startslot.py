@@ -177,3 +177,35 @@ def test_waakhond_maakt_stackdump_tijdens_het_opstarten_en_grijpt_daarna_in(monk
         assert sup.check_health(now=start + 631) == ["core"]
     finally:
         sup.stop(budget=2)
+
+
+def test_op_de_event_loop_wacht_het_startslot_niet_lang(tmp_path: Path, monkeypatch) -> None:
+    """Duurtest 1.3.6: de poolmeting van de bewaking nam het startslot op de event loop terwijl
+    het nachtonderhoud het vasthield; core gaf dan minutenlang geen health. Op de loop mislukt
+    die ronde nu op tijd; buiten de loop (draad, migratie) blijft het gewone wachten."""
+    import asyncio
+
+    from mediaguard import db as dbmod
+
+    monkeypatch.setattr(dbmod, "LOOP_LOCK_WAIT_S", 0.3)
+    db = Database(tmp_path / "core" / "mediaguard.db")
+    db.initialize()
+    encode = schema.encoder_dir(db.path.parent)
+    encode.mkdir(parents=True, exist_ok=True)
+    houder = _houder(db.path.parent, encode)
+
+    async def ronde() -> float:
+        start = time.monotonic()
+        with pytest.raises(TimeoutError), db.startup_lock():
+            pass
+        return time.monotonic() - start
+
+    try:
+        assert asyncio.run(ronde()) < 3
+        with pytest.raises(TimeoutError), db.startup_lock(timeout=0.3):  # buiten de loop: expliciet
+            pass
+        assert not _klaar_binnen(1, lambda: db.startup_lock().__enter__())  # buiten de loop: wacht
+    finally:
+        houder.kill()
+        houder.wait()
+        db.close()
