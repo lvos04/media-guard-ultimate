@@ -193,6 +193,15 @@ export const nl = {
   "av1.queue.errorCount": "{count}×",
   "av1.queue.lastSeen": "laatst {when}",
   "av1.queue.laneMoved": "{count} jobs verplaatst naar {lane}",
+  "av1.queue.laneNotWaiting": "{count} niet verplaatst naar {lane}: alleen een wachtende job kan van baan wisselen. Gebruik 'Opnieuw plannen' voor mislukte of afgekeurde jobs.",
+  "av1.queue.laneFailed": "{count} niet verplaatst naar {lane}: {message}",
+  "av1.queue.replan": "Opnieuw plannen",
+  "av1.queue.replanned": "{count} van {total} jobs opnieuw gepland (route en commando volgens de huidige instellingen; originelen blijven staan)",
+  "av1.queue.replanSkipped": "{count} jobs niet opnieuw gepland, bijvoorbeeld #{id}: {reason}",
+  "av1.queue.rejectedTitle": "Afgekeurd op kwaliteit",
+  "av1.queue.rejectedSub": "Plan alle op kwaliteit afgekeurde jobs in één keer opnieuw, met de huidige route-instellingen of naar de GPU. De originelen worden niet aangeraakt.",
+  "av1.queue.replanAll": "Alle afgekeurde opnieuw plannen",
+  "av1.queue.replanAllGpu": "Alle afgekeurde naar GPU",
   "av1.queue.abortedMany": "{count} jobs afgebroken",
 
   // job-detail

@@ -113,8 +113,42 @@ function QueuePage() {
       setPending(null);
     }
   };
-  const moveTo = (target: Lane) => bulk(`lane-${target}`, (j) => (j.status === "wacht" ? mutation(`/jobs/${j.id}`, "PATCH", { baan: target }) : null),
-    t("av1.queue.laneMoved", { count: "{count}", lane: target.toUpperCase() }));
+  // Alleen een wachtende job kan van baan wisselen; de engine bepaalt dan route, encoder en
+  // commando opnieuw (gebruikersrapport 1.3.5, bug 2). De rest krijgt een duidelijke melding.
+  const moveTo = async (target: Lane) => {
+    setPending(`lane-${target}`);
+    try {
+      const waiting = chosen.filter((j) => j.status === "wacht");
+      const results = await Promise.allSettled(waiting.map((j) => mutation(`/jobs/${j.id}`, "PATCH", { baan: target })));
+      const failed = results.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+      const moved = results.length - failed.length;
+      const notWaiting = chosen.length - waiting.length;
+      const lane = target.toUpperCase();
+      if (moved) toast.push("success", t("av1.queue.laneMoved", { count: moved, lane }));
+      if (notWaiting) toast.push("info", t("av1.queue.laneNotWaiting", { count: notWaiting, lane }));
+      if (failed.length) toast.push("danger", t("av1.queue.laneFailed", { count: failed.length, lane, message: errorText(failed[0].reason) }));
+      setSelected(new Set());
+      await jobs.reload();
+    } finally {
+      setPending(null);
+    }
+  };
+  // Opnieuw plannen (bug 3): route, encoder en commando volgen de huidige instellingen; de
+  // originelen blijven staan. Geselecteerde jobs, of alle op kwaliteit afgekeurde jobs.
+  const replan = async (key: string, body: { ids?: number[]; alle_afgekeurd?: boolean; baan?: Lane }) => {
+    setPending(key);
+    try {
+      const res = await mutation<{ totaal: number; gepland: unknown[]; overgeslagen: Array<{ id: number; reden: string }> }>("/jobs/opnieuw-plannen", "POST", body);
+      toast.push(res.gepland.length ? "success" : "info", t("av1.queue.replanned", { count: res.gepland.length, total: res.totaal }));
+      if (res.overgeslagen.length) toast.push("info", t("av1.queue.replanSkipped", { count: res.overgeslagen.length, id: res.overgeslagen[0].id, reason: res.overgeslagen[0].reden }));
+      setSelected(new Set());
+      await jobs.reload();
+    } catch (e) {
+      toast.push("danger", t("av1.failed", { message: errorText(e) }));
+    } finally {
+      setPending(null);
+    }
+  };
 
   const statusOptions = STATUSES.map((s) => ({
     value: s,
@@ -135,6 +169,14 @@ function QueuePage() {
         </select>
         <span className="t-3" style={{ fontSize: 14 }}>{t("av1.queue.count", { count: num(total) })}</span>
       </div>
+
+      {status === "mislukt" && can("operator") ? (
+        <Card title={t("av1.queue.rejectedTitle")} sub={t("av1.queue.rejectedSub")}
+          actions={<span className="row wrap" style={{ gap: 8 }}>
+            <Button size="sm" icon={RotateCcw} pending={pending === "replan-all"} onClick={() => void replan("replan-all", { alle_afgekeurd: true })}>{t("av1.queue.replanAll")}</Button>
+            <Button size="sm" icon={MonitorPlay} pending={pending === "replan-all-gpu"} onClick={() => void replan("replan-all-gpu", { alle_afgekeurd: true, baan: "gpu" })}>{t("av1.queue.replanAllGpu")}</Button>
+          </span>} />
+      ) : null}
 
       {status === "mislukt" && errors.data?.groepen.length ? (
         <Card title={t("av1.queue.errorGroups")} sub={t("av1.queue.errorGroupsSub")} flush>
@@ -161,6 +203,7 @@ function QueuePage() {
             {chosen.some((j) => j.status === "mislukt" || j.status === "afgebroken") ? (
               <Button size="sm" icon={RotateCcw} pending={pending === "retry"} onClick={() => void bulk("retry", (j) => (j.status === "mislukt" || j.status === "afgebroken" ? mutation(`/jobs/${j.id}/opnieuw`, "POST") : null), t("av1.job.retried"))}>{t("av1.job.retry")}</Button>
             ) : null}
+            <Button size="sm" icon={RotateCcw} pending={pending === "replan"} onClick={() => void replan("replan", { ids: chosen.map((j) => j.id) })}>{t("av1.queue.replan")}</Button>
             <Button size="sm" variant="danger" icon={Ban} onClick={() => setAbortMany(true)}>{t("av1.queue.abortSelected")}</Button>
           </div>
         ) : null}

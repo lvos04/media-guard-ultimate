@@ -210,9 +210,27 @@ class DecisionOverride(StrictModel):
 
 
 class JobPatch(StrictModel):
-    # Geen 'baan': de encoder staat in het besluit; alleen de baan wisselen zou een
-    # SVT-job op de GPU-baan (of QSV op de CPU-baan) laten draaien.
     prioriteit: int | None = Field(default=None, ge=-1000, le=1000)
+    # "Naar GPU/CPU" op de wachtrijpagina (gebruikersrapport 1.3.5, bug 2). Nooit alleen de
+    # kolom: route, encoder en commando worden opnieuw bepaald (zie mediaguard.service.replan).
+    baan: Literal["gpu", "cpu"] | None = None
+
+
+class ReplanRequest(StrictModel):
+    """Opnieuw plannen (gebruikersrapport 1.3.5, bug 3): geselecteerde jobs of alle op
+    kwaliteit afgekeurde jobs, met de huidige route-instellingen of naar een gekozen baan."""
+
+    ids: list[int] | None = Field(default=None, max_length=5000)
+    alle_afgekeurd: bool = False
+    baan: Literal["gpu", "cpu"] | None = None
+
+
+def _replan_view(replanned: dict[str, Any] | None) -> dict[str, Any]:
+    if replanned is None:
+        return {}
+    decision = replanned["decision"]
+    return {"baan": decision.baan, "encoder": decision.encoder,
+            "oude_encoder": replanned["old_encoder"], "reden": decision.reden}
 
 
 MAX_WORKERS_PER_LANE = 8
@@ -1985,8 +2003,12 @@ def create_api_router() -> APIRouter:
             database.execute("UPDATE job SET afbreken_gevraagd=1 WHERE id=?", (job_id,))
         return {"id": job_id, "afbreken_gevraagd": True}
 
-    @router.post("/jobs/{job_id}/opnieuw")
-    async def retry_job(job_id: int, request: Request) -> dict[str, Any]:
+    async def requeue(request: Request, job_id: int, lane: str | None = None,
+                      caps: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Opnieuw proberen = opnieuw plannen: route, encoder en commando volgen de huidige
+        instellingen (gebruikersrapport 1.3.5, bug 3), niet het oude besluit."""
+        from app.mediaguard import service as mg_service
+
         database = _database(request)
         row = _get_row(database, "job", job_id)
         if _mediaguard_decides(request) and row["mg_bron"] != "mediaguard":
@@ -2002,7 +2024,20 @@ def create_api_router() -> APIRouter:
         if decision is None or decision["actie"] not in {"hercoderen", "opschonen"}:
             # Een bij het plannen overgeslagen job heeft geen uitvoerbaar besluit.
             raise HTTPException(409, "Dit besluit is geen encodejob en kan niet opnieuw")
-        if int(row["zelfde_fout_pogingen"] or 0) >= 3:
+        replanned = None
+        if row["mg_bron"] == "mediaguard" and row["mg_policy"]:
+            if caps is None:
+                caps = await cast(CapabilityService, request.app.state.capabilities).detect()
+            try:
+                replanned = await asyncio.to_thread(
+                    mg_service.replan, database, _settings(request), caps, job_id, lane=lane)
+            except mg_service.BridgeError as exc:
+                raise HTTPException(exc.status_code, str(exc)) from exc
+        elif lane is not None:
+            raise HTTPException(409, "Alleen jobs die MediaGuard stuurde kunnen naar een "
+                                     "andere baan")
+        if int(row["zelfde_fout_pogingen"] or 0) >= 3 and not (
+                replanned and replanned["encoder_changed"]):
             raise HTTPException(
                 409,
                 "Deze job faalde drie keer identiek; wijzig eerst bron, profiel of oorzaak",
@@ -2026,22 +2061,80 @@ def create_api_router() -> APIRouter:
             int(row["proces_pid"]) if row["proces_pid"] is not None else None
         ):
             raise HTTPException(409, "Deze job heeft nog een actief mediaproces")
-        hervat = row["foutsoort"] == "Hervatfout" or heeft_tussenresultaat(
-            _settings(request).cache_root / str(job_id), row["percent"])
+        # Ander commando (andere encoder): een tussenresultaat past daar niet bij.
+        hervat = not (replanned and replanned["encoder_changed"]) and (
+            row["foutsoort"] == "Hervatfout" or heeft_tussenresultaat(
+                _settings(request).cache_root / str(job_id), row["percent"]))
         if not hervat:
             try:
                 await asyncio.to_thread(remove_job_temporary_output, _settings(request), job_id)
             except QueueRecoveryError as exc:
                 raise HTTPException(409, str(exc)) from exc
+        if replanned is not None and not mg_service.apply_replan(database, replanned):
+            raise HTTPException(409, "De job is intussen van status veranderd")
         database.execute(
             """
             UPDATE job SET status='wacht',fout=NULL,foutsoort=NULL,afbreken_gevraagd=0,
                            percent=?,proces_pid=NULL,worker_id=NULL,klaar_op=NULL,
-                           cache_reservering=0 WHERE id=?
+                           cache_reservering=0,
+                           zelfde_fout_pogingen=CASE WHEN ? THEN 0 ELSE zelfde_fout_pogingen END
+            WHERE id=?
             """,
-            (row["percent"] if hervat else 0, job_id),
+            (row["percent"] if hervat else 0,
+             int(bool(replanned and replanned["encoder_changed"])), job_id),
         )
-        return {"id": job_id, "status": "wacht"}
+        return {"id": job_id, "status": "wacht",
+                **_replan_view(replanned)}
+
+    @router.post("/jobs/{job_id}/opnieuw")
+    async def retry_job(job_id: int, request: Request) -> dict[str, Any]:
+        return await requeue(request, job_id)
+
+    @router.post("/jobs/opnieuw-plannen")
+    async def replan_jobs(body: ReplanRequest, request: Request) -> dict[str, Any]:
+        """Geselecteerde of alle afgekeurde jobs opnieuw plannen; wachtende jobs krijgen
+        alleen een nieuwe route, afgeronde/mislukte jobs gaan terug in de wachtrij. Een job
+        die niet kan, staat met reden in ``overgeslagen``; de rest gaat gewoon door."""
+        from app.mediaguard import service as mg_service
+
+        database = _database(request)
+        if body.alle_afgekeurd:
+            ids = await asyncio.to_thread(mg_service.rejected_job_ids, database)
+        elif body.ids:
+            ids = sorted(set(body.ids))
+        else:
+            raise HTTPException(422, "Kies jobs (ids) of alle_afgekeurd")
+        caps = await cast(CapabilityService, request.app.state.capabilities).detect()
+        planned: list[dict[str, Any]] = []
+        skipped: list[dict[str, Any]] = []
+        for job_id in ids:
+            try:
+                status_row = database.fetch_one("SELECT status FROM job WHERE id=?", (job_id,))
+                if status_row is not None and status_row["status"] == "wacht":
+                    planned.append(await move_waiting(request, job_id, body.baan, caps))
+                else:
+                    planned.append(await requeue(request, job_id, body.baan, caps))
+            except HTTPException as exc:
+                skipped.append({"id": job_id, "reden": str(exc.detail)})
+        return {"totaal": len(ids), "gepland": planned, "overgeslagen": skipped}
+
+    async def move_waiting(request: Request, job_id: int, lane: str | None,
+                           caps: dict[str, Any] | None = None) -> dict[str, Any]:
+        from app.mediaguard import service as mg_service
+
+        database = _database(request)
+        if caps is None:
+            caps = await cast(CapabilityService, request.app.state.capabilities).detect()
+        try:
+            replanned = await asyncio.to_thread(
+                mg_service.replan, database, _settings(request), caps, job_id, lane=lane)
+        except mg_service.BridgeError as exc:
+            raise HTTPException(exc.status_code, str(exc)) from exc
+        if replanned["status"] != "wacht":
+            raise HTTPException(409, "Alleen een wachtende job kan naar een andere baan")
+        if not mg_service.apply_replan(database, replanned):
+            raise HTTPException(409, "De job is intussen gestart; verplaatsen kan niet meer")
+        return {"id": job_id, "status": "wacht", **_replan_view(replanned)}
 
     @router.patch("/jobs/{job_id}")
     async def update_job(job_id: int, body: JobPatch, request: Request) -> dict[str, Any]:
@@ -2050,6 +2143,9 @@ def create_api_router() -> APIRouter:
         if row["status"] != "wacht":
             raise HTTPException(409, "Alleen een wachtende job kan worden gewijzigd")
         values = body.model_dump(exclude_none=True)
+        lane = values.pop("baan", None)
+        if lane is not None and lane != row["baan"]:
+            await move_waiting(request, job_id, lane)
         if values:
             assignments = ",".join(f"{key}=?" for key in values)
             database.execute(f"UPDATE job SET {assignments} WHERE id=?", (*values.values(), job_id))
