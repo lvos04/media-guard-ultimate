@@ -7,6 +7,13 @@
   lookahead controleert een corruptiepoort het aantal beelden en een volledige decode; bij afkeuring
   draait dezelfde job opnieuw als VBR zonder lookahead. Het origineel blijft staan. NIET GEVALIDEERD
   op de A310.
+- Nieuw: **Continu optimaliseren** (Optimalisatie, standaard uit). MediaGuard maakt zelf steeds
+  een nieuw plan en voert het uit. Voor die plannen gelden de downloadgrenzen niet, wel vaste
+  grenzen: hooguit 6 zoekopdrachten per minuut, 10 lopende downloads, en de schijfreserve op
+  de bibliotheekschijf met de lopende downloads meegeteld. Noodstop en de vrijgave van de
+  bibliotheek blijven gelden; er loopt nooit meer dan één plan (`/run` geeft 409). Handmatige
+  plannen houden hun quota. Uitzetten stopt een lopend continu plan niet. Oude continue plannen
+  worden opgeruimd; zoekopdrachten en encodes blijven bewaard.
 
 Terugzetten naar 1.3.6:
 - Een GPU-job die met lookahead (AEnc) liep en onderbroken is, krijgt na terugzetten naar 1.3.6
