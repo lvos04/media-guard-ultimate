@@ -5,7 +5,7 @@ import Link from "next/link";
 import { useState } from "react";
 
 import { DangerDialog, DistributionBar } from "@/components/mg/domain";
-import { Button, Card, InlineState, StatusChip } from "@/components/mg/primitives";
+import { Button, Card, InlineState, StatusChip, Switch } from "@/components/mg/primitives";
 import { ResourceView, StateView } from "@/components/mg/states";
 import { useAction } from "@/lib/api/actions";
 import type { OptimizationPlan } from "@/lib/api/contracts";
@@ -51,6 +51,7 @@ export function LibraryOptimize({ params }: { params: URLSearchParams }) {
   const dryRun = async () => { await run("dry", "post", "/optimization/dry-run", { filters }, t("overview.dryRunDone")); void plan.reload(); void plans.reload(); };
   return (
     <div className="stack">
+      <ContinuousCard onChange={() => { void plan.reload(); void plans.reload(); }} />
       <Card title={t("migration.optimizeTitle")} icon={FlaskConical} actions={<><StatusChip tone="accent">{t("migration.simulationOnly")}</StatusChip><Button size="sm" icon={FlaskConical} disabled={!can("operator")} pending={pending === "dry"} onClick={() => void dryRun()}>{scoped ? t("migration.dryRunScoped") : t("migration.dryRunAll")}</Button></>}
         footer={p ? <><span>{t("migration.planMeta", { id: p.id, status: disp?.status_nl ?? planStatus(p.status, locale), at: dateTime(p.created_at) })}</span><span className="row">
           {p.status === "running" ? <Button size="sm" pending={pending === "pause"} onClick={() => void run("pause", "post", `/optimization/plans/${p.id}/pause`, {}, t("toast.saved")).then(() => plan.reload())}>{t("action.pause")}</Button> : null}
@@ -109,6 +110,42 @@ export function LibraryOptimize({ params }: { params: URLSearchParams }) {
         ) : null}
       </DangerDialog>
     </div>
+  );
+}
+
+interface ContinuousStatus { enabled: boolean; next_at: string | null; plan_status: string | null }
+
+/** Continu optimaliseren (core optimization/continuous.py): schakelaar + volgende ronde. */
+function ContinuousCard({ onChange }: { onChange: () => void }) {
+  const { t, dateTime } = useI18n();
+  const { can } = useSession();
+  const { run, pending } = useAction();
+  const st = useResource<ContinuousStatus>("/optimization/continuous");
+  useCoreEvents("optimization", () => void st.reload());
+  const toggle = async (value: boolean) => {
+    const ok = await run("cont", "patch", "/settings/scoped",
+      { changes: [{ scope_type: "global", scope_id: "", key: "optimization.continuous", value }], reason: "UI: continu optimaliseren" }, t("opt.continuous.saved"));
+    if (ok !== undefined) { void st.reload(); onChange(); }
+  };
+  return (
+    <Card title={t("opt.continuous.toggle")} icon={Zap} flush>
+      <ResourceView resource={st} endpoint="GET /api/v1/optimization/continuous" compact>
+        {(c) => (
+          <div className="list">
+            <div className="list-row list-row--wrap" data-testid="opt-continuous">
+              <div className="list-main">
+                <label className="list-title" htmlFor="opt-continuous">{t("opt.continuous.toggle")}</label>
+                <div className="list-sub" style={{ whiteSpace: "normal" }}>{t("opt.continuous.help")}</div>
+                {c.enabled ? <div className="list-sub" role="status" data-testid="opt-continuous-next">
+                  {c.plan_status && c.next_at ? t("opt.continuous.latest", { when: dateTime(c.next_at) }) : c.next_at ? t("opt.continuous.next", { when: dateTime(c.next_at) }) : t("opt.continuous.soon")}
+                </div> : null}
+              </div>
+              <Switch id="opt-continuous" checked={c.enabled} label={t("opt.continuous.toggle")} disabled={!can("operator") || pending === "cont"} onChange={(v) => void toggle(v)} />
+            </div>
+          </div>
+        )}
+      </ResourceView>
+    </Card>
   );
 }
 

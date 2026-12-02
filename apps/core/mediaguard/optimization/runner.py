@@ -1,7 +1,10 @@
 """Uitvoering van een bevestigd optimalisatieplan, in batches en binnen limieten.
 
 Respecteert: noodstop, tijdvenster, max actieve downloads, max GB/dag, zoekquota per
-uur, max gelijktijdige encodes (CPU/GPU) en stagingreserve. Bestaande goede media blijft
+uur, max gelijktijdige encodes (CPU/GPU) en stagingreserve. In de continue modus
+(``optimization.continuous``) vervallen de quota (tijdvenster, actieve downloads, GB/dag,
+zoekopdrachten/uur, akkoord voor downloaden); noodstop, stagingreserve (ook voor
+downloads), encoderbanen en de poorten van de encode blijven. Bestaande goede media blijft
 bruikbaar: zoeken vervangt pas na import, AV1 pas na verificatie + recovery-commit.
 """
 
@@ -22,6 +25,8 @@ if TYPE_CHECKING:
 
 LOGGER = logging.getLogger(__name__)
 GB = 1024**3
+# continue modus: hetzelfde item niet elke ronde opnieuw laten zoeken (dubbele grabs)
+SEARCH_COOLDOWN_HOURS = 24
 
 
 def _since(hours: float) -> str:
@@ -151,13 +156,21 @@ def waiting_nl(code: str, ctx: AppContext | None = None) -> str:
     return text
 
 
+def _recent_searches(ctx: AppContext) -> set[tuple[Any, Any, Any]]:
+    """Items waarvoor (in welk plan dan ook) kort geleden een zoekopdracht ging."""
+    return {(r["instance_id"], r["media_kind"], r["provider_id"]) for r in ctx.db.fetch_all(
+        "SELECT instance_id, media_kind, provider_id FROM optimization_items WHERE "
+        "status='search_sent' AND started_at>=?", (_since(SEARCH_COOLDOWN_HOURS),))}
+
+
 async def run_batch(ctx: AppContext, plan_id: int) -> dict[str, Any]:
     plan = ctx.db.fetch_one("SELECT status FROM optimization_plans WHERE id=?", (plan_id,))
     if plan is None or plan["status"] != "running":
         return {"stopped": True, "reason": f"plan status {plan['status'] if plan else '?'}"}
     if ctx.emergency_stopped():
         return {"waiting": "noodstop actief", "processed": 0}
-    if not in_window(ctx):
+    continuous = bool(ctx.config.value("optimization.continuous"))
+    if not continuous and not in_window(ctx):
         return {"waiting": "buiten tijdvenster", "processed": 0}
     batch = int(ctx.config.value("optimization.batch_size"))
     # Rapport 8 / A7: AV1-items en zoek/download-items apart ophalen. Voorheen kwamen de eerste
@@ -174,8 +187,10 @@ async def run_batch(ctx: AppContext, plan_id: int) -> dict[str, Any]:
         "SELECT * FROM optimization_items WHERE plan_id=? AND status='planned' "
         "AND action<>'av1' ORDER BY priority, id LIMIT ?", (plan_id, batch))
     state = limits_state(ctx)
-    if any(r["action"] in SEARCH_ACTIONS for r in rows):
+    searching = any(r["action"] in SEARCH_ACTIONS for r in rows)
+    if searching and not continuous:
         state["active_downloads"] = await live_active_downloads(ctx)
+    recent = _recent_searches(ctx) if searching and continuous else set()
     from mediaguard.encoding import lanes
 
     # per baan (CPU en GPU apart): CPU-werk kan de GPU niet meer uithongeren
@@ -188,7 +203,25 @@ async def run_batch(ctx: AppContext, plan_id: int) -> dict[str, Any]:
         action = item["action"]
         result: dict[str, Any] = {}
         status = item["status"]
-        if action in SEARCH_ACTIONS:
+        if action in SEARCH_ACTIONS and continuous:
+            key = (item["instance_id"], item["media_kind"], item["provider_id"])
+            if key in recent:
+                status = "search_recent"
+                result["reason"] = (f"In de afgelopen {SEARCH_COOLDOWN_HOURS} uur al gezocht; "
+                                    "een volgende ronde zoekt opnieuw als het nog nodig is")
+            elif state["staging_free_bytes"] < reserve + int(item["est_bytes"] or 0):
+                # zonder GB-per-dag-grens houdt alleen de schijfreserve de schijf vrij
+                deferred.append("onvoldoende stagingruimte (incl. reserve)")
+                continue
+            else:
+                try:
+                    result["command"] = await _search(ctx, item, context)
+                    status = "search_sent"
+                    recent.add(key)
+                    state["staging_free_bytes"] -= int(item["est_bytes"] or 0)
+                except Exception as exc:  # noqa: BLE001 - per item vastleggen
+                    status, result["error"] = "failed", f"{type(exc).__name__}: {exc}"
+        elif action in SEARCH_ACTIONS:
             from mediaguard.optimization.planner import downloads_confirmed
 
             if not downloads_confirmed(ctx, plan_id):

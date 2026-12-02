@@ -120,21 +120,28 @@ def run(body: RunBody, principal: Principal = Depends(require_operator),
         raise HTTPException(409, "Dry-run is verlopen; maak een nieuwe dry-run")
     if ctx.emergency_stopped():
         raise HTTPException(409, "Noodstop actief")
-    job_id = jobs.enqueue(ctx.db, "optimize.run", {"plan_id": body.plan_id},
-                          target_type="optimization_plan", target_id=body.plan_id,
-                          idempotency_key=f"optimize.run:{body.plan_id}:{utcnow()}",
-                          max_attempts=100000, created_by=principal.actor)
+    job_id = start_plan(ctx, plan, principal.actor)
+    return {"plan_id": body.plan_id, "job_id": job_id, "status": "running"}
+
+
+def start_plan(ctx: AppContext, plan: dict[str, Any], actor: str) -> int:
+    """Eén startroute voor de knop en de continue modus (geen tweede uitvoerpad)."""
+    plan_id = int(plan["id"])
+    job_id = jobs.enqueue(ctx.db, "optimize.run", {"plan_id": plan_id},
+                          target_type="optimization_plan", target_id=plan_id,
+                          idempotency_key=f"optimize.run:{plan_id}:{utcnow()}",
+                          max_attempts=100000, created_by=actor)
     ctx.db.execute("UPDATE optimization_plans SET status='running', run_job_id=?, "
                    "confirmed_by=?, confirmed_at=?, updated_at=? WHERE id=?",
-                   (job_id, principal.actor, utcnow(), utcnow(), body.plan_id))
-    audit(ctx.db, actor=principal.actor, action="optimization.run",
-          target_type="optimization_plan", target_id=body.plan_id,
+                   (job_id, actor, utcnow(), utcnow(), plan_id))
+    audit(ctx.db, actor=actor, action="optimization.run",
+          target_type="optimization_plan", target_id=plan_id,
           new_value={"summary": plan["summary"], "forecast": plan["forecast"]},
           undo_hint="Pauzeer het plan; vervangingen zijn per item herstelbaar")
     runner_ = ctx.services.get("jobs")
     if runner_ is not None:
         runner_.wake()
-    return {"plan_id": body.plan_id, "job_id": job_id, "status": "running"}
+    return job_id
 
 
 class ConfirmDownloadsBody(BaseModel):
