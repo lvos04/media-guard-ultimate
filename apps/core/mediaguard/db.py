@@ -9,6 +9,7 @@ staan in ``migrations/README.md`` zodat parallel werk niet botst.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hashlib
 import json
@@ -31,6 +32,9 @@ MIGRATIONS_DIR = Path(__file__).parent / "migrations"
 # AIO-supervisor herstart het dan niet, ook als de levenscontrole lang niet antwoordt.
 MIGRATION_MARKER_GLOB = "migratie-bezig-*.json"
 MIGRATION_LOCK_WAIT_S = 6 * 3600  # een ander proces migreert: zo lang geduld
+# Op de event loop nooit langer wachten (1.3.6, duurtest): de poolmeting van de bewaking nam
+# het startslot op de loop terwijl het nachtonderhoud het vasthield; core gaf dan geen health.
+LOOP_LOCK_WAIT_S = 5.0
 MIGRATION_FAILED_FILE = "migratie-mislukt.json"  # laatste mislukte migratie (met de fout)
 ANALYSIS_LIMIT = 1000
 # De volledige schemacontrole opent de kern- en encoderdatabases opnieuw. Per query (1.3.0 t/m
@@ -129,6 +133,14 @@ def check_schema_versions(path: Path, *, connection: sqlite3.Connection | None =
         raise schema.SchemaTooNew()
 
 
+def _on_event_loop() -> bool:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
+
 class Database:
     def __init__(self, path: Path, *, synchronous: str = "NORMAL",
                  offline_guard: bool = False) -> None:
@@ -196,6 +208,8 @@ class Database:
             # Deze draad houdt al het SQLite-schrijfslot. Het mapslot nu nog nemen keert de
             # volgorde om (een andere houder wacht op SQLite, deze draad op hem).
             return contextlib.nullcontext()
+        if timeout is None and _on_event_loop():
+            timeout = LOOP_LOCK_WAIT_S  # deze ronde mislukt (TimeoutError), de loop draait door
         return schema.startup_locks(
             self.path.parent, schema.encoder_dir(self.path.parent), blocking=blocking,
             shared=shared, timeout=timeout,
