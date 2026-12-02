@@ -242,9 +242,10 @@ async def run_batch(ctx: AppContext, plan_id: int) -> dict[str, Any]:
     if searching and not continuous:
         state["active_downloads"] = await live_active_downloads(ctx)
     recent = _recent_searches(ctx) if searching and continuous else set()
+    # continu: zelfde poort als de AV1-autopilot, voor zoeken én encoderen
+    write_ok = not continuous or bool(ctx.config.value("library.write_enabled"))
     if searching and continuous:
         pending = pending_downloads(ctx)
-        write_ok = bool(ctx.config.value("library.write_enabled"))
         minute = ctx.db.fetch_one(
             "SELECT COUNT(*) AS n FROM optimization_items WHERE status='search_sent' AND "
             "started_at>=?", (_since(1 / 60),))
@@ -317,6 +318,9 @@ async def run_batch(ctx: AppContext, plan_id: int) -> dict[str, Any]:
             except Exception as exc:  # noqa: BLE001 - per item vastleggen
                 status, result["error"] = "failed", f"{type(exc).__name__}: {exc}"
         elif action == "av1":
+            if not write_ok:
+                deferred.append("bibliotheek nog vergrendeld")
+                continue
             if not budget.has_room() or budget.refusals() >= lanes.MAX_LANE_FULL_PER_ROUND:
                 deferred.append("max gelijktijdige encodes bereikt")
                 continue

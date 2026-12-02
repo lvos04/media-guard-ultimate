@@ -34,7 +34,7 @@ async def _run(jc: jobs.JobContext) -> dict[str, Any]:
     if result.get("remaining"):
         if result.get("waiting"):
             # het zoektempo is per minuut: niet 10 minuten wachten (anders 6 per 10 min)
-            delay = 60 if result["waiting"] == "zoektempo (continu)" else 600
+            delay = 60 if "zoektempo (continu)" in (result.get("deferred") or []) else 600
             raise jobs.Waiting(runner.waiting_nl(str(result["waiting"]), jc.app), delay)
         raise jobs.RetryLater("volgende batch", 5)
     return result
@@ -144,11 +144,18 @@ def start_plan(ctx: AppContext, plan: dict[str, Any], actor: str) -> int:
         (actor, utcnow(), utcnow(), plan_id, plan_id))
     if not claimed:
         raise PlanBusy("Er loopt al een optimalisatieplan; pauzeer of stop dat eerst")
-    job_id = jobs.enqueue(ctx.db, "optimize.run", {"plan_id": plan_id},
-                          target_type="optimization_plan", target_id=plan_id,
-                          idempotency_key=f"optimize.run:{plan_id}:{utcnow()}",
-                          max_attempts=100000, created_by=actor)
-    ctx.db.execute("UPDATE optimization_plans SET run_job_id=? WHERE id=?", (job_id, plan_id))
+    try:
+        job_id = jobs.enqueue(ctx.db, "optimize.run", {"plan_id": plan_id},
+                              target_type="optimization_plan", target_id=plan_id,
+                              idempotency_key=f"optimize.run:{plan_id}:{utcnow()}",
+                              max_attempts=100000, created_by=actor)
+        ctx.db.execute("UPDATE optimization_plans SET run_job_id=? WHERE id=?",
+                       (job_id, plan_id))
+    except Exception:  # geen plan op 'running' zonder job: claim terugdraaien
+        ctx.db.execute("UPDATE optimization_plans SET status='dry_run', confirmed_by=NULL, "
+                       "confirmed_at=NULL, updated_at=? WHERE id=? AND status='running'",
+                       (utcnow(), plan_id))
+        raise
     audit(ctx.db, actor=actor, action="optimization.run",
           target_type="optimization_plan", target_id=plan_id,
           new_value={"summary": plan["summary"], "forecast": plan["forecast"]},

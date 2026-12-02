@@ -108,7 +108,9 @@ def round_once(ctx: AppContext, now: datetime | None = None) -> dict[str, Any]:
     st: dict[str, Any] = ctx.state_get(STATE, {}) or {}
     active = [dict(r) for r in ctx.db.fetch_all(
         "SELECT * FROM optimization_plans WHERE status IN ('running','paused') ORDER BY id")]
-    keep = [p for p in active if p["status"] == "paused" or planner.plan_valid(ctx, p)]
+    # een handmatig plan laat de lus altijd met rust; alleen een eigen plan mag verlopen
+    keep = [p for p in active if p["status"] == "paused" or p["created_by"] != ACTOR
+            or planner.plan_valid(ctx, p)]
     if keep:  # geen dubbel plan; een gepauzeerd plan is een keuze van de gebruiker
         return {"waiting": "plan loopt", "plan_id": int(keep[-1]["id"])}
     for p in active:  # verlopen: vervangen, zodat nieuwe items erbij komen

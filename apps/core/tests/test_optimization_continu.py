@@ -417,3 +417,56 @@ async def test_lock_tijdens_grote_ronde(client, ctx, opt, tmp_path):
         await asyncio.sleep(0.005)
     assert (await task)["started"]
     assert worst < 2.0, f"schrijfactie op de loop wachtte {worst:.3f} s"
+
+
+async def test_write_enabled_uit_lopend_continu_plan_encodeert_niet(client, ctx, opt):
+    # review R2-A: zelfde poort als de autopilot, ook vóór de encoder
+    _aan(ctx)
+    plan_id = continuous.round_once(ctx)["plan_id"]
+    ctx.config.set("global", "", "library.write_enabled", False, "t")
+    r = await runner.run_batch(ctx, plan_id)
+    st = {i["provider_id"]: i["status"] for i in planner.items(ctx, plan_id, limit=1000)}
+    assert "encode_submitted" not in st.values(), st
+    assert ctx.db.fetch_one("SELECT COUNT(*) AS n FROM encoding_jobs")["n"] == 0
+    assert "bibliotheek nog vergrendeld" in r["deferred"]
+
+
+def test_lus_laat_handmatig_plan_ongemoeid_na_geldigheid(client, ctx, opt):
+    # review R2-B: alleen eigen (continue) plannen laten verlopen
+    plan = planner.dry_run(ctx, {}, "user:x")
+    opt_api.start_plan(ctx, plan, "user:x")
+    ctx.db.execute("UPDATE optimization_plans SET created_at='2000-01-01T00:00:00+00:00'")
+    _aan(ctx)
+    assert continuous.round_once(ctx) == {"waiting": "plan loopt", "plan_id": plan["id"]}
+    assert [(p["created_by"], p["status"]) for p in _plans(ctx)] == [("user:x", "running")]
+    assert ctx.db.fetch_one("SELECT status FROM jobs WHERE job_type='optimize.run'")["status"] \
+        != "cancelled"
+
+
+def test_fout_tussen_claim_en_enqueue_zet_plan_terug(client, ctx, opt, monkeypatch):
+    # review R2-C: geen plan op 'running' zonder job
+    plan = planner.dry_run(ctx, {}, "user:x")
+
+    def boom(*a, **k):  # type: ignore[no-untyped-def]
+        raise RuntimeError("crash")
+
+    monkeypatch.setattr(jobs, "enqueue", boom)
+    with pytest.raises(RuntimeError):
+        opt_api.start_plan(ctx, plan, "user:x")
+    assert _plans(ctx)[0]["status"] == "dry_run"
+    monkeypatch.undo()
+    assert opt_api.start_plan(ctx, plan, "user:x")  # daarna gewoon te starten
+
+
+async def test_zoektempo_wacht_een_minuut_ook_naast_andere_wachtreden(ctx, monkeypatch):
+    # review R2-D: alfabetisch wint 'max gelijktijdige encodes', toch 60 s
+    async def batch(_c, _p):  # type: ignore[no-untyped-def]
+        deferred = ["max gelijktijdige encodes bereikt", "zoektempo (continu)"]
+        return {"processed": 0, "remaining": 3, "waiting": deferred[0], "deferred": deferred}
+
+    monkeypatch.setattr(runner, "run_batch", batch)
+    job_id = jobs.enqueue(ctx.db, "optimize.run", {"plan_id": 1})
+    jc = jobs.JobContext(job_id, "optimize.run", {"plan_id": 1}, None, None, ctx)
+    with pytest.raises(jobs.Waiting) as exc:
+        await opt_api._run(jc)
+    assert exc.value.delay_seconds == 60
