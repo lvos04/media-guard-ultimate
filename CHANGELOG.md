@@ -1,5 +1,55 @@
 # Changelog
 
+## 1.3.6 (hotfix)
+
+Voor wie van 1.2.2 of 1.3.5 komt. Het schema is gelijk aan dat van 1.3.5 (en 1.3.3); de VMAF-fix
+uit 1.3.5 blijft behouden. Wijzigingen sinds 1.3.5:
+- **Opstartslot (bug 1):** de core en de recovery blijven niet meer hangen. Het slot geldt alleen
+  bij migraties tijdens het opstarten en komt vanzelf vrij bij een harde stop. Wachten is begrensd
+  (op de event loop hooguit 5 s) en het log noemt de houder; de watchdog maakt een stackdump. In de
+  encoder geldt hetzelfde: tijdens onderhoud antwoordt hij met een 503 en „probeer zo opnieuw” in
+  plaats van te hangen.
+- **Naar GPU, Naar CPU en Opnieuw proberen (bug 2 en 3):** Naar GPU en Naar CPU werken, ook voor
+  afgekeurde, mislukte en afgebroken jobs. Opnieuw proberen bepaalt de route en het commando
+  opnieuw met de huidige afstelling. Nieuw zijn de knoppen **Opnieuw plannen**, **Alle afgekeurde
+  opnieuw plannen** en **Alle afgekeurde naar GPU**. De bron wordt niet aangeraakt.
+- **Geen dubbele sonarr-anime (bug 4):** de poort en het proces worden eerst gecontroleerd.
+- **/health/summary (bug 5)** komt uit een cache; de pre-import-hook geeft bij traagheid „uitstel”
+  in plaats van een 503.
+- **Noodstop (bug 6):** de PUT gaat alleen nog bij een wijziging, met een vangnet elke 10 minuten.
+- **GPU-plekkenmeting (bug 7):** de meting gebruikt de echte GPU-encode (dezelfde opbouw als een
+  echte job, naar een eigen bestand per proces) en controleert returncode en uitvoer. Het aantal
+  plekken gaat alleen omhoog als alle parallelle processen een niet-leeg bestand opleveren; een
+  gedeeltelijk mislukte meting verandert niets. Na de update meet de engine opnieuw; een mislukte
+  meting wordt na 24 uur herhaald.
+- **VMAF-ondergrens:** er is één keuring, `vmaf_minimum` (standaard 93). `vmaf_doel` (95) stuurt
+  alleen de GPU-bitrate en keurt niets af. Stond de ondergrens via Afstelling of `MG_VMAF_MIN`
+  lager (bijvoorbeeld 80), dan gold die waarde; zo werd een VMAF van 87,6 goedgekeurd. De meldingen
+  noemen nu de geldende ondergrens en waar die vandaan komt („ondergrens 80,0 (ingesteld; standaard
+  93,0)”), en de afstellingpagina toont „nu geldt …”. Een strengere ondergrens (bijvoorbeeld 95)
+  stel je zelf in onder Afstelling.
+- **GPU-kwaliteit:** lookahead wordt in 1.3.6 **niet** ondersteund: de huidige Intel-runtime weigert
+  VBR met lookahead. MediaGuard stuurt hem niet meer mee; de instelling heeft geen effect. Lookahead
+  komt in 1.3.7, met een eigen Intel-runtime. Instelbaar zijn variant B (adaptieve I/B-frames,
+  `gpu_adaptief_ib`), C (vaste GOP, `gpu_gop`, bijvoorbeeld 240) en D (ICQ, `gpu_ratemodus` icq met
+  `gpu_global_quality`; zonder bitrateplafond). VBR blijft de standaard.
+
+Voor de gebruiker:
+- Op kwaliteit afgekeurde AV1-taken (bij een bestaande installatie ongeveer 690 anime-taken) plan je
+  in één keer opnieuw in: open **AV1 Studio → Wachtrij**, kies het filter **Mislukt** en klik in
+  het blok **Afgekeurd op kwaliteit** op **Alle afgekeurde opnieuw plannen** (huidige route) of
+  **Alle afgekeurde naar GPU**. Begin bij twijfel met een selectie en **Opnieuw plannen**, en
+  controleer de nieuwe VMAF in het joblog.
+- Meetplan GPU-kwaliteit op de A310: meet B, C en D elk afzonderlijk (D met global_quality 21, 22
+  en 23) op dezelfde afleveringen tegen de standaard VBR, en noteer per variant het VMAF-gemiddelde,
+  het 5e percentiel (p5) en de uitvoergrootte. Zet na elke variant de knop terug.
+- Zet de AV1-banen pas weer aan als 1.3.6 30 minuten stabiel draait.
+- Het terugvalpunt blijft 1.2.2.
+
+Sim-getest (duurtest met simulators: 6,4 uur, 24 harde kills, geen hang). NIET GEVALIDEERD: echte
+NAS, een echte nachtronde met echte AV1-encodes, Intel Arc/QSV en de gemeten VMAF per GPU-variant.
+Bijwerken: [updatedraaiboek](deploy/truenas/BIJWERKEN.md).
+
 ## 1.3.5 (hotfix)
 
 Versie 1.3.4 is overgeslagen: die is nooit uitgebracht, omdat de rooktest vóór publicatie

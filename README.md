@@ -9,7 +9,7 @@ ondertitels) en je bibliotheek veilig naar AV1 omzet met behoud van HDR10, HDR10
 Dolby Vision. Alles bedien je vanuit de web-UI; je hoeft Sonarr/Radarr zelf niet meer te
 openen.
 
-> **Hotfix 1.3.5.** De kern blijft antwoorden onder belasting, een webhook en zijn analysejob worden samen vastgelegd, de VMAF-meting vergelijkt weer hetzelfde beeld en de eerste start na een update wist niets. Versie 1.3.4 is overgeslagen. Zet de AV1-engine en de CPU-baan pas aan als 1.3.5 30 minuten stabiel draait. Voor een bestaande installatie staan de keuze van de image, opslag en terugweg in [Een bestaande MediaGuard bijwerken](deploy/truenas/BIJWERKEN.md).
+> **Hotfix 1.3.6.** De kern, de recovery en de encoder blijven niet meer hangen op het opstartslot, Naar GPU/CPU en Opnieuw proberen bepalen de route opnieuw, afgekeurde AV1-taken plan je in één keer opnieuw in, en de GPU-plekkenmeting gebruikt de echte encode. Zet de AV1-banen pas aan als 1.3.6 30 minuten stabiel draait. Voor een bestaande installatie staan de keuze van de image, opslag en terugweg in [Een bestaande MediaGuard bijwerken](deploy/truenas/BIJWERKEN.md).
 
 > **Eerdere release 1.2.2** — gebouwd en getest in containers (zie [Testresultaten](#8-testen)) én in zes
 > testrondes op een echte TrueNAS SCALE-installatie met Intel Arc A310, Emby en Sonarr/Radarr
