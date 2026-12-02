@@ -1,19 +1,28 @@
 # Changelog
 
-## 1.3.7 (nog niet uitgebracht)
+## 1.3.7 (hotfix)
 
-- Nieuw: **lookahead bij AV1 op de GPU** (`gpu_lookahead_aenc`, standaard uit), alleen bij VBR. Het
-  encoderimage krijgt een eigen Intel-runtime (vpl-gpu-rt 26.4.3 met AEnc). Na elke encode met
-  lookahead controleert een corruptiepoort het aantal beelden en een volledige decode; bij afkeuring
-  draait dezelfde job opnieuw als VBR zonder lookahead. Het origineel blijft staan. NIET GEVALIDEERD
-  op de A310.
-- Nieuw: **Continu optimaliseren** (Optimalisatie, standaard uit). MediaGuard maakt zelf steeds
-  een nieuw plan en voert het uit. Voor die plannen gelden de downloadgrenzen niet, wel vaste
-  grenzen: hooguit 6 zoekopdrachten per minuut, 10 lopende downloads, en de schijfreserve op
-  de bibliotheekschijf met de lopende downloads meegeteld. Noodstop en de vrijgave van de
-  bibliotheek blijven gelden; er loopt nooit meer dan één plan (`/run` geeft 409). Handmatige
-  plannen houden hun quota. Uitzetten stopt een lopend continu plan niet. Oude continue plannen
-  worden opgeruimd; zoekopdrachten en encodes blijven bewaard.
+Voor wie van 1.2.2 of 1.3.6 komt. Het schema is gelijk aan dat van 1.3.6; er zijn geen nieuwe
+migraties. Beide nieuwe functies staan standaard uit. Wijzigingen sinds 1.3.6:
+- **GPU-lookahead (AEnc), nieuw:** de instelling „GPU-lookahead (AEnc)”, sleutel
+  `gpu_lookahead_aenc`, staat standaard uit en werkt alleen bij VBR. Het image bevat een eigen
+  Intel-runtime (vpl-gpu-rt 26.4.3 met AEnc). Na elke encode met lookahead draait met lage voorrang
+  een corruptiepoort (aantal beelden en een volledige decode). Keurt die af, dan draait dezelfde job
+  één keer opnieuw als VBR zonder lookahead; het origineel blijft staan. Bij een GPU- of opslagfout
+  blijft de hervatvoortgang staan. Lokale meting: 2–11% kleiner bij 0,1–0,4 VMAF minder, met 1,8 tot
+  6,5 keer zoveel encodetijd; bij animatie is de winst 2–5%. Advies: probeer het eerst op een paar
+  titels. Op de A310 NIET GEVALIDEERD.
+- **Continu optimaliseren, nieuw:** de instelling `optimization.continuous` (Optimalisatie) staat
+  standaard uit. MediaGuard maakt dan zelf steeds een nieuw plan en voert het uit, binnen vaste
+  grenzen: de schijfreserve op de schijf waar de downloads landen (de bibliotheekschijf), met de
+  lopende downloads meegeteld; hooguit 10 lopende downloads; hooguit 6 zoekopdrachten per minuut. De
+  noodstop en de vrijgave van de bibliotheek (`library.write_enabled`) blijven gelden, en er loopt
+  nooit meer dan één plan tegelijk (`/run` geeft 409). Wat net bekeken is, gaat niet meteen naar
+  AV1, ook niet in handmatige plannen. Eerder afgekeurd of mislukt AV1-werk volgt de regels van de
+  autopilot (eerder resultaat, pogingen op, wachttijd, overslaanlijst) en komt niet elke ronde terug.
+  De laatste 3 continue plannen blijven bewaard; verstuurde zoekopdrachten en encodes (de voortgang)
+  worden nooit verwijderd. Handmatige plannen houden hun quota. Uitzetten stopt een lopend continu
+  plan niet.
 
 Terugzetten naar 1.3.6:
 - Een GPU-job die met lookahead (AEnc) liep en onderbroken is, krijgt na terugzetten naar 1.3.6
@@ -32,6 +41,17 @@ Terugzetten naar 1.3.6:
   continue plannen en hun zoekhistorie verdwijnen daar; schakel vóór het terugzetten **Continu
   optimaliseren** uit en laat een lopend plan eerst afronden of pauzeer het. Bij terug naar 1.3.7
   gaat de lus vanzelf verder met een nieuw plan.
+
+Bekend en NIET GEVALIDEERD:
+- De VMAF van het proefstuk is onbetrouwbaar bij mp4-bronnen. Dat geldt ook voor 1.3.6; het herstel
+  komt in 1.3.8.
+- NIET GEVALIDEERD: de echte NAS, de A310/Arc, echte Arr, Prowlarr en downloadclients, en een
+  echte nachtronde.
+
+Voor de gebruiker:
+- Laat eerst 1.3.6 stabiel draaien. Werk pas daarna bij naar 1.3.7.
+- Het terugvalpunt is 1.3.6, en anders 1.2.2.
+Bijwerken: [updatedraaiboek](deploy/truenas/BIJWERKEN.md).
 
 ## 1.3.6 (hotfix)
 
