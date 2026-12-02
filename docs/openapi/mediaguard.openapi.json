@@ -20825,6 +20825,29 @@
         ]
       }
     },
+    "/api/v1/optimization/continuous": {
+      "get": {
+        "operationId": "get_status_api_v1_optimization_continuous_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Status Api V1 Optimization Continuous Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Status",
+        "tags": [
+          "optimization"
+        ]
+      }
+    },
     "/api/v1/optimization/dashboard": {
       "get": {
         "operationId": "dashboard_api_v1_optimization_dashboard_get",
