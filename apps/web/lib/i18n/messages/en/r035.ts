@@ -79,6 +79,7 @@ export const en: Record<keyof typeof nl, string> = {
   "tuning.reset": "Undo",
   "tuning.save": "Save",
   "tuning.range": "range {min}–{max}",
+  "tuning.now": "now in effect {value}",
   "tuning.default": "default {value}",
   "tuning.on": "on",
   "tuning.off": "off",

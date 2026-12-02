@@ -1254,16 +1254,17 @@ def quality_rejection(quality: dict[str, Any]) -> str | None:
     if score is None:
         return None
     if quality.get("metric") == "vmaf":
-        limit, slack, label = float(afstelling.get("vmaf_minimum")), 3.0, "VMAF"
+        key, slack, label = "vmaf_minimum", 3.0, "VMAF"
     else:
-        limit, slack, label = float(afstelling.get("ssim_minimum")), 0.02, "SSIM"
+        key, slack, label = "ssim_minimum", 0.02, "SSIM"
+    limit = float(afstelling.get(key))
     if score < limit or (worst is not None and worst < limit - slack):
         def fmt(value: float) -> str:
             return nl_number(value) if label == "VMAF" else f"{value:.3f}".replace(".", ",")
 
         return (f"Kwaliteit te laag: {label} {fmt(float(score))} (slechtste steekproef "
-                f"{fmt(float(worst if worst is not None else score))}) onder "
-                f"{fmt(limit)} — origineel blijft staan")
+                f"{fmt(float(worst if worst is not None else score))}) onder de "
+                f"ondergrens {afstelling.explain(key)} — origineel blijft staan")
     return None
 
 
@@ -1892,15 +1893,20 @@ async def run_job(
         succeeded = prior_result or await encode(arguments)
         if (not succeeded and command_override is None and decision.encoder == "av1_qsv"
                 and "-look_ahead_depth" in arguments):
-            # Lookahead/extbrc (rapport 7 §4.4) kent niet elke driver: zelfde poging zonder,
-            # en voor deze sessie niet meer proberen.
-            commandos.mark_lookahead_broken()
+            # Lookahead/extbrc (rapport 7 §4.4) kent niet elke driver: zelfde poging zonder.
+            # Alleen als het zónder wel lukt, ligt het aan de lookahead en blijft hij voor deze
+            # sessie uit. Voorheen zette elke mislukte GPU-encode (vastloper, bronfout) hem
+            # stil uit, waardoor hij ontbrak terwijl de instelling aan stond (rapport 1.3.5).
             append_job_log(database, job_id, "waarschuwing",
-                           "Vooruitkijken (lookahead) werd door de GPU-driver geweigerd; opnieuw "
-                           "met de gewone instelling (staat voor deze sessie uit).")
+                           "GPU-encode met vooruitkijken (lookahead) mislukte; opnieuw zonder.")
             partial.unlink(missing_ok=True)
             arguments = gpu_command(gpu_state["factor"], lookahead=False)
             succeeded = await encode(arguments)
+            if succeeded:
+                commandos.mark_lookahead_broken()
+                append_job_log(database, job_id, "waarschuwing",
+                               "Zonder lookahead lukte het wel: de GPU-driver weigert hem; "
+                               "lookahead staat uit tot de volgende start van de engine.")
         if (not succeeded and command_override is None and decision.encoder == "av1_qsv"
                 and "-hwaccel" in arguments):
             # Hardwaredecode is op echte hardware niet overal getest: faalt hij, dan
@@ -2123,9 +2129,15 @@ async def run_job(
             label = "VMAF" if quality["metric"] == "vmaf" else "SSIM"
             shown = (nl_number(float(quality["score"])) if label == "VMAF"
                      else f"{float(quality['score']):.3f}".replace(".", ","))
+            from app import afstelling
+
+            floor_key = "vmaf_minimum" if label == "VMAF" else "ssim_minimum"
             append_job_log(database, job_id, "info",
                            f"Kwaliteit gemeten: {label} {shown} "
-                           f"({len(quality.get('samples') or [])} steekproeven)")
+                           f"({len(quality.get('samples') or [])} steekproeven); goedgekeurd "
+                           f"op de ondergrens {afstelling.explain(floor_key)}"
+                           + ("; de doelwaarde stuurt alleen de GPU-bitrate"
+                              if label == "VMAF" else ""))
         if quality_frames["bron"] or quality_frames["resultaat"]:
             database.execute(
                 """

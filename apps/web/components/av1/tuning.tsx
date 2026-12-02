@@ -15,6 +15,8 @@ export interface TuningKnob {
   sleutel: string; soort: "int" | "float" | "bool" | "keuze"; waarde: number | boolean | string; standaard: number | boolean | string;
   keuzes?: { waarde: string; label_nl: string }[];
   minimum: number | null; maximum: number | null; label_nl: string; uitleg_nl: string; vastgezet_door_omgeving?: boolean;
+  /** Herkomst van de geldende waarde: omgeving, ingesteld of standaard. */
+  bron?: "omgeving" | "ingesteld" | "standaard";
 }
 
 /**
@@ -71,6 +73,7 @@ export function TuningSection() {
                 <label htmlFor={`tuning-${k.sleutel}`} style={{ fontWeight: 600, fontSize: 14 }}>{k.label_nl}</label>
                 <div className="t-3" style={{ fontSize: 14, lineHeight: 1.45 }}>{k.uitleg_nl}</div>
                 <div className="t-3" style={{ fontSize: 14 }}>
+                  {k.soort !== "bool" && k.soort !== "keuze" && k.waarde !== k.standaard ? <><strong data-testid={`tuning-now-${k.sleutel}`}>{t("tuning.now", { value: num(k.waarde as number, k.soort === "float" ? 1 : 0) })}</strong> · </> : null}
                   {t("tuning.default", { value: k.soort === "bool" ? (k.standaard ? t("tuning.on") : t("tuning.off")) : k.soort === "keuze" ? (k.keuzes?.find((c) => c.waarde === k.standaard)?.label_nl ?? String(k.standaard)) : num(k.standaard as number, k.soort === "float" ? 1 : 0) })}
                   {range ? ` · ${range}` : ""}
                   {k.vastgezet_door_omgeving ? ` · ${t("tuning.envLocked")}` : ""}

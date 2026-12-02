@@ -78,6 +78,7 @@ export const nl = {
   "tuning.reset": "Ongedaan maken",
   "tuning.save": "Opslaan",
   "tuning.range": "bereik {min}–{max}",
+  "tuning.now": "nu geldt {value}",
   "tuning.default": "standaard {value}",
   "tuning.on": "aan",
   "tuning.off": "uit",
