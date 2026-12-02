@@ -38,6 +38,11 @@ SCHEMA_BUDGET_S = 0.5  # de schemacontrole vooraf (app.SchemaRecovery); samen < 
 # niet op (verslag 2026-11-30: ClientDisconnect bij pre-import).
 POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="hook")
 BUSY_NL = "MediaGuard antwoordt niet op tijd; de fork past zijn fail policy toe"
+#: pre-import geeft nooit 503 (verslag 2026-12-02): bij een trage core wacht de import een ronde
+#: (zoals de hookwacht bij een noodstop). Niets wordt goedgekeurd zonder beslissing van core.
+BUSY_DEFER = {"decision": "defer", "reason_code": "MEDIAGUARD_BUSY",
+              "message": "MediaGuard antwoordt traag: de import wacht op de volgende ronde"}
+PRE_IMPORT = "/api/v1/hooks/pre-import"
 
 
 def register_settings() -> None:
@@ -104,6 +109,11 @@ async def _decide(request: Request, ctx: AppContext, decide: Any) -> dict[str, A
             return await asyncio.get_running_loop().run_in_executor(
                 POOL, decide, ctx, instance_id, body)
     except TimeoutError:
+        if request.url.path == PRE_IMPORT:
+            logging.getLogger(__name__).warning(
+                "hook %s: geen beslissing binnen %.1f s; import uitgesteld", request.url.path,
+                HOOK_BUDGET_S)
+            return dict(BUSY_DEFER)
         logging.getLogger(__name__).warning("hook %s: geen beslissing binnen %.1f s; 503",
                                             request.url.path, HOOK_BUDGET_S)
         raise HTTPException(503, BUSY_NL) from None
