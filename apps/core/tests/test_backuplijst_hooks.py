@@ -125,10 +125,11 @@ def test_pre_import_met_afgebroken_verbinding_wordt_netjes_afgehandeld(app, capl
         assert db.execute("SELECT COUNT(*) FROM hook_decisions").fetchone()[0] == 0
 
 
-@pytest.mark.parametrize(("pauze", "verwacht"), [(0.05, 200), (0.3, 200), (0.8, 503)])
-def test_pre_import_met_trage_body(app, pauze, verwacht):
+@pytest.mark.parametrize(("pauze", "uitstel"), [(0.05, False), (0.3, False), (0.8, True)])
+def test_pre_import_met_trage_body(app, pauze, uitstel):
     """De body komt in 3 brokken met pauzes binnen. Binnen de termijn beslist de hook; een
-    body die langer duurt dan de termijn geeft op tijd 503 (fail policy van de fork)."""
+    body die langer duurt dan de termijn geeft op tijd een uitstel (1.3.6: pre-import nooit
+    503, verslag 2026-12-02; de import wacht een ronde, niets gaat zonder beslissing door)."""
     body = json.dumps({"instance_id": "sonarr-series", "event_type": "pre_import",
                        "release_title": "Serie.S01E01.1080p.WEB-DL-GRP"}).encode()
     brokken = [body[:10], body[10:30], body[30:]]
@@ -152,13 +153,13 @@ def test_pre_import_met_trage_body(app, pauze, verwacht):
     begin = time.monotonic()
     asyncio.run(run())
     start = next(b for b in verzonden if b["type"] == "http.response.start")
-    assert start["status"] == verwacht
+    assert start["status"] == 200
     antwoord = json.loads(b"".join(b.get("body", b"") for b in verzonden
                                    if b["type"] == "http.response.body"))
-    if verwacht == 200:
-        assert antwoord["decision"] in {"accept", "reject", "defer"}
-    else:
-        assert "fail policy" in antwoord["detail"] and time.monotonic() - begin < 2.5 + 1
+    assert antwoord["decision"] in {"accept", "reject", "defer"}
+    if uitstel:
+        assert antwoord["reason_code"] == "MEDIAGUARD_BUSY"
+        assert time.monotonic() - begin < 2.5 + 1
 
 
 def test_hookwacht_overleeft_een_fork_die_niet_wacht(capsys):
@@ -264,18 +265,19 @@ def test_pre_import_antwoordt_ook_als_de_api_threadpool_vol_zit(app):
     assert duur < 2.0
 
 
-def test_trage_beslissing_geeft_op_tijd_503_en_dus_fail_open(app, monkeypatch):
-    """Vlak na de start of bij een bezette database: binnen de termijn een 503, zodat de
-    wachter de noodstopregel en de fork zijn fail policy (open) toepast."""
+def test_trage_beslissing_geeft_op_tijd_uitstel(app, monkeypatch):
+    """Vlak na de start of bij een bezette database: binnen de termijn een uitstel (200,
+    defer) in plaats van 503 (1.3.6, verslag 2026-12-02: pre-import nooit 503)."""
     from mediaguard.hooks import service
 
     monkeypatch.setattr(service, "pre_import", lambda *_a: time.sleep(4) or {})
     status, inhoud, duur = _hook(app)
-    assert status == 503 and "fail policy" in inhoud["detail"]
+    assert status == 200 and inhoud["decision"] == "defer"
+    assert inhoud["reason_code"] == "MEDIAGUARD_BUSY"
     assert duur < 2.0
 
 
-def test_trage_schemacontrole_geeft_op_tijd_503(app, monkeypatch):
+def test_trage_schemacontrole_geeft_op_tijd_uitstel(app, monkeypatch):
     db = app.state.ctx.db
     echte = db.check_schema
     traag = {"aan": False}
@@ -294,5 +296,5 @@ def test_trage_schemacontrole_geeft_op_tijd_503(app, monkeypatch):
 
     monkeypatch.setattr(db, "check_schema", check)
     status, inhoud, duur = _hook(app, voor=zet_aan)
-    assert status == 503 and "fail policy" in inhoud["detail"]
+    assert status == 200 and inhoud["decision"] == "defer"
     assert duur < 2.0
