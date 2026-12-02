@@ -1,6 +1,10 @@
 # UI Control Coverage Matrix (Q2.3)
 
-Gegenereerd op 2026-11-27 met `scripts/gen-coverage-matrix.py` uit het instellingenregister van core (231 instellingen; scopes: global, media_type, instance, library, profile, series, movie, season, episode, file, job).
+<<<<<<< HEAD
+Gegenereerd op 2026-12-02 met `scripts/gen-coverage-matrix.py` uit het instellingenregister van core (231 instellingen; scopes: global, media_type, instance, library, profile, series, movie, season, episode, file, job).
+=======
+Gegenereerd op 2026-12-02 met `scripts/gen-coverage-matrix.py` uit het instellingenregister van core (230 instellingen; scopes: global, media_type, instance, library, profile, series, movie, season, episode, file, job).
+>>>>>>> ca82126 (Werk de UI-coverage-matrix bij met de nieuwe GPU-afstelling)
 
 **Mechanisme.** Elke geregistreerde instelling krijgt automatisch een UI-control: `apps/web/app/(app)/instellingen/page.tsx`
 rendert het volledige schema (`SettingField` in `apps/web/components/mg/setting-field.tsx`) met naam, key, uitleg, effect,
@@ -294,6 +298,11 @@ Uitvoeringsknoppen van de AV1-engine (`GET/PUT /api/v1/encoder/afstelling`). De 
 | `encoder.bitrate_ondergrens_schaal` | Schaal bitrate-ondergrens | float | getalveld | engine | Ruimte › Instellingen › Uitvoering | generiek: afstelling-lijst (e2e werk-r035) |
 | `encoder.gpu_hardware_decode` | Bron uitpakken op de GPU | bool | schakelaar | engine | Ruimte › Instellingen › Uitvoering | generiek: afstelling-lijst (e2e werk-r035) |
 | `encoder.gpu_lookahead` | Vooruitkijken op de GPU (lookahead) | bool | schakelaar | engine | Ruimte › Instellingen › Uitvoering | generiek: afstelling-lijst (e2e werk-r035) |
+| `encoder.gpu_lookahead_diepte` | Lookahead-diepte (frames) | int | getalveld | engine | Ruimte › Instellingen › Uitvoering | generiek: afstelling-lijst (e2e werk-r035) |
+| `encoder.gpu_adaptief_ib` | Adaptieve I/B-frames op de GPU | bool | schakelaar | engine | Ruimte › Instellingen › Uitvoering | generiek: afstelling-lijst (e2e werk-r035) |
+| `encoder.gpu_gop` | GOP-lengte op de GPU (frames) | int | getalveld | engine | Ruimte › Instellingen › Uitvoering | generiek: afstelling-lijst (e2e werk-r035) |
+| `encoder.gpu_ratemodus` | GPU-ratemodus | keuze | keuze | engine | Ruimte › Instellingen › Uitvoering | generiek: afstelling-lijst (e2e werk-r035) |
+| `encoder.gpu_global_quality` | GPU-kwaliteitswaarde (LA_ICQ) | int | getalveld | engine | Ruimte › Instellingen › Uitvoering | generiek: afstelling-lijst (e2e werk-r035) |
 | `encoder.gpu_vmaf_sturing` | GPU-bitrate sturen op VMAF | bool | schakelaar | engine | Ruimte › Instellingen › Uitvoering | generiek: afstelling-lijst (e2e werk-r035) |
 | `encoder.vmaf_doel` | VMAF-doelwaarde (GPU-sturing) | float | getalveld | engine | Ruimte › Instellingen › Uitvoering | generiek: afstelling-lijst (e2e werk-r035) |
 | `encoder.gpu_plekken_auto` | GPU-plekken automatisch meten | bool | schakelaar | engine | Ruimte › Instellingen › Uitvoering | generiek: afstelling-lijst (e2e werk-r035) |
