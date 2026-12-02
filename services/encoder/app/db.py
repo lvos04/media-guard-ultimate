@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import fcntl
+import json
 import logging
 import os
 import re
 import sqlite3
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, closing, contextmanager, suppress
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from importlib.util import find_spec
 from pathlib import Path
@@ -37,18 +41,44 @@ class SchemaTooNew(MigrationError):
         super().__init__(SCHEMA_MESSAGE)
 
 
+#: Grenzen voor het mapslot (zelfde aanpak als ``mediaguard.schema._acquire`` in de kern; de
+#: encoder kan dat pakket niet importeren). Op de event loop hooguit LOOP_LOCK_WAIT_S, daarna
+#: FolderLockTimeout (API: 503 "bezig met onderhoud"); elders LOCK_TIMEOUT_S, met elke
+#: LOCK_REPORT_S een waarschuwing met de houder. Migratie bij de start: INIT_LOCK_WAIT_S.
+LOOP_LOCK_WAIT_S = 5.0
+LOCK_TIMEOUT_S = 900.0
+LOCK_REPORT_S = 60.0
+INIT_LOCK_WAIT_S = 6 * 3600.0
+_CORE_NOTE_PREFIX = "mediaguard-startslot-"  # notitie van de kern bij een exclusieve houder
+_lock_wait: ContextVar[float | None] = ContextVar("mapslot_wacht", default=None)
+
+
+class FolderLockTimeout(TimeoutError):
+    """Het mapslot kwam niet vrij binnen de termijn; er is nog niets geschreven."""
+
+
+def _on_event_loop() -> bool:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
+
 @contextmanager
-def _folder_lock(folder: Path, *, blocking: bool, shared: bool = False) -> Iterator[None]:
+def _folder_lock(folder: Path, *, blocking: bool, shared: bool = False,
+                 timeout: float | None = None) -> Iterator[None]:
     folder = folder.resolve()
     folders: set[Path] = getattr(_locked, "folders", set())
     _locked.folders = folders
     if folder in folders:
         yield
         return
-    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+    if timeout is None:
+        timeout = _lock_wait.get() or (LOOP_LOCK_WAIT_S if _on_event_loop() else LOCK_TIMEOUT_S)
+    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
-        mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
-        fcntl.flock(fd, mode if blocking else mode | fcntl.LOCK_NB)
+        _acquire(fd, folder, fcntl.LOCK_SH if shared else fcntl.LOCK_EX, blocking, timeout)
         folders.add(folder)
         try:
             yield
@@ -56,6 +86,65 @@ def _folder_lock(folder: Path, *, blocking: bool, shared: bool = False) -> Itera
             folders.remove(folder)
     finally:
         os.close(fd)
+
+
+def _acquire(fd: int, folder: Path, mode: int, blocking: bool, timeout: float) -> None:
+    try:
+        fcntl.flock(fd, mode | fcntl.LOCK_NB)
+        return
+    except BlockingIOError:
+        if not blocking:
+            raise
+    start = time.monotonic()
+    report, delay = start + LOCK_REPORT_S, 0.005
+    while True:
+        time.sleep(delay)
+        delay = min(2 * delay, 0.1)
+        try:
+            fcntl.flock(fd, mode | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            pass
+        now = time.monotonic()
+        if now - start >= timeout:
+            text = _holder_text(fd)
+            LOGGER.error("mapslot %s na %.0f s niet verkregen; houder: %s", folder,
+                         now - start, text)
+            raise FolderLockTimeout(f"mapslot {folder} na {now - start:.0f} s niet verkregen; "
+                                    f"houder: {text}")
+        if now >= report:
+            LOGGER.warning("wacht al %.0f s op mapslot %s; houder: %s", now - start, folder,
+                           _holder_text(fd))
+            report = now + LOCK_REPORT_S
+
+
+def _holder_text(fd: int) -> str:
+    """Houders volgens de kernel (/proc/locks), met "sinds" uit de notitie van de kern."""
+    info = os.fstat(fd)
+    device = f"{os.major(info.st_dev):02x}:{os.minor(info.st_dev):02x}:{info.st_ino}"
+    note: dict[str, Any] = {}
+    with suppress(OSError, ValueError):
+        note = json.loads((Path(tempfile.gettempdir()) / (
+            f"{_CORE_NOTE_PREFIX}{info.st_dev}-{info.st_ino}.json")).read_text(encoding="utf-8"))
+    try:
+        lines = Path("/proc/locks").read_text().splitlines()
+    except OSError:
+        lines = []
+    holders = []
+    for line in lines:
+        parts = line.split()
+        # "1: FLOCK  ADVISORY  WRITE 1234 00:2f:5678 0 EOF"; wachtenden staan achter "->"
+        if len(parts) < 6 or parts[1] != "FLOCK" or parts[5] != device:
+            continue
+        pid, exclusive = int(parts[4]), parts[3] == "WRITE"
+        since = note.get("since") if exclusive and note.get("pid") == pid else None
+        cmd = ""
+        with suppress(OSError):
+            cmd = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(
+                errors="replace").strip()[:200]
+        holders.append(f"pid {pid} ({'exclusief' if exclusive else 'gedeeld'}, "
+                       f"sinds {since or 'onbekend'}" + (f", {cmd}" if cmd else "") + ")")
+    return "; ".join(holders) or "onbekend (geen houder zichtbaar in /proc/locks)"
 
 
 def _core_migrations() -> Path:
@@ -187,12 +276,14 @@ class Database:
             yield conn
 
     @contextmanager
-    def startup_lock(self, *, blocking: bool = True, shared: bool = False) -> Iterator[None]:
+    def startup_lock(self, *, blocking: bool = True, shared: bool = False,
+                     timeout: float | None = None) -> Iterator[None]:
         # Zelfde volgorde en mappen als kern en AIO-bewaker.
         with ExitStack() as locks:
             for folder in (self._core_database().parent, self.path.parent):
                 if folder.is_dir():
-                    locks.enter_context(_folder_lock(folder, blocking=blocking, shared=shared))
+                    locks.enter_context(_folder_lock(folder, blocking=blocking, shared=shared,
+                                                     timeout=timeout))
             yield
 
     def check_schema(
@@ -214,6 +305,14 @@ class Database:
             raise SchemaTooNew()
 
     def initialize(self, *, prepare: Callable[[], None] | None = None) -> None:
+        # Draait in de lifespan op de loop: bij de start mag een migratie van de kern lang duren.
+        token = _lock_wait.set(INIT_LOCK_WAIT_S)
+        try:
+            self._initialize_waiting(prepare)
+        finally:
+            _lock_wait.reset(token)
+
+    def _initialize_waiting(self, prepare: Callable[[], None] | None) -> None:
         if not self.path.parent.is_dir():
             with self.startup_lock():
                 if self.check_schema():
