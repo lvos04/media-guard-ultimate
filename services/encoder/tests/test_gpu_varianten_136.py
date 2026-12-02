@@ -29,7 +29,7 @@ def knobs() -> Iterator[dict[str, Any]]:
     yield afstelling._CACHE
     for key in KNOBS:
         afstelling._CACHE.pop(key, None)
-    commandos._LOOKAHEAD_STATE["broken"] = False
+    commandos._LOOKAHEAD_STATE.clear()
 
 
 def _inst() -> dict[str, Any]:
@@ -92,10 +92,15 @@ def test_varianten_b_c_d_elk_apart(knobs: dict[str, Any]) -> None:
     knobs["gpu_global_quality"] = 21
     cmd = _cmd()
     assert _value(cmd, "-global_quality") == "21" and "-b:v" not in cmd
-    assert "-maxrate" in cmd and "-bufsize" in cmd and _value(cmd, "-extbrc") == "1"
-    # VMAF-sturing verschuift bij LA_ICQ alleen het plafond
-    up = _cmd(rate_factor=1.5)
-    assert int(_value(up, "-maxrate").rstrip("k")) > int(_value(cmd, "-maxrate").rstrip("k"))
+    # met -maxrate valt av1_qsv terug op CQP (vaste QP): daarom geen plafond bij LA_ICQ
+    assert "-maxrate" not in cmd and "-bufsize" not in cmd and _value(cmd, "-extbrc") == "1"
+    assert _cmd(rate_factor=1.5) == cmd
+    # weigert de driver de lookahead bij VBR, dan blijft hij bij LA_ICQ beschikbaar
+    knobs["gpu_ratemodus"] = "vbr"
+    commandos.mark_lookahead_broken()
+    assert not commandos.lookahead_enabled()
+    knobs["gpu_ratemodus"] = "la_icq"
+    assert commandos.lookahead_enabled() and "-look_ahead_depth" in _cmd()
     with pytest.raises(ValueError):
         afstelling._coerce(afstelling.BY_KEY["gpu_ratemodus"], "cqp")
 
