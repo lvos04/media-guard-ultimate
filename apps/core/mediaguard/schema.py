@@ -61,10 +61,13 @@ def startup_lock(folder: Path, *, blocking: bool = True, shared: bool = False,
         try:
             yield
         finally:
-            folders.remove(folder)
-            if note is not None:  # vóór het sluiten: daarna kan een ander zijn notitie schrijven
+            # Nog als houder geregistreerd: wat tijdens het opruimen het slot opnieuw vraagt,
+            # krijgt het herintredend in plaats van op de eigen descriptor te wachten. Vóór het
+            # sluiten: daarna kan een ander zijn notitie schrijven.
+            if note is not None:
                 with suppress(OSError):
-                    note.unlink()
+                    os.remove(note)
+            folders.remove(folder)
     finally:
         os.close(fd)
 
@@ -110,7 +113,10 @@ def _write_note(fd: int, folder: Path) -> Path | None:
             "since": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "folder": str(folder)}
     try:
         tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}")
-        tmp.write_text(json.dumps(note), encoding="utf-8")
+        # gedeelde tijdelijke map: nooit een bestaand bestand of een symlink volgen
+        out = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        with os.fdopen(out, "w", encoding="utf-8") as f:
+            f.write(json.dumps(note))
         os.replace(tmp, path)
     except OSError:
         return None
@@ -141,7 +147,7 @@ def lock_holders(fd: int) -> list[dict[str, object]]:
         with suppress(OSError):
             holder["cmd"] = Path(f"/proc/{pid}/cmdline").read_bytes().replace(
                 b"\0", b" ").decode(errors="replace").strip()[:200]
-        if note.get("pid") == pid:
+        if note.get("pid") == pid and parts[3] == "WRITE":
             holder["since"], holder["thread"] = note.get("since"), note.get("thread")
         holders.append(holder)
     return holders
