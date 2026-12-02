@@ -9,8 +9,10 @@ def vulling(pad: Path) -> dict:
     tekst = pad.read_text()
     assert "❌" not in tekst, "het upgradebewijs bevat een fout of een afgebroken proef"
     (vorige,) = re.findall(r"^## Upgradebewijs (\S+) → \S+$", tekst, re.MULTILINE)
-    # De 1.3.0-fixture vult veertien extra kerntabellen en de scanbijdragen van de encoder.
-    aantal_tabellen = {"1.2.2": 162, "1.3.0": 177, "1.3.1": 177, "1.3.2": 177, "1.3.3": 177, "1.3.5": 177}[vorige]
+    # Exact geteld: de MediaGuard-databases (kern en AV1). De 1.3.0-fixture vult veertien extra
+    # kerntabellen en de scanbijdragen van de encoder.
+    aantal_tabellen = {"1.2.2": 134, "1.3.0": 149, "1.3.1": 149, "1.3.2": 149, "1.3.3": 149,
+                       "1.3.5": 149}[vorige]
     for uitkomst in ("Upgrade: niets verloren", "terugzetten: niets verloren"):
         assert tekst.splitlines().count(uitkomst) == 1
     bestandsproef = "4/4 SHA-256 gelijk na update en op de drie terugvalklonen." in tekst
@@ -35,21 +37,30 @@ def vulling(pad: Path) -> dict:
                 naam = tuple(velden[:2])
                 assert naam not in gevuld
                 gevuld[naam] = (voor, na)
-        assert len(gevuld) == aantal_tabellen, (vorige, len(gevuld), aantal_tabellen)
+        eigen = [naam for naam in gevuld if naam[0] in ("core/mediaguard.db", "encode/app.db")]
+        assert len(eigen) == aantal_tabellen, (vorige, len(eigen), aantal_tabellen)
+        # De Sonarr/Radarr-forks vullen hun standaardtabellen (Metadata, QualityProfiles, ...)
+        # zelf tijdens het opstarten; op een drukke runner is dat bij de nulmeting soms nog niet
+        # klaar (run 271: 169 of 181 in plaats van 177). Verlies telt wel: elke regel hierboven
+        # eist verloren == gewijzigd == 0. Hier alleen de basistabellen die er altijd zijn.
+        for fork in ("sonarr-series", "sonarr-anime", "radarr-films", "radarr-animefilms"):
+            db = f"{fork}/{fork.split('-')[0]}.db"
+            for tabel in ("VersionInfo", "DelayProfiles"):
+                assert (db, tabel) in gevuld, f"{db} {tabel} ontbreekt in de nulmeting"
         for instantie in ("radarr-films", "radarr-animefilms"):
             assert gevuld[f"{instantie}/radarr.db", "NamingConfig"] == (1, 1)
         assert (
             "Open overdrachten (mediaserver_pending zonder done_at): vóór 1, na 1."
             in deel
         )
-        for tabel, aantal in (
-            ("users", 4),
-            # Met twee geregistreerde originelen plant de oude release zelf twee vrijgavecontroles.
-            ("jobs", 6 if bestandsproef else 4),
-            ("outbox_events", 2),
-            ("mediaserver_pending", 3),
-        ):
+        for tabel, aantal in (("users", 4), ("mediaserver_pending", 3)):
             assert gevuld["core/mediaguard.db", tabel] == (aantal, aantal)
+        # Taken en events plant de oude release ook zelf terwijl hij draait (met twee
+        # geregistreerde originelen minstens twee vrijgavecontroles); op een trage runner worden
+        # het er meer (run 271: 14 en 5). Minimum, en vóór == na (niets verloren).
+        for tabel, minimum in (("jobs", 6 if bestandsproef else 4), ("outbox_events", 2)):
+            voor, na = gevuld["core/mediaguard.db", tabel]
+            assert voor == na and voor >= minimum, (tabel, voor, na, minimum)
         if bestandsproef:
             for tabel, aantal in (("encoding_jobs", 2), ("replacement_transactions", 5),
                                  ("replacement_journal", 4), ("quarantine_items", 4)):
