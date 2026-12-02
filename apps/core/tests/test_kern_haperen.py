@@ -65,20 +65,17 @@ def test_gewone_schrijfactie_wacht_niet_op_een_gewone_encoderschrijver(tmp_path:
            "VALUES ('proef','1','nu')")
     with _mapslot(core, encode, mode=fcntl.LOCK_SH):
         assert db.try_execute(sql)  # 1.3.3: False (exclusief mapslot nodig)
-    # migratie, herstel en omwisseling (exclusief) sluiten schrijvers nog steeds uit
+    # 1.3.6: ook een exclusieve houder (nachtonderhoud van de encoder) laat een gewone
+    # schrijfactie niet wachten: kern en recovery liepen daarop vast (herstartlus). Migraties
+    # draaien bij het opstarten vóór de eerste schrijfactie; SQLite serialiseert de rest.
     with _mapslot(core, encode, mode=fcntl.LOCK_EX):
-        assert not db.try_execute(sql)
+        assert db.try_execute(sql)
     with db.transaction():
-        for mode in (fcntl.LOCK_EX, fcntl.LOCK_SH):
-            fd = os.open(core, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                if mode == fcntl.LOCK_EX:
-                    with pytest.raises(BlockingIOError):
-                        fcntl.flock(fd, mode | fcntl.LOCK_NB)
-                else:
-                    fcntl.flock(fd, mode | fcntl.LOCK_NB)
-            finally:
-                os.close(fd)
+        fd = os.open(core, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # de transactie houdt geen mapslot
+        finally:
+            os.close(fd)
 
 
 def test_lezen_opent_de_databases_niet_per_query(tmp_path: Path,

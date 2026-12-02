@@ -119,6 +119,7 @@ class Spec:
     # zoveel seconden na de start telt een misser niet; status "starting" i.p.v. een kill
     startup_limit: float = 0.0
     ready: bool = False
+    starting_misses: int = 0
     # Python-dienst met faulthandler op SIGUSR1: bij elke misser een stackdump in het log
     stack_dump: bool = False
     # core/recovery: nooit herstarten zolang het proces de database migreert
@@ -463,6 +464,58 @@ def _signal_group(proc: subprocess.Popen[bytes] | WebProcess, sig: signal.Signal
             os.killpg(proc.pid, sig)
 
 
+def port_listeners(port: int, proc_root: Path = Path("/proc")) -> dict[int, str]:
+    """PID en opdrachtregel van de processen die op deze TCP-poort luisteren."""
+    inodes: set[str] = set()
+    for table in ("tcp", "tcp6"):
+        try:
+            lines = (proc_root / "net" / table).read_text().splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            parts = line.split()
+            # lokaal adres "0100007F:9786", toestand 0A = LISTEN, inode in kolom 10
+            if len(parts) > 9 and parts[3] == "0A" and int(parts[1].rsplit(":", 1)[1], 16) == port:
+                inodes.add(f"socket:[{parts[9]}]")
+    found: dict[int, str] = {}
+    if not inodes:
+        return found
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        with contextlib.suppress(OSError):
+            for fd in (entry / "fd").iterdir():
+                with contextlib.suppress(OSError):
+                    if os.readlink(fd) in inodes:
+                        raw = (entry / "cmdline").read_bytes()
+                        found[int(entry.name)] = raw.replace(b"\0", b" ").decode(
+                            errors="replace").strip()
+                        break
+    return found
+
+
+def _stop_pid(pid: int, grace: float) -> None:
+    """SIGTERM, hooguit ``grace`` seconden wachten, dan SIGKILL."""
+    with contextlib.suppress(OSError):
+        os.kill(pid, signal.SIGTERM)
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline:
+        with contextlib.suppress(ChildProcessError, OSError):
+            os.waitpid(pid, os.WNOHANG)  # eigen kind: anders blijft er een zombie staan
+        if not schema._alive(pid) or _zombie(pid):
+            return
+        time.sleep(0.1)
+    with contextlib.suppress(OSError):
+        os.kill(pid, signal.SIGKILL)
+
+
+def _zombie(pid: int) -> bool:
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z"
+    except (OSError, IndexError):
+        return True
+
+
 def _reap_adopted_children(managed: set[int]) -> None:
     """Ruim als PID 1 verweesde kinderen op, met behoud van de exitcode van beheerde processen."""
     if os.getpid() != 1:
@@ -604,6 +657,9 @@ class Supervisor:
             sys.stdout.flush()
 
     def start(self, spec: Spec) -> None:
+        if spec.port and not self._clear_port(spec):
+            spec.next_start = time.monotonic() + 30
+            return
         preexec = None
         if self.uid is not None and self.gid is not None and os.geteuid() == 0:
             preexec = (_demote(spec.user[0], spec.user[1], []) if spec.user is not None
@@ -626,8 +682,29 @@ class Supervisor:
         spec.started_at = time.monotonic()
         spec.fails = 0
         spec.ready = False
+        spec.starting_misses = 0
         spec.child_cpu = -1
         self.log(f"{spec.name} gestart (pid {spec.proc.pid})")
+
+    def _clear_port(self, spec: Spec) -> bool:
+        """Nooit een tweede exemplaar naast een achtergebleven proces (verslag 2026-12-02:
+        dubbele sonarr-anime, 'address already in use'). Een achtergebleven proces van dezelfde
+        dienst op zijn poort wordt gestopt; een ander proces op de poort: niet starten."""
+        listeners = port_listeners(spec.port or 0)
+        if not listeners:
+            return True
+        ours = {pid: cmd for pid, cmd in listeners.items() if spec.argv and spec.argv[0] in cmd}
+        if ours.keys() != listeners.keys():
+            other = ", ".join(f"pid {pid} ({cmd[:120]})" for pid, cmd in listeners.items()
+                              if pid not in ours)
+            self.log(f"{spec.name}: poort {spec.port} is bezet door {other}; "
+                     "niet gestart, nieuwe poging over 30s")
+            return False
+        for pid, cmd in ours.items():
+            self.log(f"{spec.name}: achtergebleven proces op poort {spec.port} (pid {pid}, "
+                     f"{cmd[:120]}) wordt gestopt vóór de nieuwe start")
+            _stop_pid(pid, FORK_STOP_GRACE)
+        return not port_listeners(spec.port or 0)
 
     @staticmethod
     def wait_ports(ports: list[int], timeout: float,
@@ -773,7 +850,14 @@ class Supervisor:
             if self._starting(spec, now):
                 self.log(f"{spec.name} is bezig met opstarten (nog geen antwoord); "
                          "geen herstart")
+                # 1.3.6: ook dan zien waar hij staat (de eerste keer en daarna elke 10 rondes)
+                if spec.stack_dump and spec.starting_misses % 10 == 0:
+                    self._dump_stack(spec)
+                spec.starting_misses += 1
                 continue
+            if not spec.ready and spec.startup_limit and not spec.fails:
+                self.log(f"{spec.name} is na {spec.startup_limit:.0f} s nog niet opgestart; "
+                         "de bewaker grijpt in")
             if busy:
                 # traag antwoord, maar de encodes rekenen gewoon door: niet herstarten
                 spec.busy_skips += 1
@@ -937,6 +1021,10 @@ class Supervisor:
             os.replace(tmp, path)
 
     def run(self) -> int:
+        if self.config_dir is not None:
+            # Er draait nog geen dienst: een houder van het startslot is achtergebleven.
+            schema.clean_startup_locks([self.config_dir / "core", self.config_dir / "encode"],
+                                       log=self.log)
         threading.Thread(target=self._health_loop, daemon=True).start()
         for spec in self.specs:
             if self.stopping or self.shutdown.is_set():
