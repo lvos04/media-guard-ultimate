@@ -62,20 +62,17 @@ def test_verificatie_eist_geen_dv_bij_dv81_naar_hdr10(monkeypatch: pytest.Monkey
     assert not outcome.passed and "Dolby Vision" in outcome.reason
 
 
-def test_lookahead_en_bitratefactor_op_de_gpu() -> None:
+def test_geen_lookahead_wel_bitratefactor_op_de_gpu() -> None:
+    """MG-136: de VPL-runtime weigert lookahead bij VBR en negeert hem bij ICQ."""
     info = probe(pad("sdr-meertalig.mkv"))
     assert info is not None
     b = beslis(info, _inst())
-    cmd = commandos.encode_gpu(info, b, _inst(), "in.mkv", "uit.mkv", lookahead=True)
-    assert cmd[cmd.index("-look_ahead_depth") + 1] == "40" and "-extbrc" in cmd
-    import re
-
-    frames = int(re.search(r"extra_hw_frames=(\d+)", " ".join(cmd)).group(1))  # type: ignore[union-attr]
-    assert frames >= 48  # lookahead heeft minstens diepte + 8 frames nodig
+    cmd = commandos.encode_gpu(info, b, _inst(), "in.mkv", "uit.mkv")
+    assert "-look_ahead_depth" not in cmd and "-extbrc" not in cmd
     vaapi = next(v for v in gpuvarianten.VARIANTEN if gpuvarianten.is_vaapi(v))
     assert "-look_ahead_depth" not in commandos.encode_gpu(
-        info, b, _inst(), "in.mkv", "uit.mkv", variant=vaapi, lookahead=True)
-    rate = commandos.encode_gpu(info, b, _inst(), "in.mkv", "uit.mkv", lookahead=False)
+        info, b, _inst(), "in.mkv", "uit.mkv", variant=vaapi)
+    rate = cmd
     base = int(rate[rate.index("-b:v") + 1].rstrip("k"))
     up = commandos.encode_gpu(info, b, _inst(), "in.mkv", "uit.mkv", rate_factor=1.5)
     assert int(up[up.index("-b:v") + 1].rstrip("k")) == int(base * 1.5)

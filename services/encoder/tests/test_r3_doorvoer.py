@@ -35,7 +35,7 @@ def test_gpu_preset_niet_meer_veryslow_en_bitrate_ondergrens() -> None:
     hdr = probe(pad("hdr10.mkv"))
     assert hdr is not None
     cmd = commandos.encode_gpu({**hdr, "height": 2160}, beslis(hdr, _inst()), _inst(),
-                               "in.mkv", "uit.mkv", lookahead=False)
+                               "in.mkv", "uit.mkv")
     assert _rate(cmd) >= commandos.GPU_BITRATE_FLOOR_HDR_2160
     assert "extra_hw_frames=16" in " ".join(cmd)  # 4K: minder videogeheugen per job
 

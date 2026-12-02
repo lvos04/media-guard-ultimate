@@ -1,18 +1,15 @@
-"""Gebruikersrapport 1.3.5: lookahead echt in het av1_qsv-commando (variant A) en de
-varianten B (adaptieve I/B), C (GOP) en D (LA_ICQ) apart instelbaar, VBR als standaard.
-Lokaal geen Arc: dit toetst de commandoregel, niet de beeldkwaliteit (NAS-meting nodig)."""
+"""Gebruikersrapport 1.3.5 en MG-136: geen lookahead in het av1_qsv-commando (de VPL-runtime
+weigert hem bij VBR en negeert hem bij ICQ); varianten B (adaptieve I/B), C (GOP) en D (ICQ)
+apart instelbaar, VBR als standaard. Lokaal toetst dit de commandoregel, niet de kwaliteit."""
 
 from __future__ import annotations
 
-import json
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 from conftest import pad
-from test_gpu_hdr10 import _naar_gpu
-from test_uitvoerder import _case
 
 from app import afstelling, uitvoerder
 from app.media import commandos, gpuvarianten
@@ -20,8 +17,7 @@ from app.media.beslissen import STANDAARD, beslis
 from app.media.probe import probe
 from app.mediaguard.policy import MediaGuardPolicy, to_profile_inst
 
-KNOBS = ("gpu_lookahead", "gpu_lookahead_diepte", "gpu_adaptief_ib", "gpu_gop",
-         "gpu_ratemodus", "gpu_global_quality")
+KNOBS = ("gpu_lookahead", "gpu_adaptief_ib", "gpu_gop", "gpu_ratemodus", "gpu_global_quality")
 
 
 @pytest.fixture
@@ -29,7 +25,6 @@ def knobs() -> Iterator[dict[str, Any]]:
     yield afstelling._CACHE
     for key in KNOBS:
         afstelling._CACHE.pop(key, None)
-    commandos._LOOKAHEAD_STATE.clear()
 
 
 def _inst() -> dict[str, Any]:
@@ -50,31 +45,18 @@ def _value(cmd: list[str], flag: str) -> str:
     return cmd[cmd.index(flag) + 1]
 
 
-def test_standaard_vbr_met_lookahead_40_en_zonder_b_c_d(knobs: dict[str, Any]) -> None:
-    cmd = _cmd()
-    assert _value(cmd, "-extbrc") == "1" and _value(cmd, "-look_ahead_depth") == "40"
-    assert cmd.index("-extbrc") < cmd.index("-look_ahead_depth")
-    assert "-b:v" in cmd and "-maxrate" in cmd and "-global_quality" not in cmd
-    assert _value(cmd, "-low_power") == "1" and "-preset" in cmd
-    for flag in ("-adaptive_i", "-adaptive_b", "-b_strategy", "-g"):
-        assert flag not in cmd
-    assert cmd[-1] == "uit.mkv"
-
-
-def test_lookahead_uit_of_diepte_100(knobs: dict[str, Any]) -> None:
-    knobs["gpu_lookahead"] = False
-    assert "-look_ahead_depth" not in _cmd() and "-extbrc" not in _cmd()
-    knobs["gpu_lookahead"] = True
-    afstelling._CACHE["gpu_lookahead_diepte"] = afstelling._coerce(
-        afstelling.BY_KEY["gpu_lookahead_diepte"], 250)
-    cmd = _cmd()
-    assert _value(cmd, "-look_ahead_depth") == "100"  # begrensd op 100
-    import re
-
-    frames = int(re.search(r"extra_hw_frames=(\d+)", " ".join(cmd)).group(1))  # type: ignore[union-attr]
-    assert frames >= 108
-    uhd = {**probe(pad("sdr-meertalig.mkv")), "height": 2160, "width": 3840}  # type: ignore[dict-item]
-    assert _value(_cmd(uhd), "-look_ahead_depth") == "50"  # 4K: de helft
+def test_standaard_vbr_zonder_lookahead_en_zonder_b_c_d(knobs: dict[str, Any]) -> None:
+    for aan in (True, False):  # de instelling lookahead heeft geen effect meer
+        knobs["gpu_lookahead"] = aan
+        cmd = _cmd()
+        assert "-extbrc" not in cmd and "-look_ahead_depth" not in cmd
+        assert "-b:v" in cmd and "-maxrate" in cmd and "-global_quality" not in cmd
+        assert _value(cmd, "-low_power") == "1" and "-preset" in cmd
+        for flag in ("-adaptive_i", "-adaptive_b", "-b_strategy", "-g"):
+            assert flag not in cmd
+        assert cmd[-1] == "uit.mkv"
+    assert ("Niet ondersteund door de GPU-runtime (AV1 VDEnc), geen effect"
+            in afstelling.BY_KEY["gpu_lookahead"].help_nl)
 
 
 def test_varianten_b_c_d_elk_apart(knobs: dict[str, Any]) -> None:
@@ -88,25 +70,19 @@ def test_varianten_b_c_d_elk_apart(knobs: dict[str, Any]) -> None:
     cmd = _cmd()
     assert _value(cmd, "-g") == "240" and "-adaptive_i" not in cmd
     knobs["gpu_gop"] = 0
-    knobs["gpu_ratemodus"] = "la_icq"
+    knobs["gpu_ratemodus"] = "icq"
     knobs["gpu_global_quality"] = 21
     cmd = _cmd()
     assert _value(cmd, "-global_quality") == "21" and "-b:v" not in cmd
     # met -maxrate valt av1_qsv terug op CQP (vaste QP): daarom geen plafond bij LA_ICQ
-    assert "-maxrate" not in cmd and "-bufsize" not in cmd and _value(cmd, "-extbrc") == "1"
+    assert "-maxrate" not in cmd and "-bufsize" not in cmd and "-extbrc" not in cmd
     assert _cmd(rate_factor=1.5) == cmd
-    # weigert de driver de lookahead bij VBR, dan blijft hij bij LA_ICQ beschikbaar
-    knobs["gpu_ratemodus"] = "vbr"
-    commandos.mark_lookahead_broken()
-    assert not commandos.lookahead_enabled()
-    knobs["gpu_ratemodus"] = "la_icq"
-    assert commandos.lookahead_enabled() and "-look_ahead_depth" in _cmd()
     with pytest.raises(ValueError):
         afstelling._coerce(afstelling.BY_KEY["gpu_ratemodus"], "cqp")
 
 
 def test_vaapi_krijgt_geen_qsv_vlaggen(knobs: dict[str, Any]) -> None:
-    knobs.update({"gpu_adaptief_ib": True, "gpu_gop": 240, "gpu_ratemodus": "la_icq"})
+    knobs.update({"gpu_adaptief_ib": True, "gpu_gop": 240, "gpu_ratemodus": "icq"})
     info = probe(pad("sdr-meertalig.mkv"))
     assert info is not None
     vaapi = next(v for v in gpuvarianten.VARIANTEN if gpuvarianten.is_vaapi(v))
@@ -117,47 +93,21 @@ def test_vaapi_krijgt_geen_qsv_vlaggen(knobs: dict[str, Any]) -> None:
     assert "-b:v" in cmd
 
 
-@pytest.mark.asyncio
-async def test_mislukte_gpu_encode_zet_de_lookahead_niet_stil_uit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, knobs: dict[str, Any],
-) -> None:
-    """Rapport 1.3.5: lookahead stond aan maar ontbrak in het commando. Oorzaak: elke
-    mislukte GPU-encode (vastloper, bronfout) zette hem voor de hele sessie uit."""
-    database, configured, _source, job_id = _case(tmp_path, "sdr-meertalig.mkv")
-    _naar_gpu(database, job_id)
-    database.execute(
-        "UPDATE besluit SET payload=json_set(payload,'$.herstel_hdr_na',json('false')) "
-        "WHERE id=(SELECT besluit_id FROM job WHERE id=?)", (job_id,))
-    seen: list[list[str]] = []
-
-    async def failing(_db: Any, _job: int, arguments: list[str], *_a: Any, **_k: Any) -> bool:
-        seen.append(list(arguments))
-        return False
-
-    monkeypatch.setattr(uitvoerder, "_run_process", failing)
-    assert not await uitvoerder.run_job(database, configured, job_id,
-                                        storage_validator=lambda: None)
-    encodes = [a for a in seen if "av1_qsv" in a]
-    assert encodes and "-look_ahead_depth" in encodes[0]
-    assert any("-look_ahead_depth" not in a for a in encodes)  # wel één poging zonder
-    assert commandos.lookahead_enabled(), json.dumps(encodes[0])
-
-
 def test_gpu_plekkenmeting_gebruikt_de_echte_opbouw(tmp_path: Path,
                                                     knobs: dict[str, Any]) -> None:
-    """Bug 7: de proef bouwt het commando met encode_gpu (lp-variant, lookahead, matroska
+    """Bug 7: de proef bouwt het commando met encode_gpu (lp-variant, matroska
     naar een echt bestand) in plaats van een eigen regel naar '-f null'."""
     from app import gpubench
 
     clip = tmp_path / "bron.mkv"
     assert gpubench.make_clip(clip) is None
     lp = next(v for v in gpuvarianten.VARIANTEN if v["id"] == "qsv_va_lp_p010")
-    make = gpubench.bench_commands(clip, tmp_path, lp, "/dev/dri/renderD128", lookahead=True)
+    make = gpubench.bench_commands(clip, tmp_path, lp, "/dev/dri/renderD128")
     command, target = make(1)
     assert target == tmp_path / "proef-1.mkv" and command[-1] == str(target)
     assert command[-3:-1] == ["-f", "matroska"] and "null" not in command
     assert _value(command, "-c:v") == "av1_qsv" and _value(command, "-low_power") == "1"
-    assert _value(command, "-look_ahead_depth") == "40" and "-b:v" in command
+    assert "-look_ahead_depth" not in command and "-b:v" in command
     assert make(0)[1] != target  # elk parallel proces een eigen uitvoer
 
 

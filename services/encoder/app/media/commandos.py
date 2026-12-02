@@ -334,39 +334,9 @@ GPU_UHD_HW_FRAMES = 16
 # Rapport 7 §4.4: met max. 2 4K-jobs tegelijk past een tragere preset weer; ≤1080p is op de
 # Arc toch binnen minuten klaar, dus daar de beste kwaliteit per MB.
 GPU_PRESETS = {"2160": "slow", "1080": "veryslow", "720": "veryslow"}
-# Vooruitkijken (lookahead + extbrc + adaptieve I/B-frames): ± halve snelheid, zichtbaar
-# betere kwaliteit per MB. Weigert de driver het, dan valt de job binnen dezelfde poging
-# terug en blijft het voor deze sessie uit (zie uitvoerder).
-# per ratemodus: de iHD-driver weigert VBR+lookahead voor AV1 (VDEnc), ICQ+lookahead niet
-_LOOKAHEAD_STATE: dict[str, bool] = {}
-
-
-def lookahead_depth(klasse: str) -> int:
-    """Vooruitkijkdiepte (afstelling ``gpu_lookahead_diepte``, standaard 40, tot 100). 4K de
-    helft: elk vooruitgekeken 4K-p010-frame kost ± 12 MB videogeheugen op een A310 van 4 GB."""
-    from app import afstelling
-
-    depth = int(afstelling.get("gpu_lookahead_diepte"))
-    return max(10, depth // 2) if klasse == "2160" else depth
-
-
-def lookahead_enabled() -> bool:
-    from app import afstelling
-
-    return (bool(afstelling.get("gpu_lookahead"))
-            and not _LOOKAHEAD_STATE.get(str(afstelling.get("gpu_ratemodus"))))
-
-
-def mark_lookahead_broken() -> None:
-    from app import afstelling
-
-    _LOOKAHEAD_STATE[str(afstelling.get("gpu_ratemodus"))] = True
-
-
-def lookahead_args(klasse: str) -> list[str]:
-    """Variant A (gebruikersrapport 1.3.5): av1_qsv gebruikt -look_ahead_depth alleen samen
-    met -extbrc 1."""
-    return ["-extbrc", "1", "-look_ahead_depth", str(lookahead_depth(klasse))]
+# Geen lookahead (-extbrc/-look_ahead_depth) voor av1_qsv: de open-source VPL-runtime weigert
+# hem bij VBR/CBR (AEnc-stub, MFX_ERR_UNSUPPORTED) en bij ICQ doet hij niets (bitgelijke
+# uitvoer). Zie RAPPORT-LOOKAHEAD (MG-136); de instelling gpu_lookahead heeft geen effect.
 
 
 def gpu_tuning_args() -> list[str]:
@@ -384,13 +354,13 @@ def gpu_tuning_args() -> list[str]:
 
 
 def gpu_rate_args(target: int, *, vaapi: bool) -> list[str]:
-    """Standaard VBR (``-b:v`` met plafond). Variant D ``la_icq``: alleen ``-global_quality``
-    (ICQ; met de lookahead LA_ICQ). Bewust zonder ``-maxrate``/``-bufsize``: daarmee kiest
-    FFmpeg 8 voor av1_qsv CQP met een vaste QP en negeert het de kwaliteitswaarde (gemeten op
-    een Intel-iGPU met de iHD-driver). Gevolg: geen bitrateplafond en geen VMAF-sturing."""
+    """Standaard VBR (``-b:v`` met plafond). Variant D ``icq``: alleen ``-global_quality``
+    (ICQ, zonder lookahead). Bewust zonder ``-maxrate``/``-bufsize``: daarmee kiest FFmpeg 8
+    voor av1_qsv CQP met een vaste QP en negeert het de kwaliteitswaarde (gemeten op een
+    Intel-iGPU met de iHD-driver). Gevolg: geen bitrateplafond en geen VMAF-sturing."""
     from app import afstelling
 
-    if not vaapi and afstelling.get("gpu_ratemodus") == "la_icq":
+    if not vaapi and afstelling.get("gpu_ratemodus") == "icq":
         return ["-global_quality", str(int(afstelling.get("gpu_global_quality")))]
     return ["-b:v", f"{target}k", "-maxrate", f"{target * 5 // 2}k", "-bufsize", f"{target * 4}k"]
 # kbit/s: gemiddelde nooit lager (VBR). HDR 4K iets hoger vanwege 10-bit PQ-gradiënten.
@@ -439,7 +409,6 @@ def encode_gpu(
     render_node: str = "/dev/dri/renderD128",
     variant: dict[str, Any] | None = None,
     hw_decode: bool = False,
-    lookahead: bool | None = None,
     rate_factor: float = 1.0,
 ) -> list[str]:
     """av1_qsv (of av1_vaapi als alleen die de GPU-proef haalde) op de Intel Arc.
@@ -461,15 +430,9 @@ def encode_gpu(
         extra_hw_frames = 64
     extra_hw_frames = max(8, min(extra_hw_frames, 64))
     v = variant or gpuvarianten.STANDAARD
-    use_lookahead = (lookahead_enabled() if lookahead is None else lookahead) \
-        and not gpuvarianten.is_vaapi(v)
-    if use_lookahead:
-        # lookahead heeft minstens zoveel frames in het videogeheugen nodig als hij vooruitkijkt
-        extra_hw_frames = max(extra_hw_frames, lookahead_depth(klasse) + 8)
     if klasse == "2160":
         # 64 4K-p010-frames ≈ 800 MB videogeheugen per job; de A310 heeft 4 GB voor alles.
-        extra_hw_frames = min(extra_hw_frames, GPU_UHD_HW_FRAMES + (
-            lookahead_depth("2160") if use_lookahead else 0))
+        extra_hw_frames = min(extra_hw_frames, GPU_UHD_HW_FRAMES)
     hdr10 = bool(info.get("is_hdr10"))
     floor = gpu_bitrate_floor(klasse, hdr10)
     if rate <= 0 and gpuvarianten.is_vaapi(v):
@@ -536,7 +499,6 @@ def encode_gpu(
             *gpuvarianten.codec_args(v),
             *rate_args,
             *preset,
-            *(lookahead_args(klasse) if use_lookahead else []),
             *([] if gpuvarianten.is_vaapi(v) else gpu_tuning_args()),
             *kleur,
             *dv_strip_args(besluit),
