@@ -154,8 +154,12 @@ def build_plan(
     *,
     trial_only: bool = False,
     info: dict[str, Any] | None = None,
+    honor_learning: bool = True,
 ) -> dict[str, Any]:
-    """De beslissing van beslissen.py met reden, zonder iets uit te voeren."""
+    """De beslissing van beslissen.py met reden, zonder iets uit te voeren.
+
+    ``honor_learning=False``: de gebruiker kiest zelf de GPU ("Naar GPU"); het geleerde
+    "deze reeks via de CPU" geldt dan niet voor deze ene job."""
 
     info = info or enriched_probe(path)
     from app import routeleer
@@ -163,7 +167,7 @@ def build_plan(
     gpu_ok = bool(capabilities["lanes"]["gpu"]["enabled"])
     # Zelflerende route (gebruikersrapport: anime half afgekeurd op de GPU): een reeks waar de
     # GPU de VMAF-doelwaarde al twee keer niet haalde, gaat direct via de CPU.
-    gpu_block = routeleer.gpu_block_reason(str(path)) if gpu_ok else None
+    gpu_block = routeleer.gpu_block_reason(str(path)) if gpu_ok and honor_learning else None
     overrides = to_profile_inst(
         policy, gpu_lane_available=gpu_ok and gpu_block is None,
         skip_thresholds=thresholds_skipped(policy, container_mode=settings.container_mode))
@@ -475,6 +479,100 @@ def create_job(
         ("ingepland" if executable else "overgeslagen", decision_id),
     )
     return job_id
+
+
+# Afgekeurd op kwaliteit (gebruikersrapport 1.3.5: ±690 anime-jobs): VMAF/SSIM te laag, de
+# GPU haalde het niet zonder andere route, of de bitrate-ondergrens.
+REJECTED_SQL = (
+    "j.status IN ('mislukt','overgeslagen') AND (COALESCE(j.foutsoort,'') IN "
+    "('KwaliteitGpu','KwaliteitsOndergrens') OR COALESCE(j.fout,'') LIKE 'Kwaliteit%' "
+    "OR COALESCE(j.fout,'') LIKE '%VMAF%')"
+)
+
+
+def rejected_job_ids(database: Database, limit: int = 5000) -> list[int]:
+    rows = database.fetch_all(
+        f"SELECT j.id FROM job j WHERE j.mg_bron='mediaguard' AND {REJECTED_SQL} "
+        "ORDER BY j.id LIMIT ?", (limit,))
+    return [int(row["id"]) for row in rows]
+
+
+def replan(
+    database: Database,
+    settings: Settings,
+    capabilities: dict[str, Any],
+    job_id: int,
+    *,
+    lane: str | None = None,
+) -> dict[str, Any]:
+    """Bepaal route en encoder opnieuw met het huidige beleid en de huidige instellingen
+    (gebruikersrapport 1.3.5, bug 2/3). Schrijft niets; ``apply_replan`` legt het vast.
+    Met ``lane`` kiest de gebruiker de baan zelf. Raakt nooit het bronbestand."""
+
+    row = database.fetch_one(
+        "SELECT j.id,j.status,j.mg_bron,j.mg_policy,j.mg_vervangbaar,j.besluit_id,"
+        "f.pad,f.probe,b.encoder AS oud_encoder,b.baan AS oude_baan "
+        "FROM job j JOIN bestand f ON f.id=j.bestand_id JOIN besluit b ON b.id=j.besluit_id "
+        "WHERE j.id=?", (job_id,))
+    if row is None:
+        raise BridgeError(404, "job bestaat niet")
+    if row["mg_bron"] != "mediaguard" or not row["mg_policy"]:
+        raise BridgeError(409, "alleen jobs die MediaGuard stuurde kunnen opnieuw worden gepland")
+    policy = MediaGuardPolicy.model_validate_json(str(row["mg_policy"]))
+    if lane is not None:
+        policy = policy.model_copy(update={"encoder": lane})
+    path = resolve_media_path(settings, str(row["pad"]))
+    info = _json(row["probe"])
+    if not isinstance(info, dict) or not info.get("codec") or not info.get("height"):
+        info = enriched_probe(path)
+    plan = build_plan(settings, capabilities, path, policy, info=info,
+                      honor_learning=lane != "gpu")
+    decision = Besluit.model_validate(plan["decision"])
+    if not plan["approved_for_execution"]:
+        raise BridgeError(409, f"opnieuw plannen geeft geen encode: {decision.reden}")
+    if lane is not None and decision.baan != lane:
+        raise BridgeError(409, f"kan niet naar de {lane.upper()}: {decision.reden}")
+    return {
+        "job_id": job_id,
+        "status": str(row["status"]),
+        "besluit_id": int(row["besluit_id"]),
+        "decision": decision,
+        "policy": policy,
+        "plan": plan,
+        # nooit méér vervangbaar dan bij het aanmaken (een proefjob blijft een proefjob)
+        "replace_eligible": bool(row["mg_vervangbaar"]) and bool(plan["replace_eligible"]),
+        "old_encoder": row["oud_encoder"],
+        "old_lane": row["oude_baan"],
+        "encoder_changed": decision.encoder != row["oud_encoder"],
+    }
+
+
+def apply_replan(database: Database, result: dict[str, Any]) -> bool:
+    """Leg een ``replan``-uitkomst vast in besluit en job, alleen als de job nog dezelfde
+    status heeft (anders is hij intussen gestart). Het commando wordt bij de start opnieuw
+    opgebouwd; de oude opbouw (``commando``) en de herkansingsvlaggen vervallen."""
+
+    decision: Besluit = result["decision"]
+    with database.connection() as conn:
+        changed = conn.execute(
+            """
+            UPDATE job SET baan=?,mg_policy=?,mg_inst=?,mg_vervangbaar=?,mg_waarschuwingen=?,
+                           commando=NULL,omgeleid=0,kwaliteit_herkansd=0,route_wissel=0
+            WHERE id=? AND status=?
+            """,
+            (decision.baan or "cpu", result["policy"].model_dump_json(),
+             json.dumps(result["plan"]["profile_overrides"], ensure_ascii=False),
+             int(result["replace_eligible"]),
+             json.dumps(result["plan"]["warnings"], ensure_ascii=False),
+             result["job_id"], result["status"]),
+        ).rowcount
+        if changed:
+            conn.execute(
+                "UPDATE besluit SET actie=?,baan=?,encoder=?,reden=?,payload=? WHERE id=?",
+                (decision.actie, decision.baan or None, decision.encoder or None,
+                 decision.reden, decision.model_dump_json(), result["besluit_id"]))
+        conn.commit()
+    return bool(changed)
 
 
 def _json(value: object) -> Any:
