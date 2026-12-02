@@ -30,8 +30,9 @@ from mediaguard.settings_registry import REGISTRY
 router = APIRouter(prefix="/api/v1/hooks", tags=["hooks"])
 MAX_BODY = 2 * 1024 * 1024
 # De hookwacht wacht 2,5 s op core en de fork 3 s op de wachter (aio.py). Core antwoordt binnen
-# deze tijd, desnoods met 503: dan past de wachter de noodstopregel en de fork zijn fail policy
-# toe. Een import of grab wacht zo nooit op een trage of net gestarte core.
+# deze tijd: pre-grab desnoods met 503 (de wachter past de noodstopregel en de fork zijn fail
+# policy toe), pre-import met een uitstel (BUSY_DEFER, nooit 503). Een import of grab wacht zo
+# nooit op een trage of net gestarte core.
 HOOK_BUDGET_S = 1.5
 SCHEMA_BUDGET_S = 0.5  # de schemacontrole vooraf (app.SchemaRecovery); samen < 2,5 s
 # Eigen threads, los van de threadpool van de gewone API: lange UI-verzoeken houden de hooks
@@ -97,7 +98,8 @@ async def _json(request: Request) -> dict[str, Any]:
 
 
 async def _decide(request: Request, ctx: AppContext, decide: Any) -> dict[str, Any]:
-    """Lees, controleer en beslis binnen :data:`HOOK_BUDGET_S`; anders 503. ``ctx`` komt
+    """Lees, controleer en beslis binnen :data:`HOOK_BUDGET_S`; anders uitstel (pre-import)
+    of 503 (pre-grab). ``ctx`` komt
     rechtstreeks uit de app: een gewone ``Depends`` zou ook via de API-threadpool lopen."""
     try:
         async with asyncio.timeout(HOOK_BUDGET_S):
