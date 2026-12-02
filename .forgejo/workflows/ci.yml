@@ -220,7 +220,7 @@ jobs:
       - name: Testafhankelijkheden in de gekozen Python-versie installeren
         run: |
           python -m venv "$RUNNER_TEMP/encoder-python"
-          "$RUNNER_TEMP/encoder-python/bin/pip" install -e "$MG_CI_BRON/services/encoder[test]"
+          "$RUNNER_TEMP/encoder-python/bin/pip" install -e "$MG_CI_BRON/services/encoder[test]" -e "$MG_CI_BRON/apps/core"
           echo "$RUNNER_TEMP/encoder-python/bin" >> "$GITHUB_PATH"
       - name: ruff + mypy
         working-directory: ${{ steps.bron.outputs.pad }}/services/encoder
@@ -236,7 +236,7 @@ jobs:
           tests/test_mediaguard_storage_guard.py tests/test_scanscheduler.py
           tests/test_smb_helper.py tests/test_ai_controller.py tests/test_integraties.py
           tests/test_verificatie.py tests/test_systeem.py tests/test_playback_hold.py
-          tests/test_encodehervatting.py tests/test_vmaf_uitlijning.py
+          tests/test_encodehervatting.py tests/test_vmaf_uitlijning.py tests/test_baanknop_gateway.py
           tests/test_api.py::test_elke_jobstatus_heeft_een_label_in_de_web_ui
           tests/test_api.py::test_opnieuw_proberen_bewaart_onderbroken_beeldwerk
           tests/test_uitvoerder.py::test_hdr_wordt_pas_na_verificatie_atomisch_vervangen
