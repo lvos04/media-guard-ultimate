@@ -33,7 +33,9 @@ async def _run(jc: jobs.JobContext) -> dict[str, Any]:
         return result
     if result.get("remaining"):
         if result.get("waiting"):
-            raise jobs.Waiting(runner.waiting_nl(str(result["waiting"]), jc.app), 600)
+            # het zoektempo is per minuut: niet 10 minuten wachten (anders 6 per 10 min)
+            delay = 60 if result["waiting"] == "zoektempo (continu)" else 600
+            raise jobs.Waiting(runner.waiting_nl(str(result["waiting"]), jc.app), delay)
         raise jobs.RetryLater("volgende batch", 5)
     return result
 

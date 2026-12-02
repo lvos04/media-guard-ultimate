@@ -316,7 +316,14 @@ async def test_zoektempo_hooguit_6_per_minuut(client, ctx, opt, tmp_path):
     assert len(opt.arr.commands) == runner.CONTINUOUS_SEARCHES_PER_MIN == 6
     assert "zoektempo (continu)" in r["deferred"]
     r = await runner.run_batch(ctx, plan_id)  # zelfde minuut: niets erbij
-    assert len(opt.arr.commands) == 6
+    assert len(opt.arr.commands) == 6 and r["waiting"] == "zoektempo (continu)"
+    # de job wacht dan één minuut, niet de gewone 10
+    job = ctx.db.fetch_one("SELECT id FROM jobs WHERE job_type='optimize.run'")
+    ctx.db.execute("UPDATE jobs SET run_after=NULL WHERE id=?", (job["id"],))
+    await jobs.JobRunner(ctx).run_until_idle()
+    row = ctx.db.fetch_one("SELECT run_after FROM jobs WHERE id=?", (job["id"],))
+    wait = datetime.fromisoformat(row["run_after"]) - datetime.now(UTC)
+    assert timedelta(seconds=30) < wait <= timedelta(seconds=61)
 
 
 async def test_hooguit_10_lopende_downloads_tot_import(client, ctx, opt, tmp_path, monkeypatch):
