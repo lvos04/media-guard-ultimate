@@ -518,9 +518,10 @@ def test_pauzeren_en_hervatten_zijn_gescheiden(client: TestClient) -> None:
     assert client.get("/api/modus").json()["beslisser"] == "encoder"
 
 
-def test_job_baan_wijzigen_is_niet_meer_mogelijk(client: TestClient) -> None:
-    response = client.patch("/api/jobs/1", json={"baan": "gpu"})
-    assert response.status_code == 422
+def test_job_baan_alleen_gpu_of_cpu(client: TestClient) -> None:
+    # sinds 1.3.6 mag de baan weer via PATCH (herplannen, zie test_herplannen.py)
+    assert client.patch("/api/jobs/1", json={"baan": "tpu"}).status_code == 422
+    assert client.patch("/api/jobs/1", json={"baan": "gpu"}).status_code == 404
 
 
 def test_profielnaam_dubbel_en_canaryconfig_geven_nette_fouten(client: TestClient) -> None:

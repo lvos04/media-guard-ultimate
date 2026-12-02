@@ -1905,8 +1905,9 @@ async def run_job(
             if succeeded:
                 commandos.mark_lookahead_broken()
                 append_job_log(database, job_id, "waarschuwing",
-                               "Zonder lookahead lukte het wel: de GPU-driver weigert hem; "
-                               "lookahead staat uit tot de volgende start van de engine.")
+                               "Zonder lookahead lukte het wel: de GPU-driver weigert hem bij "
+                               "deze ratemodus; lookahead staat daarvoor uit tot de volgende "
+                               "start van de engine (bij LA_ICQ kan hij wel).")
         if (not succeeded and command_override is None and decision.encoder == "av1_qsv"
                 and "-hwaccel" in arguments):
             # Hardwaredecode is op echte hardware niet overal getest: faalt hij, dan

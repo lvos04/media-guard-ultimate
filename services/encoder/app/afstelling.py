@@ -79,7 +79,8 @@ KNOBS: tuple[Knob, ...] = (
          "beslist."),
     Knob("gpu_ratemodus", "keuze", "vbr", None, None, None, "GPU-ratemodus",
          "VBR (standaard): doelbitrate uit het proefstuk. LA_ICQ (variant D): vaste "
-         "kwaliteitswaarde met de lookahead, de bitrate van VBR als plafond (-maxrate).",
+         "kwaliteitswaarde met de lookahead, zonder bitrateplafond en zonder VMAF-sturing "
+         "(met -maxrate valt av1_qsv terug op een vaste QP).",
          (("vbr", "VBR (doelbitrate)"), ("la_icq", "LA_ICQ (kwaliteitswaarde)"))),
     Knob("gpu_global_quality", "int", 22, 1, 51, None, "GPU-kwaliteitswaarde (LA_ICQ)",
          "Alleen bij ratemodus LA_ICQ (-global_quality); lager is beter en groter. "

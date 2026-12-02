@@ -337,7 +337,8 @@ GPU_PRESETS = {"2160": "slow", "1080": "veryslow", "720": "veryslow"}
 # Vooruitkijken (lookahead + extbrc + adaptieve I/B-frames): ± halve snelheid, zichtbaar
 # betere kwaliteit per MB. Weigert de driver het, dan valt de job binnen dezelfde poging
 # terug en blijft het voor deze sessie uit (zie uitvoerder).
-_LOOKAHEAD_STATE: dict[str, bool] = {"broken": False}
+# per ratemodus: de iHD-driver weigert VBR+lookahead voor AV1 (VDEnc), ICQ+lookahead niet
+_LOOKAHEAD_STATE: dict[str, bool] = {}
 
 
 def lookahead_depth(klasse: str) -> int:
@@ -352,11 +353,14 @@ def lookahead_depth(klasse: str) -> int:
 def lookahead_enabled() -> bool:
     from app import afstelling
 
-    return bool(afstelling.get("gpu_lookahead")) and not _LOOKAHEAD_STATE["broken"]
+    return (bool(afstelling.get("gpu_lookahead"))
+            and not _LOOKAHEAD_STATE.get(str(afstelling.get("gpu_ratemodus"))))
 
 
 def mark_lookahead_broken() -> None:
-    _LOOKAHEAD_STATE["broken"] = True
+    from app import afstelling
+
+    _LOOKAHEAD_STATE[str(afstelling.get("gpu_ratemodus"))] = True
 
 
 def lookahead_args(klasse: str) -> list[str]:
@@ -380,16 +384,15 @@ def gpu_tuning_args() -> list[str]:
 
 
 def gpu_rate_args(target: int, *, vaapi: bool) -> list[str]:
-    """Standaard VBR (``-b:v`` met plafond). Variant D ``la_icq``: kwaliteitswaarde
-    (``-global_quality``) met hetzelfde plafond als ``-maxrate``; samen met de lookahead is
-    dat LA_ICQ. NIET GEVALIDEERD op een Arc: FFmpeg kan met -maxrate voor QVBR kiezen; de
-    encodelog ('ratecontrol') laat zien wat de driver echt doet."""
+    """Standaard VBR (``-b:v`` met plafond). Variant D ``la_icq``: alleen ``-global_quality``
+    (ICQ; met de lookahead LA_ICQ). Bewust zonder ``-maxrate``/``-bufsize``: daarmee kiest
+    FFmpeg 8 voor av1_qsv CQP met een vaste QP en negeert het de kwaliteitswaarde (gemeten op
+    een Intel-iGPU met de iHD-driver). Gevolg: geen bitrateplafond en geen VMAF-sturing."""
     from app import afstelling
 
-    ceiling = ["-maxrate", f"{target * 5 // 2}k", "-bufsize", f"{target * 4}k"]
     if not vaapi and afstelling.get("gpu_ratemodus") == "la_icq":
-        return ["-global_quality", str(int(afstelling.get("gpu_global_quality"))), *ceiling]
-    return ["-b:v", f"{target}k", *ceiling]
+        return ["-global_quality", str(int(afstelling.get("gpu_global_quality")))]
+    return ["-b:v", f"{target}k", "-maxrate", f"{target * 5 // 2}k", "-bufsize", f"{target * 4}k"]
 # kbit/s: gemiddelde nooit lager (VBR). HDR 4K iets hoger vanwege 10-bit PQ-gradiënten.
 GPU_BITRATE_FLOOR = {"720": 900, "1080": 1500, "2160": 5000}
 GPU_BITRATE_FLOOR_HDR_2160 = 7000
