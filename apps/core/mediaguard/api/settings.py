@@ -192,9 +192,10 @@ def simulate(body: SimulateBody, _: Principal = Depends(require_viewer),
                     ctx.config.set(c.scope_type, c.scope_id, c.key, c.value, "simulate")
             after = {k: ctx.config.effective(k, body.context)["value"] for k in keys}
         finally:
+            # eerst: ook als de rollback faalt, mag de cache de gesimuleerde waarden niet houden
+            ctx.config.invalidate()
             conn.execute("ROLLBACK TO simulate")
             conn.execute("RELEASE simulate")
-            ctx.config.invalidate()  # cache mag de teruggedraaide waarden niet onthouden
     return {"before": before, "after": after}
 
 

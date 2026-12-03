@@ -664,6 +664,7 @@ def _map_error(exc: Exception) -> Error:
 
 
 _DOLLAR_TAG = re.compile(r"\$[A-Za-z_]*\$")
+_SAVEPOINT_SQL = re.compile(r"\s*(SAVEPOINT|RELEASE|ROLLBACK\s+TO)\b", re.IGNORECASE)
 
 
 @functools.lru_cache(maxsize=4096)
@@ -785,7 +786,9 @@ class PgConnection:
     def _run(self, call: Any, query: str, args: Any) -> None:
         from psycopg import Error as PgError
 
-        if not self.savepoints:
+        if not self.savepoints or _SAVEPOINT_SQL.match(query):
+            # Eigen SAVEPOINT/RELEASE/ROLLBACK TO van de aanroeper niet omhullen: RELEASE van
+            # mg_stmt zou zijn savepoint meteen vernietigen (api/settings.py simulate).
             try:
                 call(query, args)
             except PgError as exc:
