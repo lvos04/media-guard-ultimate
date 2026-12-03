@@ -69,6 +69,7 @@ GEVALLEN = [
     "proeven behoud",
     "proeven archieffout",
     "proeven oude-client",
+    "proeven oude-client 2027-12-01T12:00:00+00:00",
     "proeven terugvalcursor",
     "proeven gelijktijdig",
     "lege-pagina",
@@ -172,6 +173,8 @@ def test_reviewproef(tmp_path, historie, geval):
     env = proefomgeving(tmp_path, historie, REPO)
     if programma == "archiefrotatie" and args:
         env["PROEF_ARCHIEFKLOK"] = args.pop()
+    if programma == "proeven" and len(args) == 2:
+        env["PROEF_KLOK"] = args.pop()
     if programma == "kijkpunten":
         cmd = [
             "-m",
