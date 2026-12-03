@@ -36,9 +36,10 @@ def _checked(result: int) -> int:
 
 
 def config_access(config: Path, service: str) -> list[Path]:
-    """Appdatamappen met lees- en schrijfrecht per dienst. Onbekende dienst: alleen de
-    gedeelde interne token, zodat een fork nooit bij secrets.key, app.db of een andere fork kan."""
-    # In de functie: aio start dit bestand als script; een import bovenaan wordt een kringimport.
+    """Appdatamappen met lees- en schrijfrecht per dienst. Onbekende dienst: niets, zodat een
+    fork nooit bij secrets.key, app.db, de interne token of een andere fork kan."""
+    # In de functie: aio start dit bestand als los script, dus pas hier is mediaguard nodig.
+    # Een ImportError stopt de start met de nette melding onderaan (fail closed).
     from mediaguard.aio import FORKS
 
     if service in {instance for instance, _kind, _port in FORKS}:
@@ -47,7 +48,7 @@ def config_access(config: Path, service: str) -> list[Path]:
         own = ("encode", "logs")
     else:
         own = ()
-    return [config / "secrets" / "internal", *(config / name for name in own)]
+    return [config / name for name in own]
 
 
 def restrict(config: Path, work: Path, data: Path, service: str = "") -> None:
@@ -65,7 +66,7 @@ def restrict(config: Path, work: Path, data: Path, service: str = "") -> None:
         private = (core.resolve(), (config / "secrets" / "core").resolve())
         # Andere top-level koppelingen blijven bruikbaar voor de media- en GPU-diensten.
         # Geef nooit een voorouder van de privémap vrij. Binnen appdata alleen de eigen
-        # dienstmappen en de gedeelde interne token. Forksleutels staan al in hun env.
+        # dienstmappen. Forksleutels staan al in hun env.
         paths = [*Path("/").iterdir(), work, data, Path(sys.prefix), Path.cwd(),
                  *config_access(config, service)]
         readable = []
@@ -75,6 +76,10 @@ def restrict(config: Path, work: Path, data: Path, service: str = "") -> None:
             readable = [core / ("mediaguard.db" + tail) for tail in ("", "-wal", "-shm")]
         if service == "hookguard":
             readable.append(core / "hookguard")
+        if service == "encode":
+            # Alleen de encoder gebruikt de interne token (MG_INTERNAL_TOKEN_FILE), alleen lezend.
+            # Regel op de map: een vervangen token (nieuwe inode) blijft leesbaar.
+            readable.append(config / "secrets" / "internal")
         for path in paths:
             try:
                 if path.is_symlink():
@@ -103,7 +108,7 @@ def restrict(config: Path, work: Path, data: Path, service: str = "") -> None:
                 continue
             try:
                 mode = os.fstat(fd).st_mode
-                expected = stat.S_ISDIR if path.name == "hookguard" else stat.S_ISREG
+                expected = stat.S_ISDIR if path.name in {"hookguard", "internal"} else stat.S_ISREG
                 if not expected(mode):
                     raise OSError("ongeldig bestand voor de alleen-lezen kerncontrole")
                 rule = PathRule(1 << 2, fd)  # LANDLOCK_ACCESS_FS_READ_FILE
@@ -122,5 +127,5 @@ if __name__ == "__main__":
         restrict(*(Path(p) for p in sys.argv[1:4]), service=service)
         if len(sys.argv) > 5:
             os.execvpe(sys.argv[5], sys.argv[5:], os.environ)
-    except OSError as exc:
+    except (OSError, ImportError) as exc:
         sys.exit(f"De dienst kon niet afgeschermd starten: {exc}")

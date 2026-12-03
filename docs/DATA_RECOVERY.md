@@ -306,9 +306,11 @@ of hoger ondersteunt. De kernel schermt de kerngeheimen, terugzetkopieën en tij
 kernbestanden af voor alle zeven nevendiensten. De encoder en hookwacht kunnen de actieve
 SQLite-bestanden lezen voor de schemacontrole. De hookwacht leest ook zijn noodstopvlag.
 Binnen de appdata krijgt elke nevendienst alleen zijn eigen map: een Sonarr- of Radarr-fork
-alleen `/config/<eigen naam>`, de encoder alleen `/config/encode` en `/config/logs`. De hookwacht
-en een onbekende dienst krijgen daar niets extra. Een fork kan dus niet bij `secrets.key`, `app.db`,
-de map van een andere fork of de logs.
+alleen `/config/<eigen naam>`, de encoder alleen `/config/encode` en `/config/logs`. Alleen de
+encoder mag de interne token lezen (niet wijzigen). De hookwacht en een onbekende dienst krijgen
+daar niets extra. Een fork kan dus niet bij `secrets.key`, `app.db`, de interne token, de map van
+een andere fork of de logs. De omgeving van een andere dienst (`/proc/<pid>/environ`) weigert de
+kernel hem ook.
 
 Die gewone back-ups bevatten de opgeslagen wachtwoorden en API-sleutels **versleuteld**;
 de sleutel daarvoor (`core/secret.key`) en de gegenereerde sleutels (`secrets/`) staan er
