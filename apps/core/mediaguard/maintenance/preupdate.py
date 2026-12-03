@@ -31,6 +31,7 @@ import contextlib
 import errno
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -86,6 +87,7 @@ _ENC_VERSION = re.compile(r"^(\d+)_")
 _ENGINE_FILE = r"[a-zA-Z0-9][a-zA-Z0-9_.-]*\.db"
 _ASIDE_NAME = re.compile(r"[0-9]{8}T[0-9]{6}Z(?:-[0-9]+)?")
 _SQLITE_TAILS = ("", "-wal", "-shm", "-journal")
+LOGGER = logging.getLogger(__name__)
 
 
 class SetError(Exception):
@@ -2540,8 +2542,35 @@ def check_offline_schema(path: Path) -> None:
                      work=path.parent)
 
 
+def check_pg(core: Path) -> None:
+    """Beslisregel voor een door 1.4.0 omgezette datamap (``schema.pg_status`` + de SQLite-rij).
+    Alleen lezen; bij elke twijfel ``schema.ConvertedToPg``. Geen ``checked_database``: dit draait
+    bij elke start, in de AIO als de app-gebruiker: een ``-shm`` krijgt de juiste eigenaar."""
+    reason, expected = schema.pg_status(core)
+    if reason is None and expected is not None:
+        row = None
+        try:
+            uri = f"{(core / 'mediaguard.db').resolve().as_uri()}?mode=ro"
+            with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
+                conn.execute("PRAGMA query_only=1")
+                row = conn.execute(
+                    "SELECT value_json FROM system_state WHERE key='pg_export'").fetchone()
+        except sqlite3.Error:
+            pass
+        if not schema.pg_token_matches(row[0] if row else None, expected):
+            reason = "export hoort niet bij deze database"
+    if reason is not None:
+        LOGGER.warning("omzetting naar 1.4.0: %s; alleen-lezen", reason)
+        raise schema.ConvertedToPg()
+
+
+def pg_guard(config_root: Path) -> None:
+    check_pg(config_root / "core")
+
+
 def resume_standalone_start(core: Path, migrations: Path) -> Path | None:
     """Een losse kern kan de vroege archivering van alleen haar eigen database hervatten."""
+    check_pg(core)
     try:
         if (core / STAGE_MARKER).exists() and (_request(core) is None or swapping(core)):
             raise SetError(MANUAL_CHOICE if manual_choice_pending(core)
@@ -2578,11 +2607,13 @@ def requires_inspection(config_root: Path) -> bool:
     core = config_root / "core"
     return any(os.path.lexists(core / name) for name in (
         "mediaguard.db", COMMIT_ORIGIN, COMMIT_MARKER, COMMIT_STEP, STAGE_MARKER,
-    )) or any((config_root / "encode").glob("*.db"))
+    )) or any(map(os.path.lexists, schema.pg_status_files(core))) or any(
+        (config_root / "encode").glob("*.db"))
 
 
 def inspect_schema(config_root: Path, *, core_migrations: Path = MIGRATIONS_DIR,
                    encoder_migrations: Path | None) -> tuple[tuple[str, str] | None, bool]:
+    pg_guard(config_root)
     core = config_root / "core"
     try:
         _interrupted_commit(core, finish=False)
@@ -2621,6 +2652,7 @@ def snapshot_before_start(config_root: Path, *, core_migrations: Path,
                           migrate_core: bool = False) -> Path | None:
     """Supervisor, vóór de start van de diensten: staat er een migratie open (core of AV1-
     engine), verifieer dan de set met beide databases vóór het vrijgeven van de start."""
+    pg_guard(config_root)
     with config_locks(config_root):
         core_db = config_root / "core" / "mediaguard.db"
         previous = _interrupted_commit(core_db.parent)
@@ -2685,12 +2717,12 @@ def main(argv: list[str] | None = None) -> int:  # pragma: no cover - aangeroepe
 
     p = argparse.ArgumentParser(prog="python -m mediaguard.maintenance.preupdate")
     sub = p.add_subparsers(dest="cmd", required=True)
-    for cmd in ("inspect", "snapshot", "upgrade"):
+    for cmd in ("inspect", "snapshot", "upgrade", "pg-guard"):
         action = sub.add_parser(cmd)
         action.add_argument("--config", required=True, type=Path)
         action.add_argument("--core-migrations", required=True, type=Path)
         action.add_argument("--encoder-migrations", type=Path)
-        if cmd != "inspect":
+        if cmd not in ("inspect", "pg-guard"):
             action.add_argument("--version", required=True)
     restore = sub.add_parser("zet-klaar", help="Maak de gecontroleerde terugzetkopieën")
     restore.add_argument("--kernmap", required=True, type=Path)
@@ -2740,6 +2772,9 @@ def main(argv: list[str] | None = None) -> int:  # pragma: no cover - aangeroepe
                 for entry in info["files"]:
                     print(f"{entry['staged']} → {entry['live']}")
                 return 0
+        if a.cmd == "pg-guard":
+            pg_guard(a.config)
+            return 0
         if a.cmd == "inspect":
             inspect_schema(a.config, core_migrations=a.core_migrations,
                            encoder_migrations=a.encoder_migrations)
@@ -2747,6 +2782,9 @@ def main(argv: list[str] | None = None) -> int:  # pragma: no cover - aangeroepe
         made = snapshot_before_start(a.config, core_migrations=a.core_migrations,
                                      encoder_migrations=a.encoder_migrations,
                                      app_version=a.version, migrate_core=a.cmd == "upgrade")
+    except schema.ConvertedToPg as exc:
+        print(str(exc), file=sys.stderr)
+        return schema.EXIT_CODE_PG
     except schema.SchemaTooNew as exc:
         print(str(exc), file=sys.stderr)
         return schema.EXIT_CODE

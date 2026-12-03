@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.3.8 (hotfix)
+
+- **Wacht op de omzetting naar 1.4.0:** heeft MediaGuard 1.4.0 de gegevens naar PostgreSQL
+  omgezet (bestand `core/pg-status.json` of `core/postgres/pg-status.json`), dan start 1.3.8
+  alleen-lezen met de melding „Deze gegevens zijn omgezet naar MediaGuard 1.4.0 …”, tot 1.4.0 een
+  passende export naar SQLite heeft gemaakt (Onderhoud → Terug naar 1.3.x voorbereiden). Elke twijfel
+  (één bestand, een beschadigd bestand, geen export, een export die niet bij de database hoort)
+  betekent alleen-lezen. 1.3.8 schrijft geen van deze bestanden, voert dan geen klaargezet herstel uit
+  en repareert niets. Geen schemawijziging. Zonder deze bestanden verandert er niets.
+
 ## 1.3.7 (hotfix)
 
 Voor wie van 1.2.2 of 1.3.6 komt. Het schema is gelijk aan dat van 1.3.6; er zijn geen nieuwe

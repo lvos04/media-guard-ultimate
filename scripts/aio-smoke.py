@@ -12,6 +12,9 @@ versie, met de standaard rootstart en als vaste app-gebruiker, en controleert:
 4. na een nette stop (exitcode 0) is de database intact, zijn alle migraties toegepast,
    staan de oude gegevens er nog en is er een back-up van vóór de migratie (als er iets
    te migreren viel);
+6. 1.3.8 (MG-140 §10.1): met een omzettingstoken van 1.4.0 zonder export start het image
+   alleen-lezen: health 503 met de PG-melding, de web-UI toont haar, en ``mediaguard.db`` is
+   na de stop byte-gelijk.
 5. HARDE EIS (contract 1.3 §2.3 regel 7b): **per tabel** is niets verloren. De fixture vult elk
    domein van de voortgang (encodes, wachtrij, quarantaine, herstel, wanted, geschiedenis,
    instellingen, mediaserver …); de meting van vóór de start wordt met de meting na de stop
@@ -429,6 +432,85 @@ def run(args: argparse.Namespace, root_start: bool) -> tuple[list[str], str]:
     return [f"{label}: {problem}" for problem in problems], report
 
 
+def pg_message() -> str:
+    spec = importlib.util.spec_from_file_location(
+        "mg_schema", ROOT / "apps" / "core" / "mediaguard" / "schema.py")
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.PG_MESSAGE
+
+
+def run_pg(args: argparse.Namespace) -> list[str]:
+    """Punt 6: rootstart met alleen het hoofdbestand van het omzettingstoken (geen export)."""
+    sql, _fixture = pick_fixture(Path(args.fixtures), args.version)
+    message = pg_message()
+    tmp = Path(tempfile.mkdtemp(prefix="mg-aio-smoke-pg-"))
+    testdata = tmp / "testdata"
+    config, work, data = testdata / "config", testdata / "work", testdata / "data"
+    for d in (config, work, data / "media", data / "downloads"):
+        d.mkdir(parents=True, exist_ok=True)
+    db = config / "core" / "mediaguard.db"
+    restore(sql, db)
+    (config / "core" / "pg-status.json").write_text(json.dumps({
+        "formaat": 1, "database_id": "00000000-0000-4000-8000-000000000001",
+        "omgezet_op": "2026-12-03T00:00:00Z", "omgezet_door": "1.4.0", "sqlite": {},
+        "export": None}), encoding="utf-8")
+    voor = (db.read_bytes(), db.stat().st_mtime_ns)
+    name = f"mg-aio-smoke-{os.getpid()}-pg"
+    loopback = socket.inet_ntoa(socket.INADDR_LOOPBACK.to_bytes(4, "big"))
+    base = f"http://{loopback}:{args.port}"
+    testnet = os.environ.get("MG_TEST_NETWORK")
+    netwerk = ["--network", testnet] if testnet else ["-p", f"{loopback}:{args.port}:30080"]
+    problems: list[str] = []
+    container_id, log_text = None, ""
+    try:
+        set_fixture_owner(args.image, testdata, APP_UID, APP_GID)
+        container_id = docker("run", "-d", "--name", name, *netwerk, "-e", "TZ=UTC",
+                              "-e", f"MG_HOST={loopback}", "-v", f"{config}:/config",
+                              "-v", f"{work}:/work", "-v", f"{data}:/data", args.image)
+        if testnet:
+            base = upgradebewijs().testnet_url(container_id, testnet)
+        deadline, last = time.monotonic() + args.timeout, "nog niets"
+        health = page = None
+        while time.monotonic() < deadline:
+            if docker("inspect", "-f", "{{.State.Status}}", container_id).startswith(
+                    ("exited", "dead")):
+                raise RuntimeError("container gestopt")
+            with contextlib.suppress(OSError):
+                code, body, _ = http(f"{base}/api/v1/health")
+                health = json.loads(body) if code == 503 and isinstance(body, str) else None
+                last = f"health={code}"
+                if health and health.get("message") == message:
+                    _, page, _ = http(f"{base}/login")
+                    if isinstance(page, str) and message in page:
+                        break
+            time.sleep(5)
+        else:
+            raise RuntimeError(f"geen PG-melding binnen {int(args.timeout)} s: {last}")
+        if health.get("reason_code") != "schema_nieuwer":
+            problems.append(f"reason_code {health.get('reason_code')}")
+    except (RuntimeError, OSError, ValueError, TypeError, KeyError) as exc:
+        problems.append(str(exc))
+    finally:
+        if container_id is not None:
+            subprocess.run(["docker", "stop", "-t", str(args.stop_timeout), container_id],
+                           capture_output=True, check=False)
+            logs = subprocess.run(["docker", "logs", "--tail", "200", container_id],
+                                  capture_output=True, text=True, check=False)
+            log_text = logs.stdout + logs.stderr
+            docker("rm", "-f", container_id, check=False)
+        if os.geteuid() != 0:
+            set_fixture_owner(args.image, testdata, os.getuid(), os.getgid())
+    if (db.read_bytes(), db.stat().st_mtime_ns) != voor:
+        problems.append("mediaguard.db is veranderd met een omzettingstoken")
+    if problems:
+        print("---- docker logs pg (laatste 200 regels) ----\n" + log_text, flush=True)
+    if not args.keep:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return [f"omzettingstoken: {problem}" for problem in problems]
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     p.add_argument("--image", required=True)
@@ -445,11 +527,13 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
     results = [run(args, root_start) for root_start in (True, False)]
     problems = [problem for errors, _report in results for problem in errors]
+    problems += run_pg(args)
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     lines = [f"## AIO-rooktest {args.version}", ""]
     lines += [f"- ❌ {p}" for p in problems] or [
-        "- ✅ rootstart en vaste gebruiker: diensten, procesrechten, healthcheck, versie, "
-        "inloggen, migratie, nette stop en per tabel niets verloren"
+        ("- ✅ rootstart en vaste gebruiker: diensten, procesrechten, healthcheck, versie, "
+         "inloggen, migratie, nette stop en per tabel niets verloren; met omzettingstoken "
+         "alleen-lezen")
     ]
     for label, (_errors, report) in zip(("Rootstart", "Vaste gebruiker"), results, strict=True):
         lines += ["", f"### {label}", "", report]
