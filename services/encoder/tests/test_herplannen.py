@@ -235,3 +235,67 @@ def test_bezet_mapslot_geeft_binnen_5_s_een_503_en_schrijft_niets(
         assert _plan(database, job_id) == ("wacht", "gpu", "av1_qsv", "gpu", None)
     for source, sha in sources:
         assert file_sha256(source) == sha
+
+
+def _afgekeurd_naast_wachtende_cpu(
+    client: TestClient, database: Database, configured: Settings, naam: str,
+) -> tuple[int, int, Path]:
+    """Afgekeurde GPU-job X en een daarna aangemaakte wachtende CPU-job N voor hetzelfde bestand."""
+    source = copy_into_media(configured, mg_fixture("mg-dual-audio.mkv"), f"anime/S04/{naam}.mkv")
+    afgekeurd = _create(client, source, f"{naam}-x")
+    database.execute("UPDATE job SET status='mislukt',foutsoort='KwaliteitGpu',baan='gpu',"
+                     "fout='Kwaliteit te laag: VMAF 80,1' WHERE id=?", (afgekeurd,))
+    wachtend = _create(client, source, f"{naam}-n")
+    assert _plan(database, wachtend)[:2] == ("wacht", "cpu")
+    return afgekeurd, wachtend, source
+
+
+def test_naar_gpu_vervangt_de_achtergebleven_wachtende_cpu_job_van_hetzelfde_bestand(
+    mg_client: MgClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MG-138: de afgekeurde GPU-job liet een wachtende CPU-job achter; "Naar GPU" werd met
+    "bewaakt dit bestand al met status wacht" overgeslagen. Nu neemt de afgekeurde job zijn
+    plaats in en wordt de lege CPU-job afgebroken: één encode, geen voortgang verloren."""
+    client, database, configured = mg_client
+    afgekeurd, wachtend, source = _afgekeurd_naast_wachtende_cpu(
+        client, database, configured, "vervang")
+    before = file_sha256(source)
+    _gpu_on(client, monkeypatch)
+
+    response = client.post("/api/jobs/opnieuw-plannen",
+                           json={"ids": [afgekeurd], "baan": "gpu"}, headers=HEADERS)
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert not body["overgeslagen"], body
+    assert body["gepland"][0]["vervangen"] == [wachtend]
+    assert _plan(database, afgekeurd)[:3] == ("wacht", "gpu", "av1_qsv")
+    oud = database.fetch_one("SELECT status,fout FROM job WHERE id=?", (wachtend,))
+    assert oud is not None and oud["status"] == "afgebroken" and "Vervangen door" in oud["fout"]
+    actief = database.fetch_all(
+        "SELECT id FROM job WHERE bestand_id=(SELECT bestand_id FROM job WHERE id=?) "
+        "AND status IN ('wacht','bezig','verifieren','wacht_op_commit')", (afgekeurd,))
+    assert [int(r["id"]) for r in actief] == [afgekeurd]
+    assert file_sha256(source) == before
+
+
+def test_wachtende_cpu_job_met_voortgang_of_andere_afgekeurde_job_blijft_blokkeren(
+    mg_client: MgClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, database, configured = mg_client
+    afgekeurd, wachtend, _ = _afgekeurd_naast_wachtende_cpu(client, database, configured, "blok")
+    _gpu_on(client, monkeypatch)
+    database.execute("UPDATE job SET percent=40 WHERE id=?", (wachtend,))
+    skipped = client.post("/api/jobs/opnieuw-plannen", json={"ids": [afgekeurd], "baan": "gpu"},
+                          headers=HEADERS).json()["overgeslagen"]
+    assert skipped[0]["id"] == afgekeurd
+    assert f"Job {wachtend} bewaakt dit bestand al met status wacht" in skipped[0]["reden"]
+    assert "voortgang" in skipped[0]["reden"]
+    assert _plan(database, wachtend)[0] == "wacht"
+    # geen kwaliteitsafkeuring (schijf vol) of geen GPU-keuze: ook geen vervanging
+    database.execute("UPDATE job SET percent=0 WHERE id=?", (wachtend,))
+    database.execute("UPDATE job SET foutsoort=NULL,fout='schijf vol' WHERE id=?", (afgekeurd,))
+    skipped = client.post("/api/jobs/opnieuw-plannen", json={"ids": [afgekeurd], "baan": "gpu"},
+                          headers=HEADERS).json()["overgeslagen"]
+    assert "een dubbele encode is geblokkeerd" in skipped[0]["reden"]
+    assert _plan(database, wachtend)[0] == "wacht"

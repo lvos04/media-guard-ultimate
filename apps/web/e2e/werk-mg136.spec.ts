@@ -60,8 +60,8 @@ test("Naar GPU/CPU: wachtend via PATCH, mislukt via opnieuw plannen, lopend met 
   await page.getByLabel("Job 12 selecteren").check();
   await page.getByLabel("Job 13 selecteren").check();
   await page.getByRole("button", { name: "Naar GPU" }).click();
-  await expect(page.getByText("2 jobs verplaatst naar GPU")).toBeVisible();
-  await expect(page.getByText("1 niet verplaatst naar GPU: een lopende of klare job")).toBeVisible();
+  await expect(page.getByText("2 gepland naar GPU, 1 overgeslagen")).toBeVisible();
+  await expect(page.getByTestId("skipped-report").getByText("Job 13: een lopende of klare job kan niet van baan wisselen")).toBeVisible();
   expect(calls).toEqual([
     { method: "PATCH", path: "/jobs/11", body: { baan: "gpu" } },
     { method: "POST", path: "/jobs/opnieuw-plannen", body: { ids: [12], baan: "gpu" } },
@@ -69,7 +69,7 @@ test("Naar GPU/CPU: wachtend via PATCH, mislukt via opnieuw plannen, lopend met 
   calls.length = 0;
   await page.getByLabel("Job 12 selecteren").check();
   await page.getByRole("button", { name: "Naar CPU" }).click();
-  await expect(page.getByText("1 jobs verplaatst naar CPU")).toBeVisible();
+  await expect(page.getByText("1 gepland naar CPU, 0 overgeslagen")).toBeVisible();
   expect(calls).toEqual([{ method: "POST", path: "/jobs/opnieuw-plannen", body: { ids: [12], baan: "cpu" } }]);
 });
 
@@ -79,8 +79,8 @@ test("alle afgekeurde jobs in één keer opnieuw plannen naar de GPU (bug 3)", a
   await mockEngine(page, calls);
   await page.goto("/av1/wachtrij?status=mislukt");
   await page.getByRole("button", { name: "Alle afgekeurde naar GPU" }).click();
-  await expect(page.getByText("689 van 690 jobs opnieuw gepland")).toBeVisible();
-  await expect(page.getByText("bijvoorbeeld #7: kan niet naar de GPU: DV-route")).toBeVisible();
+  await expect(page.getByText("689 gepland, 1 overgeslagen")).toBeVisible();
+  await expect(page.getByTestId("skipped-report").getByText("Job 7: kan niet naar de GPU: DV-route")).toBeVisible();
   expect(calls).toEqual([{ method: "POST", path: "/jobs/opnieuw-plannen", body: { alle_afgekeurd: true, baan: "gpu" } }]);
   await page.getByLabel("Job 12 selecteren").check();
   await page.getByRole("button", { name: "Opnieuw plannen", exact: true }).click();
