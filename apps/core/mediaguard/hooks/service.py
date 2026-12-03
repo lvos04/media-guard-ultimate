@@ -16,6 +16,7 @@ import logging
 import threading
 import time
 from collections import deque
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from mediaguard import emergency, jobs
@@ -233,8 +234,9 @@ def _recent_same_grab(ctx: AppContext, instance_id: str, title: str,
     rows = ctx.db.fetch_all(
         "SELECT download_id, indexer, received_at FROM release_provenance WHERE "
         "instance_id=? AND event_type='Grab' AND lower(release_title)=lower(?) AND "
-        "datetime(received_at) >= datetime('now', ?)",
-        (instance_id, title, f"-{RECENT_GRAB_HOURS} hours"))
+        "received_at >= ?",  # utcnow()-tekst: lexicaal = chronologisch
+        (instance_id, title, (datetime.now(UTC) - timedelta(hours=RECENT_GRAB_HOURS)).isoformat(
+            timespec="seconds")))
     if not rows:
         return None
     outcomes = ctx.state_get("download_outcomes", {}) or {}
@@ -421,8 +423,9 @@ def _pre_import(ctx: AppContext, instance_id: str, body: dict[str, Any]) -> dict
 def record_false_claim(ctx: AppContext, instance_id: str, title: str, group: str | None,
                        claim: str, observed: list[str]) -> None:
     ctx.db.execute(
-        "INSERT OR IGNORE INTO audio_claim_failures(instance_id,release_title_norm,"
-        "release_group,claim,observed_languages,detected_at) VALUES (?,?,?,?,?,?)",
+        "INSERT INTO audio_claim_failures(instance_id,release_title_norm,"
+        "release_group,claim,observed_languages,detected_at) VALUES (?,?,?,?,?,?) "
+        "ON CONFLICT DO NOTHING",
         (instance_id, _title_norm(title), group, claim, ",".join(observed), utcnow()))
 
 
@@ -512,19 +515,20 @@ def store_webhook(ctx: AppContext, instance_id: str, payload: dict[str, Any]) ->
             # episodeFile) vat een import samen die per bestand al binnenkwam
             prior = conn.execute(
                 "SELECT id, analysis_job_id FROM import_events WHERE instance_id=? AND "
-                "series_id IS ? AND movie_id IS ? AND download_id=? AND event_type IN "
+                "series_id IS NOT DISTINCT FROM ? AND movie_id IS NOT DISTINCT FROM ? "
+                "AND download_id=? AND event_type IN "
                 "('Download','Upgrade') ORDER BY id DESC LIMIT 1",
                 (instance_id, series.get("id"), movie.get("id"), download_id)).fetchone()
             if prior is not None:
                 return {"status": "duplicate", "event_id": prior["id"],
                         "job_id": prior["analysis_job_id"], "event_type": event}
-        cur = conn.execute(
-            "INSERT OR IGNORE INTO import_events(instance_id,event_type,is_upgrade,download_id,"
+        inserted = conn.execute(
+            "INSERT INTO import_events(instance_id,event_type,is_upgrade,download_id,"
             "series_id,movie_id,file_id,file_path,idempotency_key,payload_json,received_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING RETURNING id",
             (instance_id, event, int(is_upgrade), download_id, series.get("id"), movie.get("id"),
-             file.get("id"), file.get("path"), key, dumps(payload), now))
-        if cur.rowcount == 0:
+             file.get("id"), file.get("path"), key, dumps(payload), now)).fetchone()
+        if inserted is None:
             row = conn.execute("SELECT id, analysis_job_id FROM import_events WHERE "
                                "instance_id=? AND idempotency_key=?", (instance_id, key)).fetchone()
             job_id = row["analysis_job_id"]
@@ -533,7 +537,7 @@ def store_webhook(ctx: AppContext, instance_id: str, payload: dict[str, Any]) ->
             _wake_jobs(ctx, job_id)
             return {"status": "duplicate", "event_id": row["id"], "job_id": job_id,
                     "event_type": event}
-        event_id = int(cur.lastrowid or 0)
+        event_id = int(inserted[0])
         if event in ("Grab", "Download", "Upgrade"):
             title = release.get("releaseTitle") or file.get("sceneName") or payload.get(
                 "release", {}).get("title")
@@ -541,11 +545,11 @@ def store_webhook(ctx: AppContext, instance_id: str, payload: dict[str, Any]) ->
             if isinstance(quality, dict):
                 quality = (quality.get("quality") or {}).get("name") or quality.get("name")
             conn.execute(
-                "INSERT OR IGNORE INTO release_provenance(instance_id,event_type,download_id,"
+                "INSERT INTO release_provenance(instance_id,event_type,download_id,"
                 "release_title,release_group,quality,custom_format_score,custom_formats_json,"
                 "indexer,size,languages_json,series_id,movie_id,episode_ids_json,episodes_json,"
                 "file_id,file_path,idempotency_key,received_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
                 (instance_id, event, download_id, title,
                  release.get("releaseGroup") or file.get("releaseGroup"), quality,
                  release.get("customFormatScore", payload.get("customFormatInfo", {}).get(

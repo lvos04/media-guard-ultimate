@@ -295,3 +295,43 @@ async def test_scheduler_enqueues_per_instance_idempotently(b1ctx):  # noqa: F81
     assert _due_backfill(b1ctx) == first  # zelfde tijdsvak → geen dubbele jobs
     b1ctx.db.execute("UPDATE instances SET suspended=1 WHERE id='sonarr-anime'")
     assert len(_due_backfill(b1ctx)) == 3
+
+
+def test_open_wanted_page_meet_alleen_runs_met_een_geheel_getal(b1ctx):  # noqa: F811
+    """MG-140 S3a: de JSON-tak van open_wanted_page op beide motoren (ontwerp §2.6)."""
+    import json
+
+    from mediaguard.db import utcnow
+    from mediaguard.wanted import engine
+
+    ctx = b1ctx
+    ids = [r[0] for r in ctx.db.fetch_all(
+        "SELECT id FROM instances WHERE archived=0 AND suspended=0 ORDER BY id")]
+    laatste, rest = ids[-1], ids[:-1]
+    now = utcnow()
+
+    def run(instance_id: str, counts: str) -> None:
+        ctx.db.execute(
+            "INSERT INTO library_sync_runs(instance_id,started_at,finished_at,status,counts_json) "
+            "VALUES (?,?,?,'succeeded',?)", (instance_id, now, now, counts))
+
+    for instance_id in rest:
+        run(instance_id, json.dumps({"wanted": {"open": 0}}))
+    for ongeldig in ("{kapot", json.dumps({"wanted": {"open": 1.5}}),
+                     json.dumps({"wanted": {"open": "3"}}), json.dumps({"wanted": {}})):
+        run(laatste, ongeldig)
+    with ctx.db.transaction() as conn:
+        conn.executemany(
+            "INSERT INTO wanted_items(instance_id,kind,provider_id,item_provider_id,reason,title,"
+            "first_seen_at,updated_at) VALUES (?,'movie',?,?,'missing','Fixture',?,?)",
+            [(rest[0], n, n, now, now) for n in range(500, 503)])
+
+    summary, page = engine.open_wanted_page(ctx, 0, 2)
+    assert summary["total"] == 3 and len(page) == 2
+    assert summary["oldest"] and summary["newest"]
+    assert summary["missing"]  # de laatste bron heeft geen bruikbare meting
+
+    run(laatste, json.dumps({"wanted": {"open": 4}}))
+    summary, page = engine.open_wanted_page(ctx, page[-1]["id"], 2)
+    assert summary["total"] == 3 and len(page) == 1
+    assert not summary["missing"]

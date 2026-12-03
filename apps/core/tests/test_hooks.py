@@ -347,3 +347,19 @@ def test_crash_tussen_event_en_analysejob_laat_geen_half_event_achter(client, ct
     assert ctx.db.fetch_one("SELECT analysis_job_id FROM import_events")[0] == eerste["job_id"]
     assert ctx.db.fetch_one("SELECT COUNT(*) AS n FROM jobs WHERE job_type="
                             "'analysis.post_import'")["n"] == 1
+
+
+def test_import_voltooid_zonder_episodefile_op_beide_motoren(client, ctx, hooks):
+    """MG-140 S3a ronde 2: Sonarr 'Import voltooid' (Download met episodeFiles, zonder
+    episodeFile) zoekt het eerdere event met NULL-veilige vergelijking (ook op PostgreSQL)."""
+    url = "/api/v1/hooks/arr-webhook/sonarr-anime"
+    h = {"X-MediaGuard-Hook-Key": ANIME_KEY}
+    first = client.post(url, json=webhook_download(), headers=h).json()
+    assert first["status"] == "stored"
+    samenvatting = webhook_download()
+    del samenvatting["episodeFile"]
+    samenvatting["episodeFiles"] = [{"id": 991, "path": "/media/anime/Show/S01E05.mkv"}]
+    dup = client.post(url, json=samenvatting, headers=h).json()
+    assert dup["status"] == "duplicate" and dup["event_id"] == first["event_id"]
+    samenvatting["downloadId"] = "HASH2"  # zonder eerdere import per bestand: bewaren
+    assert client.post(url, json=samenvatting, headers=h).json()["status"] == "stored"

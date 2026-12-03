@@ -66,16 +66,23 @@ async def _scheduler(ctx: AppContext) -> None:
     # Sonarr/Radarr zijn pas ~15 s na core bereikbaar (alles-in-één): niet meteen syncen
     await asyncio.sleep(60)
     while True:
-        try:
-            _due_library(ctx)
+        if await taskwatch.off_loop(_round, ctx):
             runner = ctx.services.get("jobs")
             if runner is not None:
-                runner.wake()
-            taskwatch.ok(ctx, "library_scheduler")
-        except Exception as exc:  # noqa: BLE001 - planner mag nooit stoppen
-            LOGGER.exception("library-planner")
-            taskwatch.fail(ctx, "library_scheduler", exc)
+                runner.wake()  # op de loop: de wachtrij wekt een asyncio-event
         await asyncio.sleep(60)
+
+
+def _round(ctx: AppContext) -> bool:
+    """Eén planronde in een werkdraad (MG-140 §2.9); True als ze lukte."""
+    try:
+        _due_library(ctx)
+        taskwatch.ok(ctx, "library_scheduler")
+        return True
+    except Exception as exc:  # noqa: BLE001 - planner mag nooit stoppen
+        LOGGER.exception("library-planner")
+        taskwatch.fail(ctx, "library_scheduler", exc)
+        return False
 
 
 async def startup(ctx: AppContext) -> None:

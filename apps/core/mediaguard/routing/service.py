@@ -365,8 +365,9 @@ def exclude(ctx: AppContext, source: str, kind: str, external_id: int | None,
             actor: str) -> None:
     if external_id is None:
         return
-    ctx.db.execute("INSERT OR IGNORE INTO anime_routing_exclusions(source_instance,kind,"
-                   "external_id,created_at,created_by) VALUES (?,?,?,?,?)",
+    ctx.db.execute("INSERT INTO anime_routing_exclusions(source_instance,kind,"
+                   "external_id,created_at,created_by) VALUES (?,?,?,?,?) "
+                   "ON CONFLICT DO NOTHING",
                    (source, kind, int(external_id), utcnow(), actor))
 
 

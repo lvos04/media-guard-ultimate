@@ -53,7 +53,7 @@ CINEMA_ONLY_DAYS = 365
 # of Wolkenridders 3 (2028): die zijn 'verwacht'. Zonder datums: alleen oude bioscoopfilms.
 RELEASED_SQL = ("COALESCE(l.digital_release<=? OR l.physical_release<=? OR "
                 "(l.digital_release IS NULL AND l.physical_release IS NULL AND "
-                "l.in_cinemas IS NOT NULL AND l.in_cinemas<=?), 0)")
+                "l.in_cinemas IS NOT NULL AND l.in_cinemas<=?), false)")
 
 
 def upcoming_counts(ctx: AppContext, instance_id: str | None = None) -> dict[str, int]:
@@ -285,25 +285,34 @@ WANTED_OPEN = "w.status IN ('wanted','searching','unavailable')"
 
 def open_wanted_page(ctx: AppContext, after_id: int, limit: int) -> tuple[dict, list[dict]]:
     """Lees de pagina en de meetgrenzen van alle bijdragende bronnen in één momentopname."""
+    # counts_json bevat een geheel getal op wanted.open (per motor eigen JSON-functies)
+    counted = ("CASE WHEN s.counts_json IS JSON THEN (s.counts_json::jsonb #>> '{wanted,open}') "
+               "~ '^-?[0-9]+$' AND jsonb_typeof(s.counts_json::jsonb #> '{wanted,open}') = "
+               "'number' END" if ctx.db.DIALECT == "postgres" else
+               "CASE WHEN json_valid(s.counts_json) "
+               "THEN json_type(s.counts_json, '$.wanted.open') END = 'integer'")
     records = ctx.db.fetch_dicts(
         f"""WITH sources AS MATERIALIZED (
                 SELECT i.id, i.archived, i.suspended,
                     (SELECT mg_utc_measurement(s.finished_at) FROM library_sync_runs s
-                     WHERE s.instance_id=i.id AND s.status='succeeded'
-                       AND CASE WHEN json_valid(s.counts_json)
-                                THEN json_type(s.counts_json, '$.wanted.open') END = 'integer'
+                     WHERE s.instance_id=i.id AND s.status='succeeded' AND {counted}
                      ORDER BY s.id DESC LIMIT 1) AS synced
                 FROM instances i
             ), open_items AS MATERIALIZED (
                 SELECT w.id, w.instance_id, w.kind, w.reason, w.status,
                        CASE WHEN s.synced >= mg_utc_measurement(w.first_seen_at) THEN s.synced
-                            ELSE min(mg_utc_measurement(w.first_seen_at),
-                                     mg_utc_measurement(w.updated_at)) END AS observed
+                            -- het kleinste; NULL als een van beide NULL is (zoals SQLite min)
+                            WHEN mg_utc_measurement(w.first_seen_at)
+                                 <= mg_utc_measurement(w.updated_at)
+                            THEN mg_utc_measurement(w.first_seen_at)
+                            WHEN mg_utc_measurement(w.updated_at)
+                                 < mg_utc_measurement(w.first_seen_at)
+                            THEN mg_utc_measurement(w.updated_at) END AS observed
                 FROM wanted_items w JOIN sources s ON s.id=w.instance_id WHERE {WANTED_OPEN}
             ), times AS (
                 SELECT observed FROM open_items
                 UNION ALL
-                SELECT synced FROM sources s WHERE NOT s.archived AND NOT s.suspended
+                SELECT synced FROM sources s WHERE s.archived = 0 AND s.suspended = 0
                   AND NOT EXISTS (SELECT 1 FROM open_items w WHERE w.instance_id=s.id)
             ), summary AS (
                 SELECT (SELECT count(*) FROM open_items) AS total, min(observed) AS oldest,
@@ -342,7 +351,7 @@ def list_wanted(ctx: AppContext, *, instance_id: str | None = None,
         # 'Nog niet onderzocht' = nog geen oorzaak bekend (was: lege lijst, rapport H6)
         sql += " AND w.last_reason_code IS NULL"
     if q:
-        sql += " AND w.title LIKE ?"
+        sql += " AND lower(w.title) LIKE lower(?)"  # op SQLite exact het oude LIKE
         params.append(f"%{q}%")
     if searched_before:
         sql += " AND w.last_searched_at<?"

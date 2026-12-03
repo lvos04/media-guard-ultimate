@@ -166,8 +166,9 @@ def ensure_builtin(ctx: AppContext) -> None:
             continue
         cfg = ProfileConfig.model_validate(data["config"]).model_dump()
         ctx.db.execute(
-            "INSERT OR IGNORE INTO policy_profiles(id,name_nl,description_nl,builtin,config_json,"
-            "version,updated_at,updated_by) VALUES (?,?,?,1,?,1,?,'system')",
+            "INSERT INTO policy_profiles(id,name_nl,description_nl,builtin,config_json,"
+            "version,updated_at,updated_by) VALUES (?,?,?,1,?,1,?,'system') "
+            "ON CONFLICT DO NOTHING",
             (pid, data["name_nl"], data["description_nl"], dumps(cfg), utcnow()))
     ctx.services["policy_builtin_ok"] = True
 

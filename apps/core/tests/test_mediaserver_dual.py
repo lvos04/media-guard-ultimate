@@ -35,7 +35,7 @@ import pytest
 from test_encoding_support import FakeInstance, FakeRegistry
 from test_recovery import ORIGINAL, Env
 
-from mediaguard.db import utcnow
+from mediaguard.db import PgDatabase, utcnow
 from mediaguard.mediaserver import servers as M
 from mediaguard.mediaserver import service as S
 from mediaguard.mediaserver.clients import EmbyClient, MediaServerError, auth_headers, valid_key
@@ -334,13 +334,17 @@ def test_jellyfin_offline_een_melding_met_backoff_en_herstel(ctx, net, monkeypat
     tick(ctx, sessions=False)
     assert jf.updated == [JF_FILM]
     assert refresh_events(ctx) == [mislukt, ("mediaserver.refresh.requested", payload)]
-    page = client.get("/connector/v1/events")
-    assert page.status_code == 200
-    events = [e for e in page.json()["events"] if e["entity"]["id"] == "refresh"]
-    assert [(e["event_type"], UUID(e["correlation_id"]).int, e["payload"]) for e in events] == [
-        ("media.refresh.failed", txn, {"ernst": "hoog"}),
-        ("media.refresh.requested", txn, {"ernst": "info"}),
-    ]
+    # De connectorfeed (outbox/event_cursor) gaat pas in S3b naar PostgreSQL (MG-140 §7);
+    # tot dan controleert alleen de SQLite-run deze doorgifte.
+    if not isinstance(ctx.db, PgDatabase):
+        page = client.get("/connector/v1/events")
+        assert page.status_code == 200
+        events = [e for e in page.json()["events"] if e["entity"]["id"] == "refresh"]
+        assert [(e["event_type"], UUID(e["correlation_id"]).int, e["payload"])
+                for e in events] == [
+            ("media.refresh.failed", txn, {"ernst": "hoog"}),
+            ("media.refresh.requested", txn, {"ernst": "info"}),
+        ]
     tweede = _txn(ctx)
     jf.down = True
     tick(ctx, sessions=False)
@@ -974,7 +978,10 @@ def test_migratie_150_voegt_alleen_toe(ctx) -> None:  # type: ignore[no-untyped-
     statements = _alleen_toevoegen(MIGRATIE_150.read_text())
     assert [" ".join(s.split()[:2]).upper() for s in statements] == [
         "CREATE TABLE", "CREATE TABLE", "CREATE INDEX", "ALTER TABLE"]
-    cols = [r["name"] for r in ctx.db.fetch_all("PRAGMA table_info(mediaserver_actions)")]
+    sql = ("SELECT column_name AS name FROM information_schema.columns WHERE "
+           "table_schema='core' AND table_name='mediaserver_actions' ORDER BY ordinal_position"
+           if isinstance(ctx.db, PgDatabase) else "PRAGMA table_info(mediaserver_actions)")
+    cols = [r["name"] for r in ctx.db.fetch_all(sql)]
     assert cols[-1] == "server_id"
 
 
@@ -2029,3 +2036,27 @@ async def test_terugzetten_met_provider_id_controleert_kijkgegevens(ctx, net, tm
     await S.tick(ctx, sessions=False)
     assert padwissel.release_state(ctx, terug)[0] == "passed"
     assert Path(item["quarantine_path"]).exists()
+
+
+def test_busy_in_de_ronde_is_geen_serverstoring_maar_wel_een_mislukte_ronde(  # type: ignore[no-untyped-def]
+        ctx, net, monkeypatch) -> None:
+    """MG-140 S3a ronde 2: een bezet schrijfslot (db.Busy) markeert Emby nooit als
+    onbereikbaar; taskwatch legt de mislukte ronde wel vast."""
+    from mediaguard import taskwatch
+    from mediaguard.db import Busy
+    from mediaguard.mediaserver import api as mediaserver_api
+
+    tick(ctx)
+    emby = M.followed(ctx)[0]
+    assert M.connected(ctx, emby)
+
+    async def bezet(*_a: Any, **_k: Any) -> Any:
+        raise Busy("schrijfslot bezet")
+
+    monkeypatch.setattr(S, "refresh_pending", bezet)
+    asyncio.run(mediaserver_api._round(ctx, 1))
+    assert M.connected(ctx, emby)
+    contact = M.sget(ctx, emby, "contact", {})
+    assert contact["ok"] and not contact["error"]
+    row = ctx.state_get(taskwatch.PREFIX + "mediaserver")
+    assert "Busy" in row["last_error"] and row["fails"] == 1
