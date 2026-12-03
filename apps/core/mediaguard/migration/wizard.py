@@ -455,7 +455,7 @@ async def run_backup(ctx: AppContext, run_id: int, scope: str, params: dict[str,
         raise StepBlocked("Geen back-up beschikbaar op de bron")
     chosen = backups[0]
     existing = ctx.db.fetch_one("SELECT * FROM source_backups WHERE source_id=? AND "
-                                "backup_name LIKE ? ORDER BY id DESC LIMIT 1",
+                                "lower(backup_name) LIKE lower(?) ORDER BY id DESC LIMIT 1",
                                 (sid, f"%{Path(str(chosen['name'])).name}"))
     if existing and Path(existing["path"]).exists() and \
             sha256_file(Path(existing["path"])) == existing["sha256"]:
@@ -572,9 +572,10 @@ def _flag_items(ctx: AppContext, run_id: int, snaps: dict[str, dict[str, Any]]) 
 
 def _insert_flag(ctx: AppContext, run_id: int, sid: str, kind: str, ext: str, title: str,
                  target: str | None, flag: str, msg: str) -> None:
-    ctx.db.execute("INSERT OR IGNORE INTO migration_mapping_items(run_id,source_id,kind,"
+    ctx.db.execute("INSERT INTO migration_mapping_items(run_id,source_id,kind,"
                    "external_id,title,target_instance_id,flag,message_nl) VALUES "
-                   "(?,?,?,?,?,?,?,?)", (run_id, sid, kind, ext, title, target, flag, msg))
+                   "(?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
+                   (run_id, sid, kind, ext, title, target, flag, msg))
 
 
 def update_mapping(ctx: AppContext, run_id: int, entries: list[dict[str, Any]],
@@ -1021,9 +1022,11 @@ async def run_scan(ctx: AppContext, run_id: int, scope: str, params: dict[str, A
         "series_type, episode_file_count, has_file FROM lib_items WHERE instance_id=? AND "
         "kind=? AND removed_at IS NULL", (target, kind))}
     expected = set(src[coll])
+    concat = ("STRING_AGG(instance_id, ',')" if ctx.db.DIALECT == "postgres"
+              else "GROUP_CONCAT(instance_id)")  # string_agg ontbreekt in SQLite < 3.44
     dupes = [dict(r) for r in ctx.db.fetch_all(
         f"SELECT {'tvdb_id' if kind == 'series' else 'tmdb_id'} AS ext, "
-        "GROUP_CONCAT(instance_id) AS instances FROM lib_items WHERE kind=? AND removed_at IS "
+        f"{concat} AS instances FROM lib_items WHERE kind=? AND removed_at IS "
         "NULL GROUP BY ext HAVING COUNT(DISTINCT instance_id) > 1", (kind,))]
     files_found = int(ctx.db.fetch_one(
         "SELECT COUNT(*) AS n FROM lib_files WHERE instance_id=?", (target,))["n"])

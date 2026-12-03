@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -226,10 +227,13 @@ def forecast(_: Principal = Depends(require_viewer),
         row = ctx.db.fetch_one(sql, p)
         return int((row[0] if row else 0) or 0)
 
-    day = n("SELECT COUNT(*) FROM encoding_jobs WHERE status='committed' AND "
-            "updated_at>=datetime('now','-1 day')")
-    week = n("SELECT COUNT(*) FROM encoding_jobs WHERE status='committed' AND "
-             "updated_at>=datetime('now','-7 days')")
+    def ago(**delta: float) -> str:  # grens in Python: dezelfde tekstvergelijking op beide motoren
+        return (datetime.now(UTC) - timedelta(**delta)).isoformat(timespec="seconds")
+
+    day = n("SELECT COUNT(*) FROM encoding_jobs WHERE status='committed' AND updated_at>=?",
+            ago(days=1))
+    week = n("SELECT COUNT(*) FROM encoding_jobs WHERE status='committed' AND updated_at>=?",
+             ago(days=7))
     marks = ",".join("?" for _ in ENCODER_BUSY)
     busy = n(f"SELECT COUNT(*) FROM encoding_jobs WHERE status IN ({marks})",  # noqa: S608
              *ENCODER_BUSY)

@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from mediaguard.audio.languages import normalize_list
 from mediaguard.db import loads
+from mediaguard.schema import PG_SCHEMA
 
 if TYPE_CHECKING:
     from mediaguard.context import AppContext
@@ -129,10 +130,18 @@ class DbLibraryProvider:
     """Leest B1's cache. Alle toegang is optioneel en fouttolerant."""
 
     def _tables(self, ctx: AppContext) -> set[str]:
+        if ctx.db.DIALECT == "postgres":
+            return {r["name"] for r in ctx.db.fetch_all(
+                "SELECT table_name AS name FROM information_schema.tables "
+                "WHERE table_schema=? AND table_type='BASE TABLE'", (PG_SCHEMA,))}
         return {r["name"] for r in ctx.db.fetch_all(
             "SELECT name FROM sqlite_master WHERE type='table'")}
 
     def _columns(self, ctx: AppContext, table: str) -> set[str]:
+        if ctx.db.DIALECT == "postgres":
+            return {r["name"] for r in ctx.db.fetch_all(
+                "SELECT column_name AS name FROM information_schema.columns "
+                "WHERE table_schema=? AND table_name=?", (PG_SCHEMA, table))}
         return {r["name"] for r in ctx.db.fetch_all(f"PRAGMA table_info({table})")}
 
     def items(self, ctx: AppContext, filters: dict[str, Any]) -> Iterator[LibraryItem]:
@@ -160,7 +169,10 @@ class DbLibraryProvider:
         if filters.get("av1_candidates") and "media_info_json" in cols:
             # AV1-autopilot: AV1-bestanden overslaan en de grootste eerst (meeste winst),
             # zodat de autopilot na een handvol kandidaten kan stoppen
-            sql += (" WHERE LOWER(COALESCE(json_extract(media_info_json,'$.videoCodec'),'')) "
+            codec = ("(CASE WHEN media_info_json IS JSON THEN media_info_json::jsonb ->> "
+                     "'videoCodec' END)" if ctx.db.DIALECT == "postgres"
+                     else "json_extract(media_info_json,'$.videoCodec')")
+            sql += (f" WHERE LOWER(COALESCE({codec},'')) "
                     "NOT IN ('av1','av01') ORDER BY size DESC, instance_id, provider_id")
             if filters.get("limit"):
                 sql += f" LIMIT {int(filters['limit'])} OFFSET {int(filters.get('offset') or 0)}"

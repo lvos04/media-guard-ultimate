@@ -139,10 +139,12 @@ def item_upgrades(ctx: AppContext, item: dict[str, Any], days: int = 90,
     out = []
     for ev in rows:
         old = previous_import(ctx, ev["instance_id"], ev["item_id"], ev["at"])
+        at = storage_ledger._parse(ev["at"]) or datetime.now(UTC)  # noqa: SLF001
         deleted = ctx.db.fetch_one(
             "SELECT 1 FROM storage_ledger_events WHERE event='deleted' AND instance_id=? AND "
-            "item_id=? AND ABS(julianday(at)-julianday(?))*1440<=30", (
-                ev["instance_id"], ev["item_id"], ev["at"]))
+            "item_id=? AND at>=? AND at<=?", (
+                ev["instance_id"], ev["item_id"], storage_ledger._iso(at - timedelta(minutes=30)),  # noqa: SLF001
+                storage_ledger._iso(at + timedelta(minutes=30))))  # noqa: SLF001
         if old is None and deleted is None:
             continue  # eerste import van dit item: geen upgrade
         info = reason_for_import(ctx, ev)

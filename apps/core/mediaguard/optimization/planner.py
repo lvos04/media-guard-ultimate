@@ -238,11 +238,10 @@ def dry_run(ctx: AppContext, filters: dict[str, Any], actor: str,
     summary = {b: fc["buckets"][b]["count"] for b in BUCKET_ORDER}
     now = utcnow()
     with ctx.db.transaction() as conn:
-        cur = conn.execute(
+        plan_id = ctx.db.execute_insert(  # binnen de transactie: dezelfde verbinding
             "INSERT INTO optimization_plans(status,filters_json,summary_json,forecast_json,"
             "item_count,created_at,created_by,updated_at) VALUES ('dry_run',?,?,?,?,?,?,?)",
             (dumps(filters), dumps(summary), dumps(fc), len(rows), now, actor, now))
-        plan_id = int(cur.lastrowid or 0)
         conn.executemany(
             "INSERT INTO optimization_items(plan_id,priority,instance_id,media_kind,provider_id,"
             "title,path,size,action,bucket,reason_nl,est_bytes,est_saving_bytes,context_json,"
@@ -336,7 +335,7 @@ def display(ctx: AppContext, plan: dict[str, Any]) -> dict[str, Any]:
     # echt tempo: AV1-encodes die de laatste 7 dagen geplaatst zijn
     row = ctx.db.fetch_one(
         "SELECT COUNT(*) AS n FROM encoding_jobs WHERE status='committed' AND "
-        "updated_at>=datetime('now','-7 days')")
+        "updated_at>=?", ((datetime.now(UTC) - timedelta(days=7)).isoformat(timespec="seconds"),))
     per_day = (int(row["n"]) if row else 0) / 7
     left = int((plan.get("progress") or {}).get("planned") or 0)
     eta_days = round(left / per_day) if per_day else None

@@ -439,9 +439,12 @@ def period_stats(ctx: AppContext, start: str, end: str) -> dict[str, Any]:
         waiting = int(attention.summary(ctx)["count"])
     except Exception:  # noqa: BLE001
         waiting = 0
+    # severity van de nieuwste melding per groep (SQLite nam een losse kolom, PG eist het expliciet)
     items = ctx.db.fetch_dicts(
-        "SELECT category, severity, title, COUNT(*) AS n FROM notify_digest_items WHERE "
-        "created_at>=? AND created_at<? GROUP BY category, title ORDER BY MAX(id) DESC LIMIT 15",
+        "SELECT g.category, (SELECT severity FROM notify_digest_items WHERE id=g.last_id) AS "
+        "severity, g.title, g.n FROM (SELECT category, title, COUNT(*) AS n, MAX(id) AS last_id "
+        "FROM notify_digest_items WHERE created_at>=? AND created_at<? GROUP BY category, title "
+        "ORDER BY MAX(id) DESC LIMIT 15) g ORDER BY g.last_id DESC",
         (start, end))
     return {"encoded": encoded, "saved_bytes": saved, "delivered": delivered,
             "errors": errors, "waiting": waiting,

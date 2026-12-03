@@ -365,6 +365,6 @@ def set_status(ctx: AppContext, instance_id: str, status: str, *, error: str | N
         (status, now, error, version, app_name,
          None if api_key_valid is None else int(api_key_valid),
          None if health is None else json.dumps(health, ensure_ascii=False),
-         int(changed), now, instance_id),
+         changed, now, instance_id),
     )
     return str(row["status"])

@@ -1047,8 +1047,8 @@ async def reconcile_committed(ctx: AppContext, limit: int = 20) -> int:
     done = {int(x) for x in ctx.state_get(COMMIT_CONFIRMED_KEY, []) or []}
     rows = ctx.db.fetch_all(
         "SELECT id, encoder_job_id FROM encoding_jobs WHERE status='committed' AND "
-        "encoder_job_id IS NOT NULL AND updated_at >= datetime('now','-14 days') "
-        "ORDER BY id DESC LIMIT 300")
+        "encoder_job_id IS NOT NULL AND updated_at >= ? ORDER BY id DESC LIMIT 300",
+        ((datetime.now(UTC) - timedelta(days=14)).isoformat(timespec="seconds"),))
     client = get_encoder_client(ctx)
     fixed = checked = 0
     for r in rows:

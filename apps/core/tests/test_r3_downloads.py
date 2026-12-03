@@ -196,8 +196,10 @@ def test_r4_propers_default_migrated_once(ctx):
     from mediaguard.db import dumps
     from mediaguard.provisioning import store
 
-    ctx.db.execute("INSERT OR REPLACE INTO provisioning_config(key,value_json,updated_at,"
-                   "updated_by) VALUES (?,?,?,?)",
+    ctx.db.execute("INSERT INTO provisioning_config(key,value_json,updated_at,updated_by) "
+                   "VALUES (?,?,?,?) ON CONFLICT(key) DO UPDATE SET "
+                   "value_json=excluded.value_json, "
+                   "updated_at=excluded.updated_at, updated_by=excluded.updated_by",
                    (store.CONFIG_KEY, dumps({"media": {"propers": "preferAndUpgrade"}}),
                     "2026-11-01", "t"))
     assert store.load(ctx).media.propers == "doNotPrefer"
