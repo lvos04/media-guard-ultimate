@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import sqlite3
+import stat
 import tempfile
 import threading
 import time
@@ -19,6 +20,13 @@ REASON = "schema_nieuwer"
 MESSAGE = ("database is van een nieuwere MediaGuard-versie; zet de bijpassende versie "
            "of de set van vóór de update terug")
 AIO_RECOVERY_ENV = "MG_AIO_SCHEMA_RECOVERY"
+#: Tokencontract van de omzetting naar PostgreSQL (MediaGuard 1.4.0); 1.3.8 leest alleen.
+PG_STATUS = "pg-status.json"
+PG_STATUS_COPY = ("postgres", "pg-status.json")
+PG_MESSAGE = ("Deze gegevens zijn omgezet naar MediaGuard 1.4.0. Open 1.4.0 en kies Onderhoud → "
+              "Terug naar 1.3.x voorbereiden; start daarna 1.3.8 opnieuw. Tot dan is MediaGuard "
+              "1.3.8 alleen-lezen.")
+EXIT_CODE_PG = 80
 #: Hooguit zo lang wachten op het startslot; daarna TimeoutError met de houder in het log.
 #: Elke LOCK_REPORT_S tijdens het wachten een waarschuwing met de houder (1.3.6: de core hing
 #: zonder enige melding op dit slot).
@@ -32,6 +40,79 @@ _locked = threading.local()
 class SchemaTooNew(RuntimeError):
     def __init__(self) -> None:
         super().__init__(MESSAGE)
+
+
+class ConvertedToPg(SchemaTooNew):
+    """De gegevens zijn door 1.4.0 omgezet en (nog) niet teruggegeven: alleen-lezen."""
+
+    def __init__(self, *, fixed: bool = True) -> None:
+        RuntimeError.__init__(self, PG_MESSAGE)
+        #: False: tijdelijk (SQLite bezet); nu weigeren, later opnieuw kijken.
+        self.fixed = fixed
+
+
+#: Een geldig tokenbestand is klein; meer lezen we niet (geen FIFO, symlink of /dev/zero).
+PG_STATUS_MAX = 64 * 1024
+
+
+def _read_token(path: Path) -> bytes:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > PG_STATUS_MAX:
+            raise OSError("geen gewoon bestand of te groot")
+        return os.read(fd, PG_STATUS_MAX + 1)
+    finally:
+        os.close(fd)
+
+
+def pg_status_files(core: Path) -> tuple[Path, Path]:
+    return core / PG_STATUS, core.joinpath(*PG_STATUS_COPY)
+
+
+def pg_status(core: Path) -> tuple[str | None, tuple[str, str] | None]:
+    """Regels 1-5 van de beslisregel: ``(reden, None)`` = alleen-lezen, ``(None, None)`` = geen
+    omzetting, ``(None, (database_id, export_id))`` = de SQLite-rij moet nog kloppen."""
+    files = pg_status_files(core)
+    present = [os.path.lexists(path) for path in files]
+    if not any(present):
+        return None, None
+    if not all(present):
+        return "tokenbestand ontbreekt", None
+    tokens = []
+    for path in files:
+        try:
+            value = json.loads(_read_token(path))
+        except (OSError, ValueError):
+            return f"tokenbestand beschadigd: {path.name}", None
+        export = value.get("export") if isinstance(value, dict) else None
+        if (not isinstance(value, dict) or type(value.get("formaat")) is not int
+                or value["formaat"] != 1 or not _text(value.get("database_id"))
+                or not (export is None or (isinstance(export, dict)
+                                           and _text(export.get("export_id"))))):
+            return f"tokenbestand beschadigd: {path.name}", None
+        tokens.append((value["database_id"], export))
+    if tokens[0] != tokens[1]:
+        return "tokenbestanden verschillen (onderbroken schrijfactie van 1.4.0)", None
+    database_id, export = tokens[0]
+    if export is None:
+        return "geen export", None
+    return None, (database_id, export["export_id"])
+
+
+def pg_token_matches(row_json: str | None, expected: tuple[str, str]) -> bool:
+    """Regel 6: de rij ``system_state.pg_export`` hoort bij deze export."""
+    try:
+        value = json.loads(row_json) if isinstance(row_json, str) else None
+    except ValueError:
+        return False
+    return (isinstance(value, dict) and _text(value.get("database_id"))
+            and _text(value.get("export_id"))
+            and (value["database_id"], value["export_id"]) == expected)
+
+
+def _text(value: object) -> bool:
+    return isinstance(value, str) and bool(value)
 
 
 @contextmanager

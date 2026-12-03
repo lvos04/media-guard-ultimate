@@ -1423,6 +1423,11 @@ def native_hdr_used(database: Database) -> None:
 VMAF_STEER_SAMPLES = 3  # proefstukken in totaal als de bitrate bijgestuurd moet worden
 VMAF_STEER_BAND = (1.0, 2.0)  # doel −1 … doel +2 is goed genoeg
 VMAF_STEER_FACTOR = (0.4, 4.0)
+# Onder deze proefstuk-VMAF is het een meetfout, geen encode: op de GPU-ondergrens (≥ 900
+# kbit/s bij 720p) haalde de slechtste echte steekproef op de NAS 63; de meetfouten lagen op
+# 2,8-58. Is het tóch echt zo slecht, dan keurt de eindmeting af (kost een encode, geen
+# kwaliteit).
+VMAF_IMPLAUSIBLE = 50.0
 
 
 def steer_factor(factor: float, score: float, target: float) -> float | None:
@@ -1560,6 +1565,17 @@ async def _sample_phase(
                                    prefix=measure_prefix(database, job_id))
         if score is None:
             break
+        if score < VMAF_IMPLAUSIBLE:
+            # Vangnet (MG-138): bij de GPU-ondergrens is zo'n score onmogelijk; dat is een
+            # meetfout, geen kwaliteitsoordeel. Niet bijsturen of omleiden: de volledige encode
+            # loopt op deze bitrate en de eindmeting (kwaliteitspoort) beslist.
+            append_job_log(database, job_id, "waarschuwing",
+                           f"Meetfout: proefstuk {attempt} gaf VMAF {nl_number(score)}, "
+                           f"onmogelijk laag (onder {nl_number(VMAF_IMPLAUSIBLE)}); niet "
+                           "gebruikt voor de sturing — de eindmeting na de volledige encode "
+                           "beslist")
+            last_score = None
+            break
         last_score = score
         nxt = steer_factor(factor, score, target)
         append_job_log(database, job_id, "info",
@@ -1576,7 +1592,8 @@ async def _sample_phase(
     reroute = None
     if steer and last_score is not None and last_score < target - VMAF_STEER_BAND[0]:
         reroute = (f"GPU haalt de kwaliteit niet: proefstuk VMAF {nl_number(last_score)} "
-                   f"(doel {nl_number(target)}) bij de hoogst zinvolle bitrate")
+                   f"(doel {nl_number(target)}; ondergrens "
+                   f"{afstelling.explain('vmaf_minimum')}) bij de hoogst zinvolle bitrate")
         append_job_log(database, job_id, "waarschuwing", reroute + " — andere route")
         return None, measured_factor, reroute
     if window_bytes:
@@ -1949,8 +1966,12 @@ async def run_job(
 
             is_gpu = decision.encoder == "av1_qsv"
             fixed = list(arguments)
+            # MG-138: het proefstuk altijd met CPU-decode. QSV-decode na een -ss levert
+            # beelden van ± 0,3 s later dan gevraagd (proefstuk-VMAF 3-58 tegen 93 bij de
+            # eindmeting); de encoder krijgt dezelfde beelden, alleen anders geüpload.
             skip, factor, reroute = await _sample_phase(
-                database, job_id, gpu_command if is_gpu else (lambda _f: fixed), cache_dir,
+                database, job_id, (lambda f: gpu_command(f, hw=False)) if is_gpu
+                else (lambda _f: fixed), cache_dir,
                 encode_source, source_stat.st_size, float(source_probe["duration"]),
                 float(policy.get("min_saving_percent") or 0), log_dir / f"job-{job_id}.log",
                 steer=is_gpu and bool(afstelling.get("gpu_vmaf_sturing")),

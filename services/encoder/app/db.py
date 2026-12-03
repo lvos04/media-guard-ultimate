@@ -147,6 +147,25 @@ def _holder_text(fd: int) -> str:
     return "; ".join(holders) or "onbekend (geen houder zichtbaar in /proc/locks)"
 
 
+_waiting_for_folder: set[str] = set()
+
+
+def folder_busy(database: Database, who: str) -> bool:
+    """Houdt een ander een mapslot exclusief vast (nachtronde of back-up van de kern)? Dan
+    ``True``: de aanroeper stelt zijn ronde uit zonder op de event loop te wachten. Eén logregel
+    met de houder per wachtperiode, geen traceback per ronde (MG-138)."""
+    holder = database.folder_holder()
+    if holder is None:
+        if who in _waiting_for_folder:
+            _waiting_for_folder.discard(who)
+            LOGGER.info("%s: mapslot weer vrij", who)
+        return False
+    if who not in _waiting_for_folder:
+        _waiting_for_folder.add(who)
+        LOGGER.warning("%s uitgesteld: mapslot bezet; houder: %s", who, holder)
+    return True
+
+
 def _core_migrations() -> Path:
     if configured := os.environ.get("MG_SCHEMA_CORE_MIGRATIONS"):
         return Path(configured)
@@ -201,6 +220,21 @@ class Database:
 
     def _core_database(self) -> Path:
         return self.settings.config_root.parent / "core" / "mediaguard.db"
+
+    def folder_holder(self) -> str | None:
+        """Houder van een exclusief mapslot, of ``None`` als een gedeeld slot nu vrij is.
+        Wacht nooit."""
+        for folder in (self._core_database().parent, self.path.parent):
+            if not folder.is_dir():
+                continue
+            fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return f"{folder}: {_holder_text(fd)}"
+            finally:
+                os.close(fd)  # laat ook het zojuist genomen gedeelde slot los
+        return None
 
     def connect(self) -> sqlite3.Connection:
         self.require_writable()

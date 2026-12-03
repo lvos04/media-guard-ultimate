@@ -1,8 +1,8 @@
 {
   "toelichting": "De direct vorige uitgebrachte MediaGuard-release voor het upgradebewijs (HARDE EIS, contract 1.3 §2.3 regel 7b, C1.3-MGU-03). scripts/upgradebewijs.py start precies deze image (op digest) op de fixture tests/fixtures/aio/core-<versie>.{sql,json}. Bij elke nieuwe release: na publicatie hier de nieuwe versie en digest zetten en de fixture op de releasecommit maken (scripts/make-aio-fixture.py).",
-  "versie": "1.3.7",
-  "image": "ghcr.io/lvos04/mediaguard-core:1.3.7-aio",
-  "digest": "sha256:9fc1177c28f7fba5f3627abae6a65f2e5930e91caf147a662daaa63e31edf74e",
-  "fixture": "tests/fixtures/aio/core-1.3.7",
-  "herkomst": "Release v1.3.7 (hotfix) van lvos04/media-guard-ultimate, GitHub-run 46965009463. De SHA-256 van het anoniem opgehaalde GHCR-manifest komt op 2026-12-02 overeen met digests.json; label org.opencontainers.image.revision 5772981250477f755d519b88475e9178b0998d66 (versie 1.3.7). Het schema is gelijk aan 1.3.6, 1.3.5 en 1.3.3; de fixture is de dump van core-1.3.6 met appversie 1.3.7."
+  "versie": "1.3.8",
+  "image": "ghcr.io/lvos04/mediaguard-core:1.3.8-aio",
+  "digest": "sha256:87f2e05bad1c7eb78a0eda6dad04ed6e90625cc612afa61f2a79a41257296e25",
+  "fixture": "tests/fixtures/aio/core-1.3.8",
+  "herkomst": "Release v1.3.8 (hotfix) van lvos04/media-guard-ultimate, GitHub-run 47149349598. De SHA-256 van het anoniem opgehaalde GHCR-manifest komt op 2026-12-03 overeen met digests.json; label org.opencontainers.image.revision b00092e894eea0709854d065daecdc3c9311e3d9 (versie 1.3.8). Het schema is gelijk aan 1.3.7, 1.3.6, 1.3.5 en 1.3.3; de fixture is de dump van core-1.3.7 met appversie 1.3.8."
 }
