@@ -16,6 +16,8 @@
 - **Haperingen 's nachts:** de nachtelijke back-up test de back-ups niet meer onder het slot van de
   kern, de uitkomst van een hersteltest blijft na een herstart bewaard, en de encoder wacht niet meer
   op een bezet mapslot. Kern en encoder blijven zo bereikbaar tijdens het onderhoud.
+- **Intern (bouw):** fastapi is begrensd op lager dan 0.165.1, zodat de bouw en de controles dezelfde
+  versie gebruiken; 0.165.1 veranderde de geëxporteerde API-beschrijving.
 
 ## 1.3.7 (hotfix)
 
