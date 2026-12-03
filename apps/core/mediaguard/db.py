@@ -176,7 +176,9 @@ class Database:
         self._lock = threading.RLock()
         self._local = threading.local()
         self.read_only = False
+        self.read_only_message = schema.MESSAGE
         self._schema_ok_until = 0.0
+        self._converted: bool | None = None
 
     # -- verbinding -----------------------------------------------------------------
     def _connect(self) -> sqlite3.Connection:
@@ -209,18 +211,41 @@ class Database:
     def check_schema(self) -> bool:
         if not self.read_only:
             try:
-                if os.environ.get(schema.AIO_RECOVERY_ENV):
-                    raise schema.SchemaTooNew()
                 from mediaguard.maintenance import preupdate
 
+                recovery = os.environ.get(schema.AIO_RECOVERY_ENV)
+                if recovery == "pg" or self._converted_to_pg():
+                    raise schema.ConvertedToPg()
+                if recovery:
+                    raise schema.SchemaTooNew()
                 if self.offline_guard:
                     preupdate.check_offline_schema(self.path)
                 else:
                     check_schema_versions(self.path)
                     preupdate.check_encoder_schema(schema.encoder_dir(self.path.parent))
-            except schema.SchemaTooNew:
+            except schema.ConvertedToPg as exc:
+                self.read_only_message = schema.PG_MESSAGE
+                if not exc.fixed:
+                    return True  # SQLite bezet: nu weigeren, bij de volgende controle opnieuw
                 self.read_only = True
+            except schema.SchemaTooNew:
+                self.read_only, self.read_only_message = True, schema.MESSAGE
         return self.read_only
+
+    def _converted_to_pg(self) -> bool:
+        """Ook een losse core zonder bewaker leest het omzettingstoken. Eenmalig: de bestanden
+        veranderen niet terwijl 1.3.8 draait."""
+        if self._converted is None:
+            from mediaguard.maintenance import preupdate
+
+            try:
+                preupdate.check_pg(self.path.parent)
+                self._converted = False
+            except schema.ConvertedToPg as exc:
+                if not exc.fixed:
+                    raise  # alleen een vaste uitkomst onthouden
+                self._converted = True
+        return self._converted
 
     def require_writable(self) -> None:
         if self.check_schema():
@@ -256,7 +281,14 @@ class Database:
             if not self.offline_guard:
                 from mediaguard.maintenance.preupdate import resume_standalone_start
 
-                if resumed := resume_standalone_start(folder, MIGRATIONS_DIR):
+                try:
+                    resumed = resume_standalone_start(folder, MIGRATIONS_DIR)
+                except schema.ConvertedToPg:
+                    # alleen-lezen met PG_MESSAGE, niets hervatten; bij de start ook als de
+                    # SQLite alleen tijdelijk bezet was (een herstart kijkt opnieuw)
+                    self.read_only, self.read_only_message = True, schema.PG_MESSAGE
+                    return None
+                if resumed:
                     return resumed
             if not self.check_schema():
                 try:

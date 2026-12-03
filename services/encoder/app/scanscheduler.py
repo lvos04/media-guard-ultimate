@@ -9,7 +9,7 @@ from contextlib import contextmanager, suppress
 from datetime import UTC, datetime, time, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from app.db import Database
+from app.db import Database, FolderLockTimeout, folder_busy
 from app.scanner import ScanBusy, ScanError, ScanInterrupted, ScanSummary, scan_library
 
 LOGGER = logging.getLogger(__name__)
@@ -228,7 +228,10 @@ class LibraryScanScheduler:
     async def run_forever(self, interval: float = 30.0) -> None:
         while not self.stopping:
             try:
-                await self.tick()
+                if not folder_busy(self.database, "Scanscheduler"):
+                    await self.tick()
+            except FolderLockTimeout as exc:
+                LOGGER.warning("Scanscheduler uitgesteld: %s", exc)
             except Exception:
                 # Ook fouten rond de scanclaim of het opnieuw plannen mogen de
                 # dagelijkse scheduler niet permanent uitzetten.

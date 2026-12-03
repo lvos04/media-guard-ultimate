@@ -132,7 +132,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or load_settings()
     ctx = build_context(settings)
     if ctx.db.read_only:
-        LOGGER.warning(schema.MESSAGE)
+        LOGGER.warning(ctx.db.read_only_message)
         app = MediaGuardApp(openapi_url=None, docs_url=None, redoc_url=None)
         app.state.ctx = ctx
         app.add_middleware(SchemaRecovery, database=ctx.db)
@@ -213,8 +213,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.exception_handler(schema.SchemaTooNew)
     async def _schema_error(request: Request, _: schema.SchemaTooNew) -> JSONResponse:
         if ctx.db.read_only:
-            return SchemaRecovery.response(request.scope)
-        return failure(409, schema.REASON, schema.MESSAGE)
+            return SchemaRecovery.response(request.scope, ctx.db.read_only_message)
+        return failure(409, schema.REASON, ctx.db.read_only_message)
 
     install(app)
     app.add_middleware(InputLimit)
@@ -267,12 +267,14 @@ class SchemaRecovery:
             await self.app(scope, receive, send)
             return
         if scope["type"] == "websocket":
-            await send({"type": "websocket.close", "code": 1013, "reason": schema.MESSAGE})
+            # een sluitreden mag hooguit 123 bytes zijn
+            reason = self.database.read_only_message.encode()[:123].decode(errors="ignore")
+            await send({"type": "websocket.close", "code": 1013, "reason": reason})
             return
-        await self.response(scope)(scope, receive, send)
+        await self.response(scope, self.database.read_only_message)(scope, receive, send)
 
     @staticmethod
-    def response(scope: Scope) -> JSONResponse:
+    def response(scope: Scope, message: str = schema.MESSAGE) -> JSONResponse:
         from mediaguard.connector.errors import failure
 
         path = scope["path"].rstrip("/")
@@ -282,7 +284,7 @@ class SchemaRecovery:
             "/api/v1/downloads/health", "/api/v1/settings/secrets/health",
         }:
             health: dict[str, Any] = {
-                "status": "down", "reason_code": schema.REASON, "message": schema.MESSAGE,
+                "status": "down", "reason_code": schema.REASON, "message": message,
             }
             if path == "/connector/v1/health":
                 from mediaguard.connector import check, stamp
@@ -299,7 +301,7 @@ class SchemaRecovery:
                 status_code=503,
                 headers={"Cache-Control": "no-store", "Retry-After": "300"},
             )
-        return failure(409, schema.REASON, schema.MESSAGE)
+        return failure(409, schema.REASON, message)
 
 
 def _admin_docs(app: FastAPI) -> None:
