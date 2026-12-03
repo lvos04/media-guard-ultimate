@@ -159,6 +159,10 @@ SLOW_MAX_RETRIES = 2
 SLOW_RETRY_HOURS = 24
 USER_CANCEL = "door gebruiker geannuleerd"
 FAILURE_STATUSES = ("failed", "rejected", "cancelled")
+# De engine annuleert een nog niet gestarte CPU-job als "Naar GPU" de afgekeurde job van hetzelfde
+# bestand opnieuw plant (tekst uit services/encoder api.requeue). Die annulering is geen keuze en
+# geen fout: ze telt niet mee, zodat een latere mislukking van de opvolger gewoon herkanst wordt.
+REPLACED_MARK = "vervangen door job"
 
 
 def environment_rejected(error: str | None) -> bool:
@@ -232,6 +236,8 @@ def retry_states(ctx: AppContext) -> dict[str, dict[str, Any]]:
         (*DONE_OR_BLOCKED, "cancelled"))
     by_path: dict[str, list[dict[str, Any]]] = {}
     for r in rows:
+        if r["status"] == "cancelled" and REPLACED_MARK in str(r["error"] or "").lower():
+            continue
         by_path.setdefault(str(r["source_path"]), []).append(r)
     now = datetime.now(UTC)
     out: dict[str, dict[str, Any]] = {}

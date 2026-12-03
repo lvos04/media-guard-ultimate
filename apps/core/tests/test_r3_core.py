@@ -55,6 +55,19 @@ def test_engine_states_superseded_and_rolled_back(ctx):
     assert jobstates.engine_href(ctx, a) == "/av1/wachtrij?job=37"
 
 
+def test_vervangen_cpu_job_blokkeert_herkansing_van_de_gpu_job_niet(ctx):
+    """MG-138: de engine annuleert de wachtende CPU-job als "Naar GPU" de afgekeurde job
+    opnieuw plant; mislukt de GPU-poging daarna, dan moet het bestand gewoon herkanst worden."""
+    from mediaguard.encoding import autopilot
+
+    _job(ctx, "/m/v.mkv", "failed", engine=1, error="Kwaliteit te laag: VMAF 80")
+    _job(ctx, "/m/v.mkv", "cancelled", engine=2,
+         error="Vervangen door job 1 (naar de GPU); door MediaGuard geannuleerd, niets was gestart")
+    assert autopilot.retry_states(ctx)["/m/v.mkv"]["state"] in ("retry", "wait", "final")
+    _job(ctx, "/m/w.mkv", "cancelled", engine=3, error="door gebruiker geannuleerd")
+    assert autopilot.retry_states(ctx)["/m/w.mkv"]["state"] == "blocked"
+
+
 def test_resolve_endpoint(client, ctx):
     a = _job(ctx, "/m/c.mkv", "failed", engine=58)
     r = client.get(f"/api/v1/encoding/jobs/resolve/{a}")

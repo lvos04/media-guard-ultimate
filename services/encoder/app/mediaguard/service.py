@@ -19,7 +19,7 @@ from typing import Any
 
 from app.config import Settings
 from app.db import Database
-from app.jobstatus import ACTIVE_STATUSES
+from app.jobstatus import ACTIVE_STATUSES, OPGEVOLGD_JOIN, OPGEVOLGD_SQL
 from app.media.beslissen import COVER_ART_WARNING, STANDAARD, Besluit, beslis, dv_route_van
 from app.media.dv_controle import dovi_rpu_summary
 from app.media.probe import probe
@@ -492,8 +492,8 @@ REJECTED_SQL = (
 
 def rejected_job_ids(database: Database, limit: int = 5000) -> list[int]:
     rows = database.fetch_all(
-        f"SELECT j.id FROM job j WHERE j.mg_bron='mediaguard' AND {REJECTED_SQL} "
-        "ORDER BY j.id LIMIT ?", (limit,))
+        f"SELECT j.id FROM job j{OPGEVOLGD_JOIN} WHERE j.mg_bron='mediaguard' "
+        f"AND {REJECTED_SQL} AND NOT {OPGEVOLGD_SQL} ORDER BY j.id LIMIT ?", (limit,))
     return [int(row["id"]) for row in rows]
 
 

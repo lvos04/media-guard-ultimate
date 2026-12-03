@@ -44,6 +44,7 @@ function QueuePage() {
   const [open, setOpen] = useState<number | null>(Number.isFinite(jobParam) && jobParam > 0 ? jobParam : null);
   const [abortMany, setAbortMany] = useState(false);
   const [pending, setPending] = useState<string | null>(null);
+  const [showSuperseded, setShowSuperseded] = useState(false);
 
   // de engine sorteert zelf: lopend en wachtend eerst, daarna de nieuwste (rapport 4, S6)
   const serverPage = () => page;
@@ -52,6 +53,7 @@ function QueuePage() {
     if (st) q.set("status", st);
     if (lane) q.set("baan", lane);
     if (encoder) q.set("encoder", encoder);
+    if (showSuperseded) q.set("opgevolgd", "true"); // "toon opgeloste": ook door de engine opgevolgde fouten
     return `/jobs?${q}`;
   };
   const jobs = useEncoder<JobsResponse>(queryFor(status), 10_000);
@@ -66,7 +68,6 @@ function QueuePage() {
   // MediaGuard weet meer dan de engine: opgevolgd door een latere poging, of teruggezet (R4/R21)
   const engineStates = useResource<{ items: EngineState[] }>("/encoding/engine-states", undefined, 30_000, { liveSlowdown: true });
   const stateOf = new Map((engineStates.data?.items ?? []).map((st) => [st.engine_id, st]));
-  const [showSuperseded, setShowSuperseded] = useState(false);
   const pinned = [...(activeJobs.data?.items ?? []), ...(verifyingJobs.data?.items ?? []), ...(waitingJobs.data?.items ?? [])];
   const pinnedIds = new Set(pinned.map((j) => j.id));
   const rank = (j: Job) => (j.status === "bezig" ? 0 : j.status === "verifieren" ? 1 : j.status === "wacht" ? 2 : 3);

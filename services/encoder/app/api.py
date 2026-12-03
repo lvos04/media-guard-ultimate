@@ -47,6 +47,7 @@ from app.jobstatus import (
     ACTIVE_STATUSES,
     DONE_SQL,
     DONE_STATUSES,
+    OPGEVOLGD_JOIN,
     OPGEVOLGD_SQL,
     STATUS_WACHT_OP_COMMIT,
     sql_in,
@@ -1910,12 +1911,14 @@ def create_api_router() -> APIRouter:
             if value is not None:
                 where += f" AND {column}=?"
                 values.append(value)
+        opgevolgd_join = ""
         if status_filter in ("mislukt", "geweigerd") and not opgevolgd:
             # Een fout die een latere job van hetzelfde bestand heeft opgelost is geen fout meer;
             # ?opgevolgd=true toont ze toch (geschiedenis).
             where += f" AND NOT {OPGEVOLGD_SQL}"
+            opgevolgd_join = OPGEVOLGD_JOIN
         # Joins alleen als er op hun kolommen gefilterd wordt (de telling blijft goedkoop).
-        count_sql = "SELECT COUNT(*) AS aantal FROM job j"
+        count_sql = "SELECT COUNT(*) AS aantal FROM job j" + opgevolgd_join
         if encoder is not None:
             count_sql += " JOIN besluit b ON b.id=j.besluit_id"
         if library_id is not None:
@@ -1930,7 +1933,9 @@ def create_api_router() -> APIRouter:
                        f.probe AS bron_probe,
                        b.actie,b.encoder,b.reden,
                        v.geslaagd AS verificatie_geslaagd,v.toelichting AS verificatie_toelichting
-                FROM job j JOIN bestand f ON f.id=j.bestand_id
+                FROM job j"""
+                + opgevolgd_join
+                + """ JOIN bestand f ON f.id=j.bestand_id
                 JOIN besluit b ON b.id=j.besluit_id
                 LEFT JOIN verificatie v ON v.job_id=j.id
                 """
@@ -2299,7 +2304,8 @@ def create_api_router() -> APIRouter:
             """
             SELECT COALESCE(j.foutsoort,'onbekend') AS foutsoort,j.fout,COUNT(*) AS aantal,
                    MAX(j.klaar_op) AS laatst
-            FROM job j WHERE j.status='mislukt' AND NOT """ + OPGEVOLGD_SQL + """
+            FROM job j""" + OPGEVOLGD_JOIN + """
+            WHERE j.status='mislukt' AND NOT """ + OPGEVOLGD_SQL + """
             GROUP BY j.foutsoort,j.fout ORDER BY aantal DESC,laatst DESC
             """
         )

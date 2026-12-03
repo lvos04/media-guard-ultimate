@@ -13,7 +13,7 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from app.api import _worker_rows
 from app.config import Settings
 from app.db import Database
-from app.jobstatus import DONE_SQL, DONE_STATUSES, OPGEVOLGD_SQL
+from app.jobstatus import DONE_SQL, DONE_STATUSES, OPGEVOLGD_JOIN, OPGEVOLGD_SQL
 from app.scanner import SCANTELLING_GEWIJZIGD, SCANTELLING_NIEUW, SCANTELLING_ONVOLLEDIG
 from app.systeem import GpuMonitor, system_metrics
 from app.uitvoerder import JOB_PHASE_DETAIL, JOB_PHASES
@@ -32,7 +32,7 @@ def _queue_counts(database: Database) -> dict[str, int]:
                SUM(CASE WHEN status IN {DONE_SQL} AND datetime(klaar_op)>=datetime(?)
                         THEN 1 ELSE 0 END) AS klaar_vandaag,
                SUM(CASE WHEN status='mislukt' AND NOT {OPGEVOLGD_SQL} THEN 1 ELSE 0 END) AS fouten
-        FROM job j
+        FROM job j{OPGEVOLGD_JOIN}
         """,
         (local_midnight.astimezone(UTC).isoformat(),),
     )
