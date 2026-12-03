@@ -6,6 +6,7 @@ PostgreSQL 18 slaat het harnas over met een reden, behalve als MG_PG_VERPLICHT=1
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import signal
@@ -186,7 +187,8 @@ def test_elke_publieke_schrijfmethode_houdt_het_advisory_lock(pgdb: PgDatabase,
     with pgdb.transaction() as conn:
         conn.execute(f"INSERT INTO teller(n, v) SELECT {held}, 'transaction'")
         assert _others_hold(pg_dsn, WRITE_KEY) == 1  # ook van buitenaf zichtbaar
-        assert conn.execute("SHOW synchronous_commit").fetchone()[0] == "off"
+        # besluit regisseur: ook de kern commit synchroon (voortgang overleeft een PG-crash)
+        assert conn.execute("SHOW synchronous_commit").fetchone()[0] == "on"
     with pgdb.durable_transaction() as conn:
         conn.execute(f"INSERT INTO teller(n, v) SELECT {held}, 'durable_transaction'")
         assert conn.execute("SHOW synchronous_commit").fetchone()[0] == "on"
@@ -516,3 +518,81 @@ def test_pg_domeinen_lijst_en_poort(tmp_path: Path) -> None:
     bad.write_text("zonder_globs:\n", encoding="utf-8")
     with pytest.raises(ValueError):
         conftest.pg_domeinen(bad)
+
+
+# -- ronde 2 ---------------------------------------------------------------------------------
+
+def test_afgevangen_fout_in_een_transactie_verliest_niets(pgdb: PgDatabase) -> None:
+    """Zoals SQLite: een mislukt statement draait alleen zichzelf terug (proef a)."""
+    pgdb.execute("CREATE UNIQUE INDEX teller_v ON teller(v)")
+    with pgdb.transaction() as conn:
+        conn.execute("INSERT INTO teller(v) VALUES ('voortgang')")
+        with pytest.raises(dbmod.Integrity):
+            conn.execute("INSERT INTO teller(v) VALUES ('voortgang')")  # dubbel, afgevangen
+        conn.execute("INSERT INTO teller(v) VALUES ('daarna')")
+    assert [r["v"] for r in pgdb.fetch_all("SELECT v FROM teller ORDER BY id")] == [
+        "voortgang", "daarna"]
+
+
+def test_afgebroken_transactie_geeft_nooit_een_stille_succesmelding(pgdb: PgDatabase) -> None:
+    import psycopg
+
+    with pytest.raises(dbmod.Error, match="afgebroken"), pgdb.transaction() as conn:
+        conn.execute("INSERT INTO teller(v) VALUES ('weg')")
+        with pytest.raises(psycopg.Error):
+            conn.raw.execute("SELECT 1 / 0")  # buiten de facade om: transactie afgebroken
+    assert pgdb.fetch_one("SELECT count(*) AS c FROM teller")["c"] == 0  # type: ignore[index]
+    assert pgdb.execute("INSERT INTO teller(v) VALUES ('verder')") == 1
+
+
+def test_try_execute_wacht_nooit_als_postgres_weg_is(tmp_path: Path) -> None:
+    pytest.importorskip("psycopg")  # libpq nodig, geen server
+    weg = PgDatabase(tmp_path / "core" / "mediaguard.db",
+                     dsn=f"host={tmp_path / 'geen-socket'} user=x dbname=x")
+    try:
+        start = time.monotonic()
+        assert weg.try_execute("INSERT INTO teller(n) VALUES (1)") is False
+        assert time.monotonic() - start < 3
+    finally:
+        weg.close()
+
+
+def test_verbroken_verbindingen_worden_eenmalig_vernieuwd(pgdb: PgDatabase, pg_dsn: str) -> None:
+    """Na een PG-herstart (hier: alle backends beëindigd) werkt de volgende actie gewoon."""
+    import psycopg
+
+    pgdb.execute("INSERT INTO teller(id, n) VALUES (1, 0)")
+    pgdb.fetch_one("SELECT 1")
+    with pgdb.startup_lock():
+        pass
+    with psycopg.connect(pg_dsn, autocommit=True) as admin:
+        admin.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                      "WHERE datname = current_database() AND pid <> pg_backend_pid()")
+    time.sleep(0.2)
+    assert pgdb.execute("UPDATE teller SET n = 1 WHERE id = 1") == 1
+    assert pgdb.fetch_one("SELECT n FROM teller WHERE id = 1")["n"] == 1  # type: ignore[index]
+    with pgdb.startup_lock():
+        assert _others_hold(pg_dsn, FILES_KEY) == 1
+
+
+def test_migratierunner_ruimt_markeringen_van_gestopte_processen_op(
+        pg_dsn: str, tmp_path: Path) -> None:
+    folder = tmp_path / "core"
+    folder.mkdir()
+    dood = dbmod.migration_marker(folder, 2**22 + 12345)  # geen levend proces
+    dood.write_text(json.dumps({"pid": 2**22 + 12345}), encoding="utf-8")
+    database = PgDatabase(folder / "mediaguard.db", dsn=pg_dsn)
+    try:
+        database.initialize()
+    finally:
+        database.close()
+    assert not dood.exists()
+
+
+def test_execute_insert_met_afsluitend_commentaar_en_parametercontrole(pgdb: PgDatabase) -> None:
+    assert pgdb.execute_insert("INSERT INTO teller(n) VALUES (?) -- notitie", (1,)) > 0
+    assert pgdb.fetch_one("SELECT count(*) AS c FROM teller")["c"] == 1  # type: ignore[index]
+    with pytest.raises(dbmod.Error, match="plaatshouders"):
+        pgdb.execute("INSERT INTO teller(n) VALUES (1)", (2,))
+    with pytest.raises(dbmod.Error, match="plaatshouders"):
+        pgdb.fetch_all("SELECT 1", (2,))

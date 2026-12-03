@@ -638,6 +638,7 @@ READ_POOL_WAIT_LOOP_S = 2.0
 READ_POOL_WAIT_S = 30.0
 LOOP_PG_LOCK_TIMEOUT = "2s"
 LOOP_PG_STATEMENT_TIMEOUT = "5s"
+CONNECT_TIMEOUT_S = 2  # PostgreSQL weg (start, herstart): snel falen, nooit hangen
 
 
 class Error(Exception):
@@ -771,27 +772,52 @@ class PgConnection:
 
     def __init__(self, raw: Any) -> None:
         self.raw = raw
+        self.savepoints = False  # aan binnen een schrijftransactie van de facade
 
-    def execute(self, sql: str, params: Sequence[Any] | dict[str, Any] = ()) -> Any:
+    def _cursor(self) -> Any:
         from psycopg import Error as PgError
 
-        query, style = translate_sql(sql)
-        cursor = self.raw.cursor()
         try:
-            cursor.execute(query, params if style else None)
-        except PgError as exc:
+            return self.raw.cursor()
+        except PgError as exc:  # verbinding gesloten
             raise _map_error(exc) from exc
+
+    def _run(self, call: Any, query: str, args: Any) -> None:
+        from psycopg import Error as PgError
+
+        if not self.savepoints:
+            try:
+                call(query, args)
+            except PgError as exc:
+                raise _map_error(exc) from exc
+            return
+        # Zoals SQLite: een mislukt statement draait alleen zichzelf terug. Een aanroeper die
+        # de fout afvangt en doorgaat, verliest dus nooit stil het eerdere werk van de transactie.
+        try:
+            self.raw.execute("SAVEPOINT mg_stmt")
+            call(query, args)
+            self.raw.execute("RELEASE SAVEPOINT mg_stmt")
+        except PgError as exc:
+            with contextlib.suppress(PgError):
+                self.raw.execute("ROLLBACK TO SAVEPOINT mg_stmt")
+                self.raw.execute("RELEASE SAVEPOINT mg_stmt")
+            raise _map_error(exc) from exc
+
+    def execute(self, sql: str, params: Sequence[Any] | dict[str, Any] = ()) -> Any:
+        query, style = translate_sql(sql)
+        if style is None and params:
+            raise Error("parameters meegegeven bij SQL zonder plaatshouders")
+        cursor = self._cursor()
+        self._run(cursor.execute, query, params if style else None)
         return cursor
 
     def executemany(self, sql: str, seq: Sequence[Sequence[Any]]) -> Any:
-        from psycopg import Error as PgError
-
         query, style = translate_sql(sql)
-        cursor = self.raw.cursor()
-        try:
-            cursor.executemany(query, seq if style else [() for _ in seq])
-        except PgError as exc:
-            raise _map_error(exc) from exc
+        seq = list(seq)
+        if style is None and any(seq):
+            raise Error("parameters meegegeven bij SQL zonder plaatshouders")
+        cursor = self._cursor()
+        self._run(cursor.executemany, query, seq if style else [() for _ in seq])
         return cursor
 
     def execute_script(self, sql: str) -> None:
@@ -848,7 +874,7 @@ class PgDatabase:
 
         options = " ".join(f"-c {k}={v}" for k, v in
                            {"search_path": f"{schema.PG_SCHEMA},public", **settings}.items())
-        return make_conninfo(self.dsn, options=options,
+        return make_conninfo(self.dsn, options=options, connect_timeout=CONNECT_TIMEOUT_S,
                              application_name=f"mediaguard-{_role()}")
 
     def _connect(self, **settings: str) -> PgConnection:
@@ -857,6 +883,8 @@ class PgDatabase:
         try:
             raw = psycopg.connect(self._conninfo(**settings), autocommit=True,
                                   row_factory=_row_factory)
+        except psycopg.OperationalError as exc:  # server (nog) niet bereikbaar: deze ronde mislukt
+            raise Busy(f"PostgreSQL niet bereikbaar: {exc}") from exc
         except psycopg.Error as exc:
             raise _map_error(exc) from exc
         return PgConnection(raw)
@@ -869,6 +897,7 @@ class PgDatabase:
                 self._pool = ConnectionPool(
                     self._conninfo(default_transaction_read_only="on"), min_size=1,
                     max_size=READ_POOL_MAX, open=True, name=f"mg-lees-{_role()}",
+                    check=ConnectionPool.check_connection,  # na een PG-herstart: geen dode
                     kwargs={"autocommit": True, "row_factory": _row_factory})
             return self._pool
 
@@ -878,8 +907,9 @@ class PgDatabase:
 
     def _write_conn(self) -> PgConnection:
         if not self._usable(self._writer):
-            commit = "on" if self.synchronous == "FULL" else "off"
-            self._writer = self._connect(synchronous_commit=commit)
+            # Besluit regisseur (harde eis voortgang): ook de kern commit synchroon, zodat een
+            # bevestigde commit een procesdood van PostgreSQL overleeft (zoals SQLite NORMAL).
+            self._writer = self._connect(synchronous_commit="on")
         assert self._writer is not None
         return self._writer
 
@@ -971,11 +1001,20 @@ class PgDatabase:
         elif not self._lock.acquire(blocking=False):
             raise BlockingIOError
         try:
-            self._check_cached()
+            if blocking:
+                self._check_cached()
+            elif self.read_only:  # nooit wachten: de exacte controle volgt onder het slot
+                raise schema.SchemaTooNew()
             conn = self._write_conn()
             started = time.monotonic()
             try:
-                conn.execute("BEGIN")
+                try:
+                    conn.execute("BEGIN")
+                except Error:
+                    if self._usable(conn):
+                        raise
+                    conn = self._write_conn()  # eenmalig opnieuw verbinden (PG-herstart)
+                    conn.execute("BEGIN")
                 if loop:
                     conn.execute(f"SET LOCAL lock_timeout = '{LOOP_PG_LOCK_TIMEOUT}'")
                     conn.execute(f"SET LOCAL statement_timeout = '{LOOP_PG_STATEMENT_TIMEOUT}'")
@@ -990,9 +1029,16 @@ class PgDatabase:
                     raise BlockingIOError
                 self._check_write_schema(conn)
                 self._local.tx = conn
+                conn.savepoints = True
                 yield conn
+                conn.savepoints = False
+                from psycopg.pq import TransactionStatus
+
+                if conn.raw.info.transaction_status == TransactionStatus.INERROR:
+                    raise Error("transactie afgebroken door een eerdere fout; teruggedraaid")
                 conn.execute("COMMIT")
             except BaseException:
+                conn.savepoints = False
                 self._rollback(conn)
                 raise
             finally:
@@ -1054,9 +1100,16 @@ class PgDatabase:
         zonder ``RETURNING`` wordt ``RETURNING id`` toegevoegd. Geen rij (ON CONFLICT DO
         NOTHING) geeft 0."""
         if not re.search(r"\bRETURNING\b", sql, re.IGNORECASE):
-            sql = f"{sql.rstrip().rstrip(';')} RETURNING id"
+            # op een eigen regel: een afsluitend --commentaar slokt het anders op
+            sql = f"{sql.rstrip().rstrip(';')}\nRETURNING id"
+        from psycopg import Error as PgError
+
         with self._write_transaction() as conn:
-            row = conn.execute(sql, params).fetchone()
+            cursor = conn.execute(sql, params)
+            try:
+                row = cursor.fetchone()
+            except PgError as exc:
+                raise _map_error(exc) from exc
             return int(row[0]) if row and row[0] is not None else 0
 
     # -- lezen ----------------------------------------------------------------------------
@@ -1131,8 +1184,15 @@ class PgDatabase:
                 self._files = self._connect()
             conn = self._files
             assert conn is not None
-            self._advisory_session_lock(conn, LOCK_KEY_CORE_FILES, blocking, deadline,
-                                        "bestandswerk-slot")
+            try:
+                self._advisory_session_lock(conn, LOCK_KEY_CORE_FILES, blocking, deadline,
+                                            "bestandswerk-slot")
+            except Error:
+                if self._usable(conn):
+                    raise
+                self._files = conn = self._connect()  # eenmalig opnieuw (PG-herstart)
+                self._advisory_session_lock(conn, LOCK_KEY_CORE_FILES, blocking, deadline,
+                                            "bestandswerk-slot")
             self._local.files = 1
             try:
                 yield
@@ -1205,6 +1265,12 @@ class PgDatabase:
             conn.execute(f"CREATE TABLE IF NOT EXISTS {schema.PG_SCHEMA}.schema_migrations("
                          "version text PRIMARY KEY, applied_at text NOT NULL)")
             applied = schema.pg_applied_versions(conn)
+        # Onder het migratieslot: markeringen van gestopte processen weg, zoals bij SQLite.
+        for old in stale_migrations(folder):
+            with contextlib.suppress(OSError):
+                Path(old["marker"]).unlink()
+        with contextlib.suppress(OSError):  # na een herstart kan het pid gelijk zijn
+            migration_marker(folder).unlink()
         pending = [f for f in sorted(PG_MIGRATIONS_DIR.glob("*.sql")) if f.stem not in applied]
         if not pending:
             with contextlib.suppress(OSError):
