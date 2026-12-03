@@ -30,6 +30,7 @@ import sys
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -42,7 +43,15 @@ RECOVERY_PORT = 38101
 ENCODER_PORT = 38000
 # hookwacht tussen de forks en core: houdt de noodstop vast terwijl core herstart
 HOOKGUARD_PORT = 38102
-RECOVERY_SERVICES = frozenset({"core", "web", "hookguard"})
+# PostgreSQL draait ook in herstelmodus (ontwerp MG-140 §2.3)
+RECOVERY_SERVICES = frozenset({"postgres", "core", "web", "hookguard"})
+# Diensten waarvan een gemiste levenscontrole niet telt zolang PostgreSQL ongezond is (§2.3)
+DB_DEPENDENT = frozenset({"core", "recovery", "encode"})
+# Marge tussen de time-out van de fork en die van de hookwacht: genoeg voor het tijdbudget van
+# de PostgreSQL-controle (hookguard.PG_BUDGET_S = 0,3 s) plus reserve, en voor de drie
+# SQLite-leespogingen van 0,15 s.
+HOOK_MARGIN_MS = 500
+HOOK_PG_RESERVE_MS = 150
 # Sonarr/Radarr sluiten bij SIGTERM hun database; daarna pas SIGKILL
 FORK_STOP_GRACE = 15.0
 # core/recovery: zo lang na de start (tot het eerste goede antwoord) geldt traag opstartwerk
@@ -137,6 +146,15 @@ class Spec:
     # bestand dat bij een geplande stop (update/herstart) vóór SIGTERM wordt geschreven: de
     # encoder telt een daardoor afgebroken encode dan niet als herstartlus (verbeterpunt 30)
     planned_stop_marker: str | None = None
+    # stopsignaal; PostgreSQL krijgt SIGINT (fast shutdown) in plaats van SIGTERM (smart)
+    stop_signal: int = signal.SIGTERM
+    # eigen levenscontrole i.p.v. een URL (PostgreSQL: SELECT 1), met de probe-time-out
+    check: Callable[[float], bool] | None = field(default=None, repr=False)
+    # vóór elke start (rechten, initdb, configuratie); een fout stelt de start 30 s uit
+    before_start: Callable[[], list[str]] | None = field(default=None, repr=False)
+    start_error: str = ""
+    # PostgreSQL ongezond: een gemiste levenscontrole telt niet als vastloper
+    waiting_db: bool = False
 
     def start_command(self) -> list[str]:
         """Hetzelfde afgeschermde commando voor de gewone bewaker en de webbewaker."""
@@ -303,6 +321,7 @@ def build_specs(env: dict[str, str]) -> list[Spec]:
              planned_stop_marker=str(config / "encode" / "geplande-stop")),
     ]
     hook_timeout = _env_int(env, "MG_HOOK_TIMEOUT_MS", 3000)
+    guard_timeout = hookguard_timeout_ms(hook_timeout)
     hookguard_port = _env_int(env, "MG_HOOKGUARD_PORT", HOOKGUARD_PORT)
     for instance, kind, default in FORKS:
         port = fork_port(env, instance, default)
@@ -339,18 +358,29 @@ def build_specs(env: dict[str, str]) -> list[Spec]:
                                         f"-data={config / instance}"], fork_env, port=port,
                              health=f"http://{INTERNAL_HOST}:{port}/ping", grace=600,
                              stop_rank=3))
+    from mediaguard.pg.cluster import Cluster
+
+    cluster = Cluster.from_env(env)
+    guard_env = {**base, "HOME": str(config / "core"),
+                 "MG_HOOKGUARD_PORT": str(hookguard_port),
+                 "MG_HOOKGUARD_CORE": f"{INTERNAL_HOST}:{CORE_PORT}",
+                 "MG_HOOKGUARD_FLAG": core_env["MG_HOOKGUARD_FLAG"],
+                 "MG_HOOKGUARD_DB": str(config / "core" / "mediaguard.db"),
+                 # iets korter dan de fork wacht, zodat de wachter zelf nog kan antwoorden
+                 "MG_HOOKGUARD_TIMEOUT_MS": str(guard_timeout)}
+    if hookguard_reads_pg(hook_timeout):
+        guard_env["MG_HOOKGUARD_PG_DSN"] = cluster.dsn("mg_hookguard", connect_timeout=1)
     # hookwacht vóór de forks: die vinden hem dan meteen
     specs.insert(0, Spec(
-        "hookguard", [python, "-m", "mediaguard.hookguard"],
-        {**base, "HOME": str(config / "core"),
-         "MG_HOOKGUARD_PORT": str(hookguard_port),
-         "MG_HOOKGUARD_CORE": f"{INTERNAL_HOST}:{CORE_PORT}",
-         "MG_HOOKGUARD_FLAG": core_env["MG_HOOKGUARD_FLAG"],
-         "MG_HOOKGUARD_DB": str(config / "core" / "mediaguard.db"),
-         # iets korter dan de fork wacht, zodat de wachter zelf nog kan antwoorden
-         "MG_HOOKGUARD_TIMEOUT_MS": str(max(500, hook_timeout - 500))},
+        "hookguard", [python, "-m", "mediaguard.hookguard"], guard_env,
         port=hookguard_port, ready_wait=5,
         health=f"http://{INTERNAL_HOST}:{hookguard_port}/livez", grace=15, stop_rank=4))
+    # PostgreSQL als eerste gestart en als laatste gestopt (ontwerp MG-140 §2.3). Gezond =
+    # SELECT 1 binnen 2 s; eerst zes missers (crashherstel) vóór een herstart.
+    specs.insert(0, Spec(
+        "postgres", cluster.argv(), {**base, "HOME": str(cluster.base), "LC_ALL": "C.UTF-8"},
+        check=cluster.ping, before_start=cluster.prepare, ready_wait=120, grace=60,
+        probe_timeout=2.0, max_fails=6, stop_rank=10, stop_signal=signal.SIGINT))
     specs += core_specs
     specs.append(Spec(
         "web", [env.get("MG_AIO_NODE", "/usr/local/bin/node"), "server.mjs"],
@@ -374,6 +404,23 @@ def build_specs(env: dict[str, str]) -> list[Spec]:
         core = core_specs[0]
         core.wait_for = []
     return specs
+
+
+def hookguard_timeout_ms(hook_timeout: int) -> int:
+    """Time-out van de hookwacht naar core: de fork houdt altijd HOOK_MARGIN_MS over, ook bij
+    een kleine MG_HOOK_TIMEOUT_MS (vroeger max(500, …): bij 800 ms bleef er 300 ms over)."""
+    return max(100, hook_timeout - HOOK_MARGIN_MS)
+
+
+def hookguard_reads_pg(hook_timeout: int) -> bool:
+    """De hookwacht leest de noodstop pas uit PostgreSQL als de kern daar schrijft (vanaf S5)
+    en als de PG-controle binnen de marge tot de fork-time-out past."""
+    from mediaguard import db
+    from mediaguard.hookguard import PG_BUDGET_S
+
+    margin = hook_timeout - hookguard_timeout_ms(hook_timeout)
+    return (db.Database is getattr(db, "PgDatabase", None)
+            and margin >= PG_BUDGET_S * 1000 + HOOK_PG_RESERVE_MS)
 
 
 def prepare(env: dict[str, str]) -> list[str]:
@@ -660,6 +707,17 @@ class Supervisor:
         if spec.port and not self._clear_port(spec):
             spec.next_start = time.monotonic() + 30
             return
+        spec.start_error = ""
+        if spec.before_start is not None:
+            try:
+                for line in spec.before_start():
+                    self.log(f"{spec.name}: {line}")
+            except Exception as exc:  # noqa: BLE001 - nooit de bewaker laten vallen
+                rights = "wacht op rechtenherstel: " if _rights_error(exc) else ""
+                spec.start_error = f"{rights}{exc}"
+                self.log(f"{spec.name} kan niet starten: {exc}; nieuwe poging over 30s")
+                spec.next_start = time.monotonic() + 30
+                return
         preexec = None
         if self.uid is not None and self.gid is not None and os.geteuid() == 0:
             preexec = (_demote(spec.user[0], spec.user[1], []) if spec.user is not None
@@ -831,16 +889,25 @@ class Supervisor:
         restarted: list[str] = []
         for spec in self.specs:
             proc = spec.proc
+            if spec.name in DB_DEPENDENT and not self._db_healthy():
+                if not spec.waiting_db:
+                    self.log(f"{spec.name}: wacht op database (PostgreSQL is niet gezond); "
+                             "een gemiste levenscontrole telt niet als vastloper")
+                spec.waiting_db = True
+                spec.fails = 0
+                continue
+            spec.waiting_db = False
             if (self.stopping or (self.schema_recovery and spec.name not in RECOVERY_SERVICES)
-                    or not spec.health or proc is None or proc.poll() is not None
-                    or now - spec.started_at < spec.grace):
+                    or not (spec.health or spec.check) or proc is None
+                    or proc.poll() is not None or now - spec.started_at < spec.grace):
                 continue
             limit = spec.max_fails or self.max_fails
             if self._migrating(spec):
                 # rapport 10: een zware migratie nooit afbreken (anders herstartlus)
                 spec.fails = 0
                 continue
-            ok = self.probe(spec.health, timeout=spec.probe_timeout)
+            ok = (spec.check(spec.probe_timeout) if spec.check is not None
+                  else self.probe(spec.health or "", timeout=spec.probe_timeout))
             busy = self._busy(spec)  # altijd meten, zodat de volgende vergelijking klopt
             if ok:
                 if not spec.ready and spec.startup_limit:
@@ -874,9 +941,15 @@ class Supervisor:
             if spec.fails >= limit:
                 spec.hang_restarts += 1
                 self.log(f"{spec.name} hangt: wordt herstart")
-                self._terminate(proc, grace=10.0)
+                self._terminate(proc, grace=10.0, sig=spec.stop_signal)
                 restarted.append(spec.name)
         return restarted
+
+    def _db_healthy(self) -> bool:
+        """Draait PostgreSQL en mistte het de laatste levenscontrole niet? Zonder dienst
+        ``postgres`` (image zonder PostgreSQL) hangt niets van de database af."""
+        pg = next((s for s in self.specs if s.name == "postgres"), None)
+        return pg is None or (pg.proc is not None and pg.proc.poll() is None and not pg.fails)
 
     @staticmethod
     def _starting(spec: Spec, now: float) -> bool:
@@ -955,6 +1028,7 @@ class Supervisor:
         for spec in self.specs:
             running = spec.proc is not None and spec.proc.poll() is None
             state = ("migrating" if running and spec.migrating else
+                     "waiting_db" if running and spec.waiting_db else
                      "starting" if running and self._starting(spec, now) else
                      "running" if running and spec.fails == 0 else
                      "unresponsive" if running else "restarting")
@@ -969,7 +1043,7 @@ class Supervisor:
                 if spec.restart_times else None,
                 "loop_nl": spec.loop_nl if restarts_24h(spec) >= LOOP_THRESHOLD else "",
                 "migrating": spec.migrating}
-        essential = ("core", "web")
+        essential = ("postgres", "core", "web")
         healthy = not self.schema_recovery and all(
             services[n]["state"] in ("running", "migrating", "starting")
             for n in essential if n in services
@@ -1036,7 +1110,13 @@ class Supervisor:
                 self.log(f"nog niet alles van Sonarr/Radarr is op; {spec.name} start toch")
             if self.shutdown.is_set():
                 break
+            if spec.proc is not None and spec.proc.poll() is None:
+                continue  # al vooraf gestart (PostgreSQL, vóór de kern)
             self.start(spec)
+            if spec.check is not None and spec.ready_wait and spec.proc is not None:
+                if not self.wait_check(spec, spec.ready_wait):
+                    self.log(f"{spec.name} is nog niet gereed; ga toch door")
+                continue
             if spec.port and spec.ready_wait and not self.wait_ports(
                 [spec.port], spec.ready_wait, self.shutdown
             ):
@@ -1078,8 +1158,19 @@ class Supervisor:
         self.stop()
         return 0
 
+    def wait_check(self, spec: Spec, timeout: float) -> bool:
+        """Wacht tot de eigen levenscontrole slaagt (PostgreSQL: socket + SELECT 1)."""
+        deadline = time.monotonic() + timeout
+        while (time.monotonic() < deadline and not self.shutdown.is_set()
+               and spec.proc is not None and spec.proc.poll() is None):
+            if spec.check is not None and spec.check(spec.probe_timeout):
+                return True
+            self.shutdown.wait(0.5)
+        return False
+
     @staticmethod
-    def _terminate(proc: subprocess.Popen[bytes] | WebProcess, grace: float) -> None:
+    def _terminate(proc: subprocess.Popen[bytes] | WebProcess, grace: float,
+                   sig: int = signal.SIGTERM) -> None:
         """SIGTERM naar de hele procesgroep (ook ffmpeg); bevroren proces eerst ontdooien."""
         if not grace:
             _signal_group(proc, signal.SIGKILL)
@@ -1087,7 +1178,7 @@ class Supervisor:
                 proc.wait(0.5)
             return
         _signal_group(proc, signal.SIGCONT)
-        _signal_group(proc, signal.SIGTERM)
+        _signal_group(proc, sig)
         try:
             proc.wait(grace)
         except subprocess.TimeoutExpired:
@@ -1136,7 +1227,7 @@ class Supervisor:
             specs = [s for s in self.specs
                      if s.stop_rank == rank and s.proc and s.proc.poll() is None]
             for spec in specs:
-                _signal_group(spec.proc, signal.SIGTERM)  # type: ignore[arg-type]
+                _signal_group(spec.proc, spec.stop_signal)  # type: ignore[arg-type]
             slow = any(s.slow_stop for s in specs)
             until = min(deadline, late_at if slow else time.monotonic() + FAST_STOP_WAIT)
             for spec in specs:
@@ -1331,16 +1422,73 @@ def _run_services(env: dict[str, str], config: Path, stop: threading.Event,
     if probe.returncode:
         print("[mediaguard] Procesafscherming voor de kernsleutels niet beschikbaar.", flush=True)
         return 1
-    if not env.get(schema.AIO_RECOVERY_ENV):
 
-        def show(problem: str) -> None:
-            nonlocal fallback
-            if fallback is None:
-                with contextlib.suppress(OSError):
-                    fallback = _ProblemServer(_env_int(env, "MG_WEB_PORT", 30080))
+    def show(problem: str) -> None:
+        nonlocal fallback
+        if fallback is None:
+            with contextlib.suppress(OSError):
+                fallback = _ProblemServer(_env_int(env, "MG_WEB_PORT", 30080))
+        if fallback is not None:
+            fallback.body = problem_page([problem])
+
+    early = Supervisor([], None, None, shutdown=stop, stop_budget=stop_budget(env))
+    try:
+        pg = start_postgres(env, early, show)
+        if pg is None and stop.is_set():
             if fallback is not None:
-                fallback.body = problem_page([problem])
+                fallback.close()
+            return 0
+        code = _run_after_postgres(env, config, stop, web_state, launcher, fallback, show, pg)
+    finally:
+        # Na een vroege terugkeer (fout, stop) draait PostgreSQL nog: netjes stoppen.
+        if any(spec.proc is not None and spec.proc.poll() is None for spec in early.specs):
+            early.stop()
+    return code
 
+
+def start_postgres(env: dict[str, str], early: Supervisor, show) -> Spec | None:
+    """Start PostgreSQL vóór de kern (ontwerp MG-140 §2.3) en zet rollen en rechten gelijk.
+    Bij een fout: probleempagina en elke 30 s opnieuw. ``None``: geen PostgreSQL in dit image
+    of gestopt tijdens het wachten."""
+    from mediaguard.pg.cluster import Cluster
+
+    cluster = Cluster.from_env(env)
+    if not cluster.available():
+        # shortcut: de kern draait tot S5 op SQLite, en het upgradebewijs start de kern van
+        # deze commit op de vorige runtime zonder PostgreSQL; vanaf S5 is dit een harde fout.
+        print(f"[mediaguard] PostgreSQL ontbreekt in dit image ({cluster.bin}); niet gestart",
+              flush=True)
+        return None
+    pg = next(spec for spec in build_specs(env) if spec.name == "postgres")
+    early.specs = [pg]
+    while not early.shutdown.is_set():
+        early.start(pg)
+        problem = pg.start_error
+        if pg.proc is not None:
+            if early.wait_check(pg, pg.ready_wait):
+                try:
+                    cluster.ensure_roles()
+                    return pg
+                except Exception as exc:  # noqa: BLE001 - probleempagina, opnieuw proberen
+                    problem = f"rollen en rechten in PostgreSQL zetten mislukte: {exc}"
+            elif not early.shutdown.is_set():
+                last = (list(pg.recent) or ["geen uitvoer"])[-1].strip()[:300]
+                problem = f"PostgreSQL start niet (laatste melding: {last})"
+            Supervisor._terminate(pg.proc, grace=10.0, sig=pg.stop_signal)
+            pg.proc = None
+        if early.shutdown.is_set():
+            break
+        show(problem)
+        print(f"[mediaguard] LET OP: {problem}; nieuwe poging over 30s", flush=True)
+        if early.shutdown.wait(30):
+            break
+    return None
+
+
+def _run_after_postgres(env: dict[str, str], config: Path, stop: threading.Event,
+                        web_state: Path, launcher: WebLauncher | None,
+                        fallback: _ProblemServer | None, show, pg: Spec | None) -> int:
+    if not env.get(schema.AIO_RECOVERY_ENV):
         try:
             lines = start_core(env, config, stop, show)
         except RuntimeError as exc:
@@ -1364,7 +1512,9 @@ def _run_services(env: dict[str, str], config: Path, stop: threading.Event,
     if not recovering:
         with contextlib.suppress(OSError):
             logs_dir.mkdir(parents=True, exist_ok=True, mode=0o750)  # niet voor de web-gebruiker
-    specs = build_specs(env)
+    # PostgreSQL draait al (vooraf gestart): dezelfde dienst overnemen, of weglaten zonder image
+    specs = [pg if spec.name == "postgres" else spec for spec in build_specs(env)
+             if spec.name != "postgres" or pg is not None]
     sup = Supervisor(
         specs, None, None,
         state_path=None if recovering else config / "core" / "supervisor.json",

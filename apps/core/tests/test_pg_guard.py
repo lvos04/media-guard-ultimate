@@ -204,7 +204,7 @@ def test_bewaker_start_alleen_lezen_zonder_herstel(core: Path, monkeypatch) -> N
     assert env[schema.AIO_RECOVERY_ENV] == "pg"
     assert aio.before_services({}, core.parent, None, migrate_core=True) == [schema.PG_MESSAGE]
     specs = aio.build_specs(env)
-    assert {spec.name for spec in specs} == {"core", "web", "hookguard"}
+    assert {spec.name for spec in specs} == {"postgres", "core", "web", "hookguard"}
     assert {spec.env[schema.AIO_RECOVERY_ENV] for spec in specs} == {"pg"}
     assert meet(core) == voor
 

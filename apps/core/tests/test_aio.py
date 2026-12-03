@@ -122,7 +122,7 @@ def test_specs_cover_all_services_with_generated_keys(tmp_path, monkeypatch):
     assert any("/config" in w for w in warnings)
     specs = {s.name: s for s in aio.build_specs(env)}
     assert set(specs) == {"core", "recovery", "encode", "web", "sonarr-series", "sonarr-anime",
-                          "radarr-films", "radarr-animefilms", "hookguard"}
+                          "radarr-films", "radarr-animefilms", "hookguard", "postgres"}
     secrets = tmp_path / "config" / "secrets"
     sonarr = specs["sonarr-series"].env
     keys = secrets / "sonarr-series"
@@ -209,11 +209,12 @@ def test_ready_and_problem_page(tmp_path, monkeypatch):
 def test_start_order_fork_settings_and_health_urls(tmp_path):
     specs = aio.build_specs(_env(tmp_path))
     names = [s.name for s in specs]
-    # hookwacht, dan Sonarr/Radarr, dan encoder, core (wacht op de forks), recovery, web
-    assert names[0] == "hookguard"
-    assert set(names[1:5]) == {"sonarr-series", "sonarr-anime", "radarr-films",
+    # PostgreSQL, hookwacht, dan Sonarr/Radarr, dan encoder, core (wacht op de forks), recovery,
+    # web
+    assert names[:2] == ["postgres", "hookguard"]
+    assert set(names[2:6]) == {"sonarr-series", "sonarr-anime", "radarr-films",
                                "radarr-animefilms"}
-    assert names[5:] == ["encode", "core", "recovery", "web"]
+    assert names[6:] == ["encode", "core", "recovery", "web"]
     by = {s.name: s for s in specs}
     assert sorted(by["core"].wait_for) == [37878, 37879, 38989, 38990]
     assert by["core"].ready_wait == 90 and by["sonarr-anime"].ready_wait == 0
@@ -224,9 +225,11 @@ def test_start_order_fork_settings_and_health_urls(tmp_path):
     assert by["sonarr-series"].health == "http://127.0.0.1:38989/ping"
     assert by["web"].health.endswith("/login") and by["encode"].health.endswith("/livez")
     assert by["encode"].busy_aware and by["encode"].probe_timeout >= 15
-    # stopvolgorde: web → forks → encoder → recovery → core
+    # stopvolgorde: web → forks → encoder → recovery → core → PostgreSQL (fast shutdown)
     assert by["web"].stop_rank < by["sonarr-series"].stop_rank < by["encode"].stop_rank \
-        < by["recovery"].stop_rank < by["core"].stop_rank
+        < by["recovery"].stop_rank < by["core"].stop_rank < by["postgres"].stop_rank
+    assert by["postgres"].stop_signal == signal.SIGINT
+    assert {s.stop_signal for s in specs if s.name != "postgres"} == {signal.SIGTERM}
 
 
 def test_hung_service_is_restarted_and_state_written(tmp_path):
@@ -342,8 +345,8 @@ def test_bewaker_wordt_ongezond_bij_schemawijziging_tijdens_bedrijf(tmp_path):
     )), patch.object(sup, "_stop_writers") as stop:
         sup.write_state()
     assert sup.schema_recovery
-    assert {s.name for s in sup.specs} == {"core", "web", "hookguard"}
-    assert stop.call_count == 1 and len(stop.call_args.args[0]) == len(specs) - 3
+    assert {s.name for s in sup.specs} == {"postgres", "core", "web", "hookguard"}
+    assert stop.call_count == 1 and len(stop.call_args.args[0]) == len(specs) - 4
     assert state.read_text() == "voor de schemaverandering"
     assert health.read_text() == "fail schema_nieuwer\n"
 
@@ -694,6 +697,8 @@ sys.exit(18)
         spec.argv = [sys.executable, "-I", "-c", script, str(marker), str(shared / marker.name),
                      str(private / spec.name), spec.name]
         spec.cwd = str(config)
+        spec.before_start = None  # PostgreSQL: geen initdb in deze proef, alleen de afscherming
+        (config / "core" / "postgres").mkdir(parents=True, exist_ok=True)
         supervisor.start(spec)
         assert spec.proc is not None
         codes[spec.name] = spec.proc.wait(timeout=10)

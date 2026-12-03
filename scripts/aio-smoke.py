@@ -57,8 +57,9 @@ APP_UID = APP_GID = 568
 WEB_ID = 65534
 # alle diensten die mediaguard.aio start; elk moet draaien zonder één herstart
 # hookguard: wachter tussen de forks en core (houdt de noodstop vast als core herstart)
-SERVICES = ("core", "recovery", "encode", "web", "hookguard", "sonarr-series", "sonarr-anime",
-            "radarr-films", "radarr-animefilms")
+# postgres: database van core en encoder (MG-140 S1)
+SERVICES = ("postgres", "core", "recovery", "encode", "web", "hookguard", "sonarr-series",
+            "sonarr-anime", "radarr-films", "radarr-animefilms")
 
 
 def upgradebewijs() -> Any:

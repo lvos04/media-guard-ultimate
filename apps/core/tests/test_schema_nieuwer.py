@@ -267,7 +267,7 @@ def test_bewaker_weigert_voorbereiding_en_snapshot(nieuw_schema: Path, monkeypat
     assert env[schema.AIO_RECOVERY_ENV] == "1"
     assert MELDING in aio.before_services({}, core.parent, None)
     specs = aio.build_specs(env)
-    assert {spec.name for spec in specs} == {"core", "web", "hookguard"}
+    assert {spec.name for spec in specs} == {"postgres", "core", "web", "hookguard"}
     assert not (core / "backups").exists()
     assert ub.meet_db(db) == voor
 

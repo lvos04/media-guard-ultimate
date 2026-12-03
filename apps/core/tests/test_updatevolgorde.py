@@ -190,9 +190,13 @@ sys.exit(17)
     # Alleen gewone proeftekst. Ook een dienst die na het klaarzetten herstart krijgt geen recht.
     bestand.write_text("toegangsproef")
     diensten = [s for s in aio.build_specs(env) if s.restricted_roots]
-    assert len(diensten) == 7
+    assert len(diensten) == 8
+    eigen_pg = kern / "postgres"  # postgres leest alleen zijn eigen map (MG-140 §2.3)
+    eigen_pg.mkdir()
+    (eigen_pg / "proef").write_text("leesbaar")
     for dienst in diensten:
-        dienst.argv = [sys.executable, "-I", "-c", script, str(bestand), str(openbaar / "proef")]
+        leesbaar = eigen_pg if dienst.name == "postgres" else openbaar
+        dienst.argv = [sys.executable, "-I", "-c", script, str(bestand), str(leesbaar / "proef")]
         assert subprocess.run(dienst.start_command(), check=False).returncode == 0, dienst.name
 
 

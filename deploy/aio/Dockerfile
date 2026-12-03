@@ -21,6 +21,24 @@ FROM scratch AS release
 
 FROM ${ENCODE_IMAGE}
 USER root
+# PostgreSQL 18 uit het Ubuntu 26.04-archief (ADR-0026, ontwerp MG-140 §2.1), versie vastgezet.
+# Geen standaardcluster: de bewaker maakt het cluster zelf in /config/core/postgres/18.
+ARG APT_MIRROR=
+ARG POSTGRESQL_VERSION=18.6-0ubuntu0.26.04.1
+RUN --mount=type=secret,id=ca_bundle,required=false \
+    set -eu; APTOPT=""; cp -a /etc/apt/sources.list.d /tmp/apt-sources; \
+    if [ -n "${APT_MIRROR}" ]; then sed -i "s|http://archive.ubuntu.com/ubuntu|${APT_MIRROR}|g; s|http://security.ubuntu.com/ubuntu|${APT_MIRROR}|g" /etc/apt/sources.list.d/*.sources; fi; \
+    if [ -s /run/secrets/ca_bundle ]; then install -m 0644 /run/secrets/ca_bundle /tmp/apt-ca.crt; APTOPT="-o Acquire::https::CaInfo=/tmp/apt-ca.crt"; fi; \
+    mkdir -p /etc/postgresql-common; \
+    echo 'create_main_cluster = false' > /etc/postgresql-common/createcluster.conf; \
+    apt-get $APTOPT update; \
+    DEBIAN_FRONTEND=noninteractive apt-get $APTOPT install -y --no-install-recommends \
+      "postgresql-18=${POSTGRESQL_VERSION}" "postgresql-client-18=${POSTGRESQL_VERSION}" \
+      "libpq5=${POSTGRESQL_VERSION}"; \
+    test -x /usr/lib/postgresql/18/bin/postgres && test -x /usr/lib/postgresql/18/bin/initdb; \
+    test ! -e /var/lib/postgresql/18/main; \
+    rm -rf /var/lib/apt/lists/* /tmp/apt-ca.crt; \
+    rm -rf /etc/apt/sources.list.d && mv /tmp/apt-sources /etc/apt/sources.list.d
 # Node uit het web-image (alleen het binary; glibc van Ubuntu is nieuwer, dus compatibel)
 COPY --from=web /usr/local/bin/node /usr/local/bin/node
 COPY --from=web /app /opt/web

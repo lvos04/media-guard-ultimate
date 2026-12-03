@@ -9,6 +9,8 @@ Indeling van de geheimen (``/secrets`` = ``${MG_APPDATA}/secrets``):
     internal/token                 core ⇄ recovery ⇄ encoder
     <instantie>/apikey             Sonarr/Radarr API-sleutel (32 hex)
     <instantie>/hookkey            hook-sleutel fork → core
+    core/pg-admin, core/pg-core    PostgreSQL-wachtwoorden (libpq-passfile, 0600) van mg_admin
+    encode/pg, hookguard/pg        en mg_core, mg_encode en mg_hookguard (MG-140 §2.4)
 Bestaande bestanden worden nooit overschreven (idempotent; herstart = zelfde sleutels).
 """
 
@@ -58,10 +60,10 @@ def _set_owner(path: Path, uid: int, gid: int, mode: int | None = None) -> None:
                   f"{exc}", flush=True)
 
 
-def _write_secret(path: Path, value: str, uid: int, gid: int) -> bool:
+def _write_secret(path: Path, value: str, uid: int, gid: int, mode: int = 0o640) -> bool:
     if path.exists() and path.read_text().strip():
         return False
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
     with os.fdopen(fd, "w") as handle:
         handle.write(value + "\n")
     _set_owner(path, uid, gid)
@@ -85,6 +87,15 @@ def run(secrets_dir: Path, app_dirs: list[Path], data_dirs: list[Path]) -> list[
     _ensure_dir(secrets_dir / "internal", uid, gid)
     if _write_secret(secrets_dir / "internal" / "token", secrets.token_hex(32), uid, gid):
         log.append("interne token gegenereerd")
+    from mediaguard.pg import cluster
+
+    for role, (sub, name) in cluster.ROLLEN.items():
+        _ensure_dir(secrets_dir / sub, uid, gid, 0o700)
+        # libpq negeert een passfile met groeps- of wereldrechten: 0600
+        if _write_secret(secrets_dir / sub / name,
+                         cluster.passfile_line(role, secrets.token_hex(32)).strip(), uid, gid,
+                         0o600):
+            log.append(f"PostgreSQL-wachtwoord gegenereerd voor {role}")
     for inst in INSTANCES:
         d = secrets_dir / inst
         _ensure_dir(d, uid, gid)
