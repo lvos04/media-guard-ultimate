@@ -115,6 +115,11 @@ async def run_measure(command: list[str], *, prefix: list[str] | None = None,
 # beginpunt (beeld k naast beeld k), zelfde schaal, bereik (limited) en 10-bit-formaat.
 NORMALIZE = ("setpts=PTS-STARTPTS,scale=1920:1080:flags=bicubic:out_range=tv,"
              "format=yuv420p10le")
+# MG-138: een mp4 telt in 1/24000 s, een mkv in hele milliseconden. Standaard koppelt de
+# vergelijking een beeld aan het laatste bronbeeld met een tijd <= de zijne; ligt de afgeronde
+# mkv-tijd net vóór de exacte mp4-tijd, dan was dat het vorige beeld (VMAF 25-58 bij een
+# foutloze encode). 'nearest' koppelt aan het dichtstbijzijnde bronbeeld.
+PAIRING = "ts_sync_mode=nearest"
 
 
 async def video_timing(path: Path) -> tuple[float, float | None]:
@@ -240,7 +245,7 @@ async def vmaf_sample(
         *await aligned_inputs(result, source, start_second, sample_duration,
                               result_start_second),
         "-lavfi",
-        f"[0:v]{NORMALIZE}[a];[1:v]{NORMALIZE}[b];[a][b]libvmaf=n_threads=4",
+        f"[0:v]{NORMALIZE}[a];[1:v]{NORMALIZE}[b];[a][b]libvmaf=n_threads=4:{PAIRING}",
         "-f",
         "null",
         "-",
@@ -284,7 +289,8 @@ async def ssim_sample(
     """SSIM van één steekproef: (score, None) of (None, Nederlandse reden)."""
     command = [
         "ffmpeg", "-hide_banner", *await aligned_inputs(result, source, start_second, duration),
-        "-lavfi", f"[0:v]{NORMALIZE}[a];[1:v]{NORMALIZE}[b];[a][b]ssim", "-f", "null", "-",
+        "-lavfi", f"[0:v]{NORMALIZE}[a];[1:v]{NORMALIZE}[b];[a][b]ssim={PAIRING}",
+        "-f", "null", "-",
     ]
     code, output, problem = await run_measure(command, prefix=prefix, timeout=timeout)
     if problem:
