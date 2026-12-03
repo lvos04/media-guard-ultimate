@@ -88,6 +88,8 @@ _ENGINE_FILE = r"[a-zA-Z0-9][a-zA-Z0-9_.-]*\.db"
 _ASIDE_NAME = re.compile(r"[0-9]{8}T[0-9]{6}Z(?:-[0-9]+)?")
 _SQLITE_TAILS = ("", "-wal", "-shm", "-journal")
 LOGGER = logging.getLogger(__name__)
+PG_RESTORE_REFUSED = ("deze herstelset is van vóór de terugweg uit MediaGuard 1.4.0 en hoort niet "
+                      "bij de geëxporteerde gegevens; kies een set van ná de terugweg")
 
 
 class SetError(Exception):
@@ -972,6 +974,7 @@ def _stage(core_dir: Path, path: Path, actor: str) -> dict[str, Any]:
             staged.append({"live": live, "staged": live + STAGED_SUFFIX,
                            "size": size, "sha256": digest})
             chosen.append({**_source_state(core_dir, live + STAGED_SUFFIX), "bestand": live})
+        _check_pg_restore(core_dir, core_dir / ("mediaguard.db" + STAGED_SUFFIX))
     except _PreviousDataError:
         raise
     except (OSError, sqlite3.Error, SetError) as exc:
@@ -1514,6 +1517,14 @@ def _apply_staged(core_dir: Path, owner: tuple[int, int] | None, max_age_s: floa
             raise SetError("de terugzetaanvraag is onleesbaar")
         info = phase["aanvraag"]
     begun = "omwisseling" in info
+    if not begun:
+        try:
+            _check_pg_restore(core_dir, core_dir / ("mediaguard.db" + STAGED_SUFFIX))
+        except SetError as exc:
+            result = {"ok": False, "set": info.get("set"), "at": _now(), "error": str(exc)}
+            cancel(core_dir)  # de set zelf blijft staan; alleen de aanvraag vervalt
+            _write_result(core_dir, result, owner)
+            return result
     try:
         pairs, journal = _restore_request(core_dir, info)
         return _swap(core_dir, info, pairs, journal, owner, av1_migrations, max_age_s)
@@ -2547,21 +2558,43 @@ def check_pg(core: Path) -> None:
     Alleen lezen; bij elke twijfel ``schema.ConvertedToPg``. Geen ``checked_database``: dit draait
     bij elke start, in de AIO als de app-gebruiker: een ``-shm`` krijgt de juiste eigenaar."""
     reason, expected = schema.pg_status(core)
+    fixed = True
     if reason is None and expected is not None:
-        row = None
-        try:
-            uri = f"{(core / 'mediaguard.db').resolve().as_uri()}?mode=ro"
-            with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
-                conn.execute("PRAGMA query_only=1")
-                row = conn.execute(
-                    "SELECT value_json FROM system_state WHERE key='pg_export'").fetchone()
-        except sqlite3.Error:
-            pass
-        if not schema.pg_token_matches(row[0] if row else None, expected):
-            reason = "export hoort niet bij deze database"
+        matches, fixed = _pg_row_matches(core / "mediaguard.db", expected)
+        if not matches:
+            reason = ("export hoort niet bij deze database" if fixed
+                      else "database bezet; export nog niet te controleren")
     if reason is not None:
         LOGGER.warning("omzetting naar 1.4.0: %s; alleen-lezen", reason)
-        raise schema.ConvertedToPg()
+        raise schema.ConvertedToPg(fixed=fixed)
+
+
+def _pg_row_matches(db: Path, expected: tuple[str, str]) -> tuple[bool, bool]:
+    """(klopt de rij ``pg_export``, is dat een vaste uitkomst). SQLite bezet = niet vast."""
+    row = None
+    try:
+        uri = f"{db.resolve().as_uri()}?mode=ro"
+        with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
+            conn.execute("PRAGMA query_only=1")
+            row = conn.execute(
+                "SELECT value_json FROM system_state WHERE key='pg_export'").fetchone()
+    except sqlite3.Error as exc:
+        code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+        return False, code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    return schema.pg_token_matches(row[0] if row else None, expected), True
+
+
+def _check_pg_restore(core: Path, staged_core: Path) -> None:
+    """Na een terugweg uit 1.4.0 (tokenbestanden aanwezig) alleen een stand terugzetten die
+    dezelfde export draagt; een set van vóór de omzetting zou 1.3.8 blijvend alleen-lezen maken."""
+    if not any(map(os.path.lexists, schema.pg_status_files(core))):
+        return
+    reason, expected = schema.pg_status(core)
+    if reason is not None:
+        raise SetError(schema.PG_MESSAGE)
+    if expected is not None and staged_core.exists() and not _pg_row_matches(
+            staged_core, expected)[0]:
+        raise SetError(PG_RESTORE_REFUSED)
 
 
 def pg_guard(config_root: Path) -> None:
@@ -2732,6 +2765,7 @@ def main(argv: list[str] | None = None) -> int:  # pragma: no cover - aangeroepe
     try:
         if a.cmd == "zet-klaar":
             core = a.kernmap.resolve()
+            check_pg(core)
             with Database(core / "mediaguard.db").startup_lock(blocking=False):
                 archive = find(core / "backups" / FOLDER, a.set)
                 if archive is None:

@@ -257,3 +257,113 @@ def test_herstelwaarde_pg_van_de_bewaker(core: Path, monkeypatch) -> None:
     monkeypatch.setenv(schema.AIO_RECOVERY_ENV, "1")
     db = Database(core / "mediaguard.db")
     assert db.check_schema() and db.read_only_message == schema.MESSAGE
+
+
+# -- ronde 2 ---------------------------------------------------------------------------------
+
+def test_zet_klaar_wacht_op_het_token(core: Path) -> None:
+    made = preupdate.make_set(core / "backups" / preupdate.FOLDER, core / "mediaguard.db",
+                              encode_dir=None)
+    leg(core, token(None), token(None))
+    voor = meet(core)
+    assert preupdate.main(["zet-klaar", "--kernmap", str(core), "--set", made.name]) == 80
+    assert meet(core) == voor
+    assert not (core / preupdate.STAGE_MARKER).exists()
+
+
+def test_oude_herstelset_na_geldige_terugweg_wordt_geweigerd(core: Path) -> None:
+    oud = preupdate.make_set(core / "backups" / preupdate.FOLDER, core / "mediaguard.db",
+                             encode_dir=None)
+    rij(core / "mediaguard.db")
+    leg(core, token(), token())
+    nieuw = preupdate.make_set(core / "backups" / preupdate.FOLDER, core / "mediaguard.db",
+                               encode_dir=None)
+    with pytest.raises(preupdate.SetError, match="vóór de terugweg"):
+        preupdate.stage(core, oud, actor="fixture")
+    assert not (core / preupdate.STAGE_MARKER).exists()
+    assert not (core / ("mediaguard.db" + preupdate.STAGED_SUFFIX)).exists()
+    assert preupdate.stage(core, nieuw, actor="fixture")["set"] == nieuw.name
+
+
+def test_eerder_klaargezette_oude_set_wordt_na_terugweg_niet_ingewisseld(
+        core: Path, monkeypatch) -> None:
+    oud = preupdate.make_set(core / "backups" / preupdate.FOLDER, core / "mediaguard.db",
+                             encode_dir=None)
+    preupdate.stage(core, oud, actor="fixture")  # nog vóór de omzetting
+    rij(core / "mediaguard.db")
+    leg(core, token(), token())
+    monkeypatch.setattr(aio, "prepare", lambda _env: [])
+    env: dict[str, str] = {}
+    out = aio.prepare_start(env, core.parent, None)
+    assert any(preupdate.PG_RESTORE_REFUSED in regel for regel in out)
+    assert not env.get(schema.AIO_RECOVERY_ENV)
+    assert not (core / preupdate.STAGE_MARKER).exists()
+    assert aio.before_services(env, core.parent, None, migrate_core=True) == []
+    assert not env.get(schema.AIO_RECOVERY_ENV)
+    assert oud.exists()
+    with closing(sqlite3.connect(core / "mediaguard.db")) as conn:
+        assert conn.execute("SELECT 1 FROM system_state WHERE key='pg_export'").fetchone()
+
+
+@pytest.mark.parametrize("soort", ["fifo", "symlink", "te groot"])
+def test_tokenbestand_wordt_begrensd_gelezen(core: Path, tmp_path: Path, soort: str) -> None:
+    rij(core / "mediaguard.db")
+    leg(core, None, token())
+    hoofd = schema.pg_status_files(core)[0]
+    if soort == "fifo":
+        os.mkfifo(hoofd)
+    elif soort == "symlink":
+        (tmp_path / "echt.json").write_bytes(token())
+        hoofd.symlink_to(tmp_path / "echt.json")
+    else:
+        hoofd.write_bytes(token() + b" " * (schema.PG_STATUS_MAX + 1))
+    assert schema.pg_status(core)[0]
+    assert geblokkeerd(core)
+
+
+def test_bezette_sqlite_houdt_core_niet_blijvend_alleen_lezen(core: Path) -> None:
+    db_path = core / "mediaguard.db"
+    rij(db_path)
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.execute("PRAGMA journal_mode=DELETE")
+    leg(core, token(), token())
+    db = Database(db_path)
+    with closing(sqlite3.connect(db_path, isolation_level=None)) as houder:
+        houder.execute("BEGIN EXCLUSIVE")
+        assert db.check_schema() and db.read_only_message == schema.PG_MESSAGE
+        assert not db.read_only
+        houder.execute("ROLLBACK")
+    assert not db.check_schema()
+    db.close()
+
+
+def test_bewaker_herkent_afwijkende_rij(core: Path) -> None:
+    leg(core, token(), token())  # geldige bestanden, rij ontbreekt
+    assert aio._converted(core)
+    rij(core / "mediaguard.db")
+    assert not aio._converted(core)
+
+
+def test_fout_in_de_tokencontrole_faalt_gesloten(core: Path, monkeypatch) -> None:
+    leg(core, token(None), token(None))
+
+    def kapot(command, *_a):
+        raise OSError("proef")
+
+    monkeypatch.setattr(aio, "_preupdate", kapot)
+    with pytest.raises(RuntimeError, match="niet gestart"):
+        aio.before_services({}, core.parent, None, migrate_core=True)
+
+
+def test_websocket_sluit_met_pg_melding(core: Path) -> None:
+    from starlette.websockets import WebSocketDisconnect
+
+    leg(core, token(None), token(None))
+    app = create_app(Settings(data_dir=core, start_background=False))
+    with TestClient(app) as client, pytest.raises(WebSocketDisconnect) as dicht, \
+            client.websocket_connect("/api/v1/encoder/ws") as ws:
+        ws.receive_text()
+    app.state.ctx.db.close()
+    assert dicht.value.code == 1013
+    assert len(dicht.value.reason.encode()) <= 123
+    assert schema.PG_MESSAGE.startswith(dicht.value.reason)

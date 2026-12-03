@@ -800,10 +800,7 @@ class Supervisor:
                 self.state_path = self.log_path = None
                 previous = self.specs
                 self.specs = [s for s in previous if s.name in RECOVERY_SERVICES]
-                # alleen de tokenbestanden (de bewaker is root: geen SQLite openen); core
-                # herkent een niet-passende export ook zelf (Database.check_schema)
-                pg = self.config_dir is not None and schema.pg_status(
-                    self.config_dir / "core")[0] is not None
+                pg = self.config_dir is not None and _converted(self.config_dir / "core")
                 for reader in self.specs:
                     reader.env[schema.AIO_RECOVERY_ENV] = "pg" if pg else "1"
                 self._stop_writers([w.proc for w in previous
@@ -1434,6 +1431,17 @@ def apply_staged_restore(config: Path, owner: tuple[int, int] | None,
             f"de vorige databases staan in {result.get('previous')}"]
 
 
+def _converted(core: Path) -> bool:
+    """De bewaker draait dan al als app-gebruiker (restrict_process): de SQLite-rij lezen mag."""
+    from mediaguard.maintenance import preupdate
+
+    try:
+        preupdate.check_pg(core)
+    except schema.ConvertedToPg:
+        return True
+    return False
+
+
 def _preupdate(command: str, config: Path, encoder_migrations: Path,
                owner: tuple[int, int] | None) -> Path | None:
     from mediaguard import __version__
@@ -1555,6 +1563,9 @@ def before_services(env: dict[str, str], config: Path,
     except schema.ConvertedToPg:
         env[schema.AIO_RECOVERY_ENV] = "pg"
         return [schema.PG_MESSAGE]
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError("controle van de omzetting naar 1.4.0 mislukt; diensten en migratie "
+                           f"zijn niet gestart: {exc}") from exc
     with preupdate.config_locks(config):
         out = apply_staged_restore(config, owner, migrations, before_start=True)
     try:

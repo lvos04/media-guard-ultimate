@@ -266,7 +266,9 @@ class SchemaRecovery:
             await self.app(scope, receive, send)
             return
         if scope["type"] == "websocket":
-            await send({"type": "websocket.close", "code": 1013, "reason": schema.MESSAGE})
+            # een sluitreden mag hooguit 123 bytes zijn
+            reason = self.database.read_only_message.encode()[:123].decode(errors="ignore")
+            await send({"type": "websocket.close", "code": 1013, "reason": reason})
             return
         await self.response(scope, self.database.read_only_message)(scope, receive, send)
 

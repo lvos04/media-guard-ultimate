@@ -198,10 +198,13 @@ class Database:
                 else:
                     check_schema_versions(self.path)
                     preupdate.check_encoder_schema(schema.encoder_dir(self.path.parent))
-            except schema.ConvertedToPg:
-                self.read_only, self.read_only_message = True, schema.PG_MESSAGE
-            except schema.SchemaTooNew:
+            except schema.ConvertedToPg as exc:
+                self.read_only_message = schema.PG_MESSAGE
+                if not exc.fixed:
+                    return True  # SQLite bezet: nu weigeren, bij de volgende controle opnieuw
                 self.read_only = True
+            except schema.SchemaTooNew:
+                self.read_only, self.read_only_message = True, schema.MESSAGE
         return self.read_only
 
     def _converted_to_pg(self) -> bool:
@@ -213,7 +216,9 @@ class Database:
             try:
                 preupdate.check_pg(self.path.parent)
                 self._converted = False
-            except schema.ConvertedToPg:
+            except schema.ConvertedToPg as exc:
+                if not exc.fixed:
+                    raise  # alleen een vaste uitkomst onthouden
                 self._converted = True
         return self._converted
 
@@ -254,7 +259,9 @@ class Database:
                 try:
                     resumed = resume_standalone_start(folder, MIGRATIONS_DIR)
                 except schema.ConvertedToPg:
-                    self.check_schema()  # alleen-lezen met PG_MESSAGE, niets hervatten
+                    # alleen-lezen met PG_MESSAGE, niets hervatten; bij de start ook als de
+                    # SQLite alleen tijdelijk bezet was (een herstart kijkt opnieuw)
+                    self.read_only, self.read_only_message = True, schema.PG_MESSAGE
                     return None
                 if resumed:
                     return resumed

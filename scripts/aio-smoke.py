@@ -452,11 +452,18 @@ def run_pg(args: argparse.Namespace) -> list[str]:
         d.mkdir(parents=True, exist_ok=True)
     db = config / "core" / "mediaguard.db"
     restore(sql, db)
+    with contextlib.closing(sqlite3.connect(db)) as conn:  # zoals op de NAS: WAL
+        conn.execute("PRAGMA journal_mode=WAL")
     (config / "core" / "pg-status.json").write_text(json.dumps({
         "formaat": 1, "database_id": "00000000-0000-4000-8000-000000000001",
         "omgezet_op": "2026-12-03T00:00:00Z", "omgezet_door": "1.4.0", "sqlite": {},
         "export": None}), encoding="utf-8")
-    voor = (db.read_bytes(), db.stat().st_mtime_ns)
+    def identity() -> tuple:
+        info = db.stat()  # de identiteit die 1.4.0 vergelijkt (ONTWERP-PG §3.3)
+        return (db.read_bytes(), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+                sorted(p.name for p in db.parent.iterdir() if p.name.startswith(db.name)))
+
+    voor = identity()
     name = f"mg-aio-smoke-{os.getpid()}-pg"
     loopback = socket.inet_ntoa(socket.INADDR_LOOPBACK.to_bytes(4, "big"))
     base = f"http://{loopback}:{args.port}"
@@ -502,8 +509,10 @@ def run_pg(args: argparse.Namespace) -> list[str]:
             docker("rm", "-f", container_id, check=False)
         if os.geteuid() != 0:
             set_fixture_owner(args.image, testdata, os.getuid(), os.getgid())
-    if (db.read_bytes(), db.stat().st_mtime_ns) != voor:
-        problems.append("mediaguard.db is veranderd met een omzettingstoken")
+    na = identity()
+    if na != voor:
+        problems.append("mediaguard.db of haar hulpbestanden zijn veranderd met een "
+                        f"omzettingstoken: {voor[5]} -> {na[5]}")
     if problems:
         print("---- docker logs pg (laatste 200 regels) ----\n" + log_text, flush=True)
     if not args.keep:

@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import sqlite3
+import stat
 import tempfile
 import threading
 import time
@@ -44,8 +45,25 @@ class SchemaTooNew(RuntimeError):
 class ConvertedToPg(SchemaTooNew):
     """De gegevens zijn door 1.4.0 omgezet en (nog) niet teruggegeven: alleen-lezen."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, fixed: bool = True) -> None:
         RuntimeError.__init__(self, PG_MESSAGE)
+        #: False: tijdelijk (SQLite bezet); nu weigeren, later opnieuw kijken.
+        self.fixed = fixed
+
+
+#: Een geldig tokenbestand is klein; meer lezen we niet (geen FIFO, symlink of /dev/zero).
+PG_STATUS_MAX = 64 * 1024
+
+
+def _read_token(path: Path) -> bytes:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > PG_STATUS_MAX:
+            raise OSError("geen gewoon bestand of te groot")
+        return os.read(fd, PG_STATUS_MAX + 1)
+    finally:
+        os.close(fd)
 
 
 def pg_status_files(core: Path) -> tuple[Path, Path]:
@@ -64,7 +82,7 @@ def pg_status(core: Path) -> tuple[str | None, tuple[str, str] | None]:
     tokens = []
     for path in files:
         try:
-            value = json.loads(path.read_bytes())
+            value = json.loads(_read_token(path))
         except (OSError, ValueError):
             return f"tokenbestand beschadigd: {path.name}", None
         export = value.get("export") if isinstance(value, dict) else None
