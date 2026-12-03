@@ -3,7 +3,7 @@
 # De kandidaat draait de kern en de volledige encoderbron (inclusief migraties) van
 # deze commit op de toolchain van de gepinde vorige release. De releasepoort
 # herhaalt de vergelijking met het te publiceren alles-in-één-image.
-ARG VORIGE=ghcr.io/lvos04/mediaguard-core:1.3.7-aio@sha256:9fc1177c28f7fba5f3627abae6a65f2e5930e91caf147a662daaa63e31edf74e
+ARG VORIGE=ghcr.io/lvos04/mediaguard-core:1.3.8-aio@sha256:87f2e05bad1c7eb78a0eda6dad04ed6e90625cc612afa61f2a79a41257296e25
 FROM scratch AS core
 FROM scratch AS encoder
 FROM scratch AS release

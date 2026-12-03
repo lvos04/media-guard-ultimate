@@ -171,7 +171,7 @@ def test_wachtende_terugzetkopie_afgeschermd_voor_alle_nevendiensten(tmp_path):
     config = tmp_path / "config"
     kern = config / "core"
     kern.mkdir(parents=True)
-    openbaar = config / "encode"
+    openbaar = tmp_path / "werk"  # /config/encode is alleen nog voor de encoder (R2)
     openbaar.mkdir()
     (openbaar / "proef").write_text("leesbaar")
     env = {"MG_AIO_CONFIG": str(config), "MG_AIO_WORK": str(tmp_path / "werk"),

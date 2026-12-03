@@ -663,8 +663,16 @@ def test_dienstprocessen_krijgen_geen_toegang_tot_kerngeheimen(tmp_path):
 from pathlib import Path
 import sys
 
-marker, gedeeld, proefmap = map(Path, sys.argv[1:])
-assert gedeeld.read_text() == "proef"
+marker, gedeeld, proefmap = map(Path, sys.argv[1:4])
+if sys.argv[4] == "encode":  # alleen de encoder gebruikt de interne token
+    assert gedeeld.read_text() == "proef"
+else:
+    try:
+        gedeeld.open().close()
+    except PermissionError:
+        pass
+    else:
+        sys.exit(19)
 try:
     marker.open().close()
 except PermissionError:
@@ -684,7 +692,7 @@ sys.exit(18)
         if spec.name in {"core", "recovery"}:
             continue
         spec.argv = [sys.executable, "-I", "-c", script, str(marker), str(shared / marker.name),
-                     str(private / spec.name)]
+                     str(private / spec.name), spec.name]
         spec.cwd = str(config)
         supervisor.start(spec)
         assert spec.proc is not None

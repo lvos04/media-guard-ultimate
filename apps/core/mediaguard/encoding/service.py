@@ -638,6 +638,13 @@ async def submit(ctx: AppContext, *, path: str, instance_id: str | None = None,
             ctx.db.execute("DELETE FROM encoding_jobs WHERE id=? AND encoder_job_id IS NULL",
                            (job_id,))
             raise GateError("LANE_FULL", lanes.lane_full_message(full), lane=full) from exc
+        if exc.status == 409 and "bewaakt dit bestand al" in str(exc):
+            # de engine heeft al een actieve job voor dit bestand (bv. na "Naar GPU"): geen
+            # fout en geen resultaat, dus geen rij; later opnieuw kijken zoals bij LANE_FULL
+            ctx.db.execute("DELETE FROM encoding_jobs WHERE id=? AND encoder_job_id IS NULL",
+                           (job_id,))
+            raise GateError("DUPLICATE", f"De encoder heeft dit bestand al in beheer: "
+                            f"{exc}") from exc
         _update(ctx, job_id, status="failed", error=str(exc))
         raise GateError("ENCODER_ERROR", str(exc)) from exc
     lane = str(resp.get("lane") or "") or planned_lane

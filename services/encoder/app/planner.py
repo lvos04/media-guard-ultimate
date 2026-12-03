@@ -20,7 +20,7 @@ import psutil
 
 from app.config import Settings
 from app.cpubudget import effective_cpu_percent
-from app.db import Database
+from app.db import Database, FolderLockTimeout, folder_busy
 from app.hervatpunten import (
     Hervatfout,
     Hervatpunt,
@@ -592,6 +592,8 @@ class Planner:
         self.last_storage_check = now
         try:
             storage_guard(self.database, self.settings)
+        except FolderLockTimeout as exc:  # houder staat al in het log; claim blijft fail-closed
+            LOGGER.warning("Vrije-ruimtecontrole uitgesteld: %s", exc)
         except Exception:  # noqa: BLE001 - claimcontrole hieronder blijft fail-closed
             LOGGER.exception("Vrije-ruimtecontrole vóór claim mislukt")
 
@@ -926,7 +928,11 @@ class Planner:
         assert self._wake is not None
         while not self.stopping:
             try:
-                await self.tick()
+                if not folder_busy(self.database, "Planner-tick"):
+                    await self.tick()
+            except FolderLockTimeout as exc:
+                # Het slot werd net na de controle bezet: de ronde schuift één interval op.
+                LOGGER.warning("Planner-tick uitgesteld: %s", exc)
             except sqlite3.OperationalError as exc:
                 # Een scan of API-mutatie kan heel kort de SQLite-schrijver
                 # bezetten. Dat is een tijdelijke wachtrijtoestand en mag de

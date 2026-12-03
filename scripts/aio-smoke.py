@@ -12,14 +12,18 @@ versie, met de standaard rootstart en als vaste app-gebruiker, en controleert:
 4. na een nette stop (exitcode 0) is de database intact, zijn alle migraties toegepast,
    staan de oude gegevens er nog en is er een back-up van vóór de migratie (als er iets
    te migreren viel);
+6. 1.3.8 (MG-140 §10.1): met een omzettingstoken van 1.4.0 zonder export start het image
+   alleen-lezen: health 503 met de PG-melding, de web-UI toont haar, en ``mediaguard.db`` is
+   na de stop byte-gelijk.
 5. HARDE EIS (contract 1.3 §2.3 regel 7b): **per tabel** is niets verloren. De fixture vult elk
    domein van de voortgang (encodes, wachtrij, quarantaine, herstel, wanted, geschiedenis,
    instellingen, mediaserver …); de meting van vóór de start wordt met de meting na de stop
    vergeleken met dezelfde regels als het upgradebewijs (``scripts/upgradebewijs.py``: elk
    verschil in een kolom van vóór is een fout, behalve de uitzonderingen met reden).
    Tijdvenster: de eerste start van een nieuwe versie ruimt niets op tot de eerstvolgende
-   nachtronde. Een start tussen 00:00 en 04:15 lokale tijd valt in de ronde van 04:15 op
-   dezelfde dag; laat de rooktest daarom niet over 04:15 heen lopen.
+   nachtronde; daarom komt de fixture altijd van een eerdere versie dan de release. Een start
+   tussen 00:00 en 04:15 lokale tijd valt in de ronde van 04:15 op dezelfde dag; laat de
+   rooktest daarom niet over 04:15 heen lopen.
 
 Alleen standaardbibliotheek; draait op de GitHub-runner als root (``sudo``) omdat de
 mappen eigendom van 568 moeten zijn, net als op TrueNAS.
@@ -99,14 +103,18 @@ def version_tuple(text: str) -> tuple[int, ...]:
 
 
 def pick_fixture(folder: Path, release: str) -> tuple[Path, dict[str, Any]]:
-    """Nieuwste fixture ``core-<versie>.json`` met een versie ≤ de release."""
+    """Nieuwste fixture ``core-<versie>.json`` van een versie vóór de release (strikt eerder).
+
+    Een fixture van dezelfde versie is geen upgrade maar een herstart: dan geldt het bewaren tot
+    de eerste nachtronde niet (``housekeeping._upgraded_after_slot``) en ruimt de nachtronde na
+    04:15 terecht oude outbox-rijen op, wat hier als verlies per tabel zou tellen."""
     best: tuple[tuple[int, ...], Path] | None = None
     for meta in folder.glob("core-*.json"):
         v = version_tuple(meta.stem.removeprefix("core-"))
-        if v <= version_tuple(release) and (best is None or v > best[0]):
+        if v < version_tuple(release) and (best is None or v > best[0]):
             best = (v, meta)
     if best is None:
-        raise SystemExit(f"geen fixture in {folder} voor versie {release}")
+        raise SystemExit(f"geen fixture in {folder} van een versie vóór {release}")
     meta_path = best[1]
     return meta_path.with_name(meta_path.stem + ".sql"), json.loads(meta_path.read_text("utf-8"))
 
@@ -276,6 +284,82 @@ for path in ("/config/core/mediaguard.db", "/config/secrets/internal/token"):
 """)
 
 
+ISOLATION_PROBE = """\
+import sys
+from pathlib import Path
+
+eigen, vreemd = Path(sys.argv[1]), sys.argv[2:]
+for pad in vreemd:
+    try:
+        Path(pad).open("rb").close()
+    except PermissionError:
+        continue
+    raise SystemExit(f"{eigen.name} kan {pad} openen")
+(eigen / "config.xml").open("rb").close()
+proef = eigen / ".afschermproef"
+proef.write_text("x")
+proef.unlink()
+"""
+
+# Buiten de afscherming, als 568: alleen een eigen, niet-functioneel proefbestand in
+# /config/encode aanmaken (nooit secrets.key), en de environ van een andere draaiende fork zoeken.
+# Een ontbrekend doel gaf ENOENT en zou niets bewijzen: dan faalt de proef.
+ISOLATION_RUN = """\
+import os, subprocess, sys
+from pathlib import Path
+
+fork, ander, vreemd = sys.argv[1], sys.argv[2], sys.argv[3:]
+proef = Path("/config/encode/.afschermproef-fork")
+with open(proef, "x") as fh:
+    fh.write("afschermproef")
+try:
+    def argumenten(pad):
+        try:
+            return pad.read_bytes().split(b"\\0")
+        except OSError:  # proces net weg
+            return []
+
+    zoek = f"-data=/config/{ander}".encode()
+    pids = [p.parent.name for p in Path("/proc").glob("[0-9]*/cmdline") if zoek in argumenten(p)]
+    if not pids:
+        sys.exit(f"geen draaiend proces van {ander} gevonden")
+    doelen = [str(proef), *vreemd, f"/proc/{pids[0]}/environ"]
+    sleutel = Path("/config/encode/secrets.key")
+    if sleutel.exists():
+        doelen.append(str(sleutel))
+    for pad in doelen:
+        if not os.path.exists(pad):
+            sys.exit(f"{pad} ontbreekt, de proef bewijst niets")
+    afscherm = [sys.executable, "-I", "-m", "mediaguard.aio_access", "/config", "/work", "/data"]
+    proc = subprocess.run([*afscherm, fork, sys.executable, "-I", "-c", sys.stdin.read(),
+                           f"/config/{fork}", *doelen], check=False)
+finally:
+    proef.unlink()
+sys.exit(proc.returncode)
+"""
+
+
+def verify_fork_isolation(name: str) -> list[str]:
+    """R2: een fork (zelfde afscherming als de bewaker hem geeft) opent alleen zijn eigen map:
+    niet de encoder, de interne token, een andere fork, de logs of de environ van een andere
+    fork."""
+    problems = []
+    forks = [s for s in SERVICES if s.startswith(("sonarr-", "radarr-"))]
+    for fork in forks:
+        other = next(f for f in forks if f != fork)
+        vreemd = ["/config/encode/app.db", "/config/secrets/internal/token",
+                  f"/config/{other}/config.xml", "/config/logs/core.log"]
+        out = subprocess.run(["docker", "exec", "-i", "--user", f"{APP_UID}:{APP_GID}", name,
+                              "/opt/venv/bin/python", "-I", "-c", ISOLATION_RUN, fork, other,
+                              *vreemd],
+                             input=ISOLATION_PROBE, capture_output=True, text=True, check=False)
+        if out.returncode:
+            # laatste regel: de reden, niet een eventuele DeprecationWarning ervoor
+            reden = (out.stderr or out.stdout).strip().splitlines() or [f"exit {out.returncode}"]
+            problems.append(f"afscherming {fork}: {reden[-1]}")
+    return problems
+
+
 def service_snapshot(name: str) -> dict[str, Any]:
     output = docker("exec", "--user", f"{APP_UID}:{APP_GID}", name,
                     "cat", "/config/core/supervisor.json", check=False)
@@ -389,6 +473,7 @@ def run(args: argparse.Namespace, root_start: bool) -> tuple[list[str], str]:
                                       PROC_SNAPSHOT))
         problems += verify_process_tree(processes, snapshot["services"], root_start)
         problems += verify_healthcheck(container_id, root_start)
+        problems += verify_fork_isolation(container_id)
         if root_start:
             verify_web_isolation(container_id)
         if health.get("version") != args.version:
@@ -429,6 +514,94 @@ def run(args: argparse.Namespace, root_start: bool) -> tuple[list[str], str]:
     return [f"{label}: {problem}" for problem in problems], report
 
 
+def pg_message() -> str:
+    spec = importlib.util.spec_from_file_location(
+        "mg_schema", ROOT / "apps" / "core" / "mediaguard" / "schema.py")
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.PG_MESSAGE
+
+
+def run_pg(args: argparse.Namespace) -> list[str]:
+    """Punt 6: rootstart met alleen het hoofdbestand van het omzettingstoken (geen export)."""
+    sql, _fixture = pick_fixture(Path(args.fixtures), args.version)
+    message = pg_message()
+    tmp = Path(tempfile.mkdtemp(prefix="mg-aio-smoke-pg-"))
+    testdata = tmp / "testdata"
+    config, work, data = testdata / "config", testdata / "work", testdata / "data"
+    for d in (config, work, data / "media", data / "downloads"):
+        d.mkdir(parents=True, exist_ok=True)
+    db = config / "core" / "mediaguard.db"
+    restore(sql, db)
+    with contextlib.closing(sqlite3.connect(db)) as conn:  # zoals op de NAS: WAL
+        conn.execute("PRAGMA journal_mode=WAL")
+    (config / "core" / "pg-status.json").write_text(json.dumps({
+        "formaat": 1, "database_id": "00000000-0000-4000-8000-000000000001",
+        "omgezet_op": "2026-12-03T00:00:00Z", "omgezet_door": "1.4.0", "sqlite": {},
+        "export": None}), encoding="utf-8")
+    def identity() -> tuple:
+        info = db.stat()  # de identiteit die 1.4.0 vergelijkt (ONTWERP-PG §3.3)
+        return (db.read_bytes(), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+                sorted(p.name for p in db.parent.iterdir() if p.name.startswith(db.name)))
+
+    voor = identity()
+    name = f"mg-aio-smoke-{os.getpid()}-pg"
+    loopback = socket.inet_ntoa(socket.INADDR_LOOPBACK.to_bytes(4, "big"))
+    base = f"http://{loopback}:{args.port}"
+    testnet = os.environ.get("MG_TEST_NETWORK")
+    netwerk = ["--network", testnet] if testnet else ["-p", f"{loopback}:{args.port}:30080"]
+    problems: list[str] = []
+    container_id, log_text = None, ""
+    try:
+        set_fixture_owner(args.image, testdata, APP_UID, APP_GID)
+        container_id = docker("run", "-d", "--name", name, *netwerk, "-e", "TZ=UTC",
+                              "-e", f"MG_HOST={loopback}", "-v", f"{config}:/config",
+                              "-v", f"{work}:/work", "-v", f"{data}:/data", args.image)
+        if testnet:
+            base = upgradebewijs().testnet_url(container_id, testnet)
+        deadline, last = time.monotonic() + args.timeout, "nog niets"
+        health = page = None
+        while time.monotonic() < deadline:
+            if docker("inspect", "-f", "{{.State.Status}}", container_id).startswith(
+                    ("exited", "dead")):
+                raise RuntimeError("container gestopt")
+            with contextlib.suppress(OSError):
+                code, body, _ = http(f"{base}/api/v1/health")
+                health = json.loads(body) if code == 503 and isinstance(body, str) else None
+                last = f"health={code}"
+                if health and health.get("message") == message:
+                    _, page, _ = http(f"{base}/login")
+                    if isinstance(page, str) and message in page:
+                        break
+            time.sleep(5)
+        else:
+            raise RuntimeError(f"geen PG-melding binnen {int(args.timeout)} s: {last}")
+        if health.get("reason_code") != "schema_nieuwer":
+            problems.append(f"reason_code {health.get('reason_code')}")
+    except (RuntimeError, OSError, ValueError, TypeError, KeyError) as exc:
+        problems.append(str(exc))
+    finally:
+        if container_id is not None:
+            subprocess.run(["docker", "stop", "-t", str(args.stop_timeout), container_id],
+                           capture_output=True, check=False)
+            logs = subprocess.run(["docker", "logs", "--tail", "200", container_id],
+                                  capture_output=True, text=True, check=False)
+            log_text = logs.stdout + logs.stderr
+            docker("rm", "-f", container_id, check=False)
+        if os.geteuid() != 0:
+            set_fixture_owner(args.image, testdata, os.getuid(), os.getgid())
+    na = identity()
+    if na != voor:
+        problems.append("mediaguard.db of haar hulpbestanden zijn veranderd met een "
+                        f"omzettingstoken: {voor[5]} -> {na[5]}")
+    if problems:
+        print("---- docker logs pg (laatste 200 regels) ----\n" + log_text, flush=True)
+    if not args.keep:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return [f"omzettingstoken: {problem}" for problem in problems]
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     p.add_argument("--image", required=True)
@@ -445,11 +618,13 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
     results = [run(args, root_start) for root_start in (True, False)]
     problems = [problem for errors, _report in results for problem in errors]
+    problems += run_pg(args)
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     lines = [f"## AIO-rooktest {args.version}", ""]
     lines += [f"- ❌ {p}" for p in problems] or [
-        "- ✅ rootstart en vaste gebruiker: diensten, procesrechten, healthcheck, versie, "
-        "inloggen, migratie, nette stop en per tabel niets verloren"
+        ("- ✅ rootstart en vaste gebruiker: diensten, procesrechten, healthcheck, afscherming "
+         "van de forks, versie, inloggen, migratie, nette stop en per tabel niets verloren; "
+         "met omzettingstoken alleen-lezen")
     ]
     for label, (_errors, report) in zip(("Rootstart", "Vaste gebruiker"), results, strict=True):
         lines += ["", f"### {label}", "", report]
