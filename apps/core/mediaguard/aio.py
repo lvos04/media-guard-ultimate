@@ -382,10 +382,10 @@ def build_specs(env: dict[str, str]) -> list[Spec]:
     for spec in specs:
         if spec.name not in {"core", "recovery"}:
             spec.restricted_roots = (config, work, Path(data))
-    if env.get(schema.AIO_RECOVERY_ENV):
+    if recovery := env.get(schema.AIO_RECOVERY_ENV):
         specs = [spec for spec in specs if spec.name in RECOVERY_SERVICES]
         for spec in specs:
-            spec.env[schema.AIO_RECOVERY_ENV] = "1"
+            spec.env[schema.AIO_RECOVERY_ENV] = recovery  # "pg": core toont PG_MESSAGE
         core = core_specs[0]
         core.wait_for = []
     return specs
@@ -821,12 +821,13 @@ class Supervisor:
                 self.state_path = self.log_path = None
                 previous = self.specs
                 self.specs = [s for s in previous if s.name in RECOVERY_SERVICES]
+                pg = self.config_dir is not None and _converted(self.config_dir / "core")
                 for reader in self.specs:
-                    reader.env[schema.AIO_RECOVERY_ENV] = "1"
+                    reader.env[schema.AIO_RECOVERY_ENV] = "pg" if pg else "1"
                 self._stop_writers([w.proc for w in previous
                                     if w.name not in RECOVERY_SERVICES and w.proc is not None
                                     and w.proc.poll() is None])
-                self.log(schema.MESSAGE)
+                self.log(schema.PG_MESSAGE if pg else schema.MESSAGE)
                 break
 
     @staticmethod
@@ -1407,6 +1408,8 @@ def _run_services(env: dict[str, str], config: Path, stop: threading.Event,
     # alle diensten zijn nu gestopt: een in de app klaargezette terugzetting omwisselen
     from mediaguard.maintenance.preupdate import config_locks, encoder_migrations
 
+    if env.get(schema.AIO_RECOVERY_ENV) == "pg":
+        return code  # omgezet naar 1.4.0: 1.3.8 zet niets terug
     with config_locks(config):
         for line in apply_staged_restore(config, None, encoder_migrations(env)):
             print(f"[mediaguard] {line}", flush=True)
@@ -1449,6 +1452,17 @@ def apply_staged_restore(config: Path, owner: tuple[int, int] | None,
             f"de vorige databases staan in {result.get('previous')}"]
 
 
+def _converted(core: Path) -> bool:
+    """De bewaker draait dan al als app-gebruiker (restrict_process): de SQLite-rij lezen mag."""
+    from mediaguard.maintenance import preupdate
+
+    try:
+        preupdate.check_pg(core)
+    except schema.ConvertedToPg:
+        return True
+    return False
+
+
 def _preupdate(command: str, config: Path, encoder_migrations: Path,
                owner: tuple[int, int] | None) -> Path | None:
     from mediaguard import __version__
@@ -1464,18 +1478,24 @@ def _preupdate(command: str, config: Path, encoder_migrations: Path,
             "--config", str(config), "--core-migrations", str(MIGRATIONS_DIR),
             "--encoder-migrations", str(encoder_migrations),
         ]
-        if command != "inspect":
+        if command not in ("inspect", "pg-guard"):
             argv += ["--version", __version__]
         proc = subprocess.run(  # noqa: S603 - vaste argv
             argv, capture_output=True, text=True, timeout=None if command == "upgrade" else 3600,
             preexec_fn=_demote(owner[0], owner[1], []), check=False,
         )
+        if proc.returncode == schema.EXIT_CODE_PG:
+            print(f"[mediaguard] {proc.stderr.strip()[-300:]}", flush=True)  # reden uit pg_guard
+            raise schema.ConvertedToPg()
         if proc.returncode == schema.EXIT_CODE:
             raise schema.SchemaTooNew()
         if proc.returncode != 0:
             raise RuntimeError(proc.stderr.strip()[-300:] or f"code {proc.returncode}")
         line = proc.stdout.strip()
-        return Path(line) if line and command != "inspect" else None
+        return Path(line) if line and command not in ("inspect", "pg-guard") else None
+    if command == "pg-guard":
+        preupdate.pg_guard(config)
+        return None
     if command == "inspect":
         preupdate.inspect_schema(config, encoder_migrations=encoder_migrations)
         return None
@@ -1495,6 +1515,8 @@ def prepare_start(env: dict[str, str], config: Path,
         out: list[str] = []
         try:
             core = config / "core"
+            if any(map(os.path.lexists, schema.pg_status_files(core))):
+                _preupdate("pg-guard", config, migrations, owner)  # vóór elk herstel
             if any((core / name).exists() for name in (preupdate.STAGE_MARKER,
                                                        preupdate.COMMIT_ORIGIN)):
                 out = apply_staged_restore(config, owner, migrations)
@@ -1504,6 +1526,9 @@ def prepare_start(env: dict[str, str], config: Path,
                         raise RuntimeError(preupdate.MANUAL_CHOICE)
                     raise RuntimeError("de begonnen omwisseling kon niet worden hervat")
             _preupdate("inspect", config, migrations, owner)
+        except schema.ConvertedToPg:
+            env[schema.AIO_RECOVERY_ENV] = "pg"
+            return [*out, schema.PG_MESSAGE]
         except schema.SchemaTooNew:
             env[schema.AIO_RECOVERY_ENV] = "1"
             return [*out, schema.MESSAGE]
@@ -1553,10 +1578,22 @@ def before_services(env: dict[str, str], config: Path,
 
     migrations = preupdate.encoder_migrations(env)
     env.pop("MG_PRE_UPDATE_SET", None)
+    try:
+        if any(map(os.path.lexists, schema.pg_status_files(config / "core"))):
+            _preupdate("pg-guard", config, migrations, owner)  # vóór elk herstel
+    except schema.ConvertedToPg:
+        env[schema.AIO_RECOVERY_ENV] = "pg"
+        return [schema.PG_MESSAGE]
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError("controle van de omzetting naar 1.4.0 mislukt; diensten en migratie "
+                           f"zijn niet gestart: {exc}") from exc
     with preupdate.config_locks(config):
         out = apply_staged_restore(config, owner, migrations, before_start=True)
     try:
         made = _preupdate("upgrade" if migrate_core else "snapshot", config, migrations, owner)
+    except schema.ConvertedToPg:
+        env[schema.AIO_RECOVERY_ENV] = "pg"
+        return [*out, schema.PG_MESSAGE]
     except schema.SchemaTooNew:
         env[schema.AIO_RECOVERY_ENV] = "1"
         return [*out, schema.MESSAGE]

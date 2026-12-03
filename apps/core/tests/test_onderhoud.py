@@ -813,7 +813,7 @@ def test_backup_loop_on_one_day_never_pushes_out_older_days(ctx):
 
 
 def test_failing_prune_does_not_fail_a_good_backup(ctx, monkeypatch):
-    def boom(_ctx, now=None):
+    def boom(_ctx, now=None, intact=None):
         raise OSError(errno.EACCES, "geen rechten")
 
     monkeypatch.setattr(maint, "_prune", boom)

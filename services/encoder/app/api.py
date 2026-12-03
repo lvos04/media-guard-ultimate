@@ -47,6 +47,8 @@ from app.jobstatus import (
     ACTIVE_STATUSES,
     DONE_SQL,
     DONE_STATUSES,
+    OPGEVOLGD_JOIN,
+    OPGEVOLGD_SQL,
     STATUS_WACHT_OP_COMMIT,
     sql_in,
 )
@@ -1915,6 +1917,7 @@ def create_api_router() -> APIRouter:
         encoder: str | None = None,
         library_id: int | None = None,
         job_id: int | None = Query(default=None, alias="id"),
+        opgevolgd: bool = False,
         pagina: int = Query(default=1, ge=1),
         per_pagina: int = Query(default=50, ge=1, le=250),
     ) -> dict[str, Any]:
@@ -1930,8 +1933,14 @@ def create_api_router() -> APIRouter:
             if value is not None:
                 where += f" AND {column}=?"
                 values.append(value)
+        opgevolgd_join = ""
+        if status_filter in ("mislukt", "geweigerd") and not opgevolgd:
+            # Een fout die een latere job van hetzelfde bestand heeft opgelost is geen fout meer;
+            # ?opgevolgd=true toont ze toch (geschiedenis).
+            where += f" AND NOT {OPGEVOLGD_SQL}"
+            opgevolgd_join = OPGEVOLGD_JOIN
         # Joins alleen als er op hun kolommen gefilterd wordt (de telling blijft goedkoop).
-        count_sql = "SELECT COUNT(*) AS aantal FROM job j"
+        count_sql = "SELECT COUNT(*) AS aantal FROM job j" + opgevolgd_join
         if encoder is not None:
             count_sql += " JOIN besluit b ON b.id=j.besluit_id"
         if library_id is not None:
@@ -1946,7 +1955,9 @@ def create_api_router() -> APIRouter:
                        f.probe AS bron_probe,
                        b.actie,b.encoder,b.reden,
                        v.geslaagd AS verificatie_geslaagd,v.toelichting AS verificatie_toelichting
-                FROM job j JOIN bestand f ON f.id=j.bestand_id
+                FROM job j"""
+                + opgevolgd_join
+                + """ JOIN bestand f ON f.id=j.bestand_id
                 JOIN besluit b ON b.id=j.besluit_id
                 LEFT JOIN verificatie v ON v.job_id=j.id
                 """
@@ -2025,6 +2036,9 @@ def create_api_router() -> APIRouter:
             database.execute("UPDATE job SET afbreken_gevraagd=1 WHERE id=?", (job_id,))
         return {"id": job_id, "afbreken_gevraagd": True}
 
+    def planner_tasks_of(request: Request) -> dict[int, Any]:
+        return cast(dict[int, Any], getattr(request.app.state.planner, "tasks", {}))
+
     async def requeue(request: Request, job_id: int, lane: str | None = None,
                       caps: dict[str, Any] | None = None) -> dict[str, Any]:
         """Opnieuw proberen = opnieuw plannen: route, encoder en commando volgen de huidige
@@ -2064,18 +2078,36 @@ def create_api_router() -> APIRouter:
                 409,
                 "Deze job faalde drie keer identiek; wijzig eerst bron, profiel of oorzaak",
             )
-        other = database.fetch_one(
-            "SELECT id,status FROM job WHERE bestand_id=? AND id<>? "
+        others = database.fetch_all(
+            "SELECT id,status,percent,proces_pid FROM job WHERE bestand_id=? AND id<>? "
             f"AND status IN {sql_in(ACTIVE_STATUSES + DONE_STATUSES)} "
-            f"ORDER BY CASE WHEN status IN {DONE_SQL} THEN 0 ELSE 1 END,id LIMIT 1",
+            f"ORDER BY CASE WHEN status IN {DONE_SQL} THEN 0 ELSE 1 END,id",
             (int(row["bestand_id"]), job_id),
         )
-        if other is not None:
-            raise HTTPException(
-                409,
-                f"Job {int(other['id'])} bewaakt dit bestand al met status "
-                f"{str(other['status'])}; een dubbele encode is geblokkeerd",
-            )
+        replaced: list[int] = []
+        if others:
+            # De omleiding van een afgekeurde GPU-job (of een nieuwe poging van MediaGuard) laat
+            # een wachtende CPU-job van hetzelfde bestand achter. "Naar GPU" op de afgekeurde job
+            # vervangt die, alleen als hij nog niets deed (geen voortgang, proces of
+            # tussenresultaat): zo wordt er nooit dubbel geëncodeerd en gaat geen voortgang weg.
+            tasks = planner_tasks_of(request)
+            untouched = [o for o in others if o["status"] == "wacht"
+                         and not float(o["percent"] or 0) and o["proces_pid"] is None
+                         and (tasks.get(int(o["id"])) is None or tasks[int(o["id"])].done())
+                         and not heeft_tussenresultaat(
+                             _settings(request).cache_root / str(o["id"]), o["percent"])]
+            if lane == "gpu" and len(untouched) == len(others) and mg_service.is_quality_rejected(
+                    database, job_id):
+                replaced = [int(o["id"]) for o in others]
+            else:
+                other = others[0]
+                raise HTTPException(
+                    409,
+                    f"Job {int(other['id'])} bewaakt dit bestand al met status "
+                    f"{str(other['status'])}; een dubbele encode is geblokkeerd"
+                    + ("; die job heeft al voortgang en wordt niet vervangen"
+                       if other["status"] == "wacht" and other not in untouched else ""),
+                )
         planner_tasks = getattr(request.app.state.planner, "tasks", {})
         if job_id in planner_tasks and not planner_tasks[job_id].done():
             raise HTTPException(409, "Deze job heeft nog een actieve achtergrondtaak")
@@ -2099,6 +2131,16 @@ def create_api_router() -> APIRouter:
                         raise HTTPException(409, str(exc)) from exc
                 if replanned is not None and not mg_service.apply_replan(database, replanned):
                     raise HTTPException(409, "De job is intussen van status veranderd")
+                for old_id in replaced:
+                    if database.execute(
+                        "UPDATE job SET status='afgebroken',fout=?,klaar_op=? WHERE id=? "
+                        "AND status='wacht' AND COALESCE(percent,0)=0 AND proces_pid IS NULL",
+                        (f"Vervangen door job {job_id} (naar de GPU); door MediaGuard "
+                         "geannuleerd, niets was gestart", datetime.now(UTC).isoformat(),
+                         old_id),
+                    ) != 1:
+                        raise HTTPException(
+                            409, f"Job {old_id} is intussen gestart of veranderd; probeer opnieuw")
                 database.execute(
                     """
                     UPDATE job SET status='wacht',fout=NULL,foutsoort=NULL,afbreken_gevraagd=0,
@@ -2113,7 +2155,7 @@ def create_api_router() -> APIRouter:
                 )
 
         await asyncio.to_thread(write)
-        return {"id": job_id, "status": "wacht",
+        return {"id": job_id, "status": "wacht", "vervangen": replaced,
                 **_replan_view(replanned)}
 
     @router.post("/jobs/{job_id}/opnieuw")
@@ -2284,7 +2326,8 @@ def create_api_router() -> APIRouter:
             """
             SELECT COALESCE(j.foutsoort,'onbekend') AS foutsoort,j.fout,COUNT(*) AS aantal,
                    MAX(j.klaar_op) AS laatst
-            FROM job j WHERE j.status='mislukt'
+            FROM job j""" + OPGEVOLGD_JOIN + """
+            WHERE j.status='mislukt' AND NOT """ + OPGEVOLGD_SQL + """
             GROUP BY j.foutsoort,j.fout ORDER BY aantal DESC,laatst DESC
             """
         )

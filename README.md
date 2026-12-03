@@ -9,7 +9,7 @@ ondertitels) en je bibliotheek veilig naar AV1 omzet met behoud van HDR10, HDR10
 Dolby Vision. Alles bedien je vanuit de web-UI; je hoeft Sonarr/Radarr zelf niet meer te
 openen.
 
-> **Hotfix 1.3.7.** Nieuw zijn GPU-lookahead (AEnc, standaard uit) met een eigen Intel-runtime en een corruptiepoort, en continu optimaliseren (standaard uit) met vaste grenzen. Laat eerst 1.3.6 stabiel draaien en werk daarna bij naar 1.3.7; het terugvalpunt is 1.3.6, en anders 1.2.2. Voor een bestaande installatie staan de keuze van de image, opslag en terugweg in [Een bestaande MediaGuard bijwerken](deploy/truenas/BIJWERKEN.md).
+> **Hotfix 1.3.8.** Afscherming van de appdata per meegeleverde dienst, alleen-lezen na een omzetting door 1.4.0, duidelijkere AV1-wachtrij, een kloppende proefstuk-VMAF op de GPU en bij mp4-bronnen, en geen haperingen meer tijdens het nachtonderhoud. Laat eerst 1.3.7 stabiel draaien en werk daarna bij naar 1.3.8; het terugvalpunt is 1.3.7, en anders 1.3.6. Voor een bestaande installatie staan de keuze van de image, opslag en terugweg in [Een bestaande MediaGuard bijwerken](deploy/truenas/BIJWERKEN.md).
 
 > **Eerdere release 1.2.2** — gebouwd en getest in containers (zie [Testresultaten](#8-testen)) én in zes
 > testrondes op een echte TrueNAS SCALE-installatie met Intel Arc A310, Emby en Sonarr/Radarr
@@ -125,7 +125,7 @@ Details, ACL-plan en GPU: [`docs/INSTALL_TRUENAS.md`](docs/INSTALL_TRUENAS.md).
 ### 3.2 Installeren als standaard Custom App
 
 Gebruik het [Custom App-formulier](deploy/truenas/CUSTOM_APP.md#formulier) voor de
-alles-in-één-image `ghcr.io/lvos04/mediaguard-core:1.3.7-aio@sha256:9fc1177c28f7fba5f3627abae6a65f2e5930e91caf147a662daaa63e31edf74e`.
+alles-in-één-image `ghcr.io/lvos04/mediaguard-core:1.3.8-aio@sha256:87f2e05bad1c7eb78a0eda6dad04ed6e90625cc612afa61f2a79a41257296e25`.
 Vergelijk de opgehaalde digest met de releasebijlage `digests.json`. Voor een draaiende MediaGuard
 volg je [Een bestaande installatie bijwerken](deploy/truenas/BIJWERKEN.md).
 Het formulier en de bestaande NAS-installatie zijn **NIET GEVALIDEERD (echte NAS)**.

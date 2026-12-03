@@ -910,22 +910,28 @@ def _close_unfollowed(ctx: AppContext, servers: list[M.ServerConf]) -> None:
                    "refreshed_at IS NOT NULL AND test_after IS NULL", (utcnow(),))
 
 
+def _collect(ctx: AppContext, servers: list[M.ServerConf]) -> int:
+    ensure_legacy_rows(ctx, servers)
+    return collect_handoffs(ctx, servers)
+
+
 async def tick(ctx: AppContext, *, sessions: bool = True) -> dict[str, Any]:
     servers = M.followed(ctx)
-    ensure_legacy_rows(ctx, servers)
-    out: dict[str, Any] = {"queued": collect_handoffs(ctx, servers)}
+    # Schrijfacties in een werkdraad (MG-138): op een trage schijf of bij een ander die het
+    # SQLite-schrijfslot vasthoudt wachtte de event loop tot 30 s (busy_timeout) op COMMIT.
+    out: dict[str, Any] = {"queued": await asyncio.to_thread(_collect, ctx, servers)}
     if not servers:
         # Een server die (nog) niet gevolgd wordt, bv. sleutel ontbreekt of is onleesbaar na een
         # update, of adres alleen ontdekt: open overdrachten wachten op hem (harde eis). Alleen
         # zonder enige ingeschakelde server met adres of sleutel valt er niets te doen.
         if not any(s.enabled and (s.url or ctx.secrets.exists(s.secret_name))
                    for s in M.all_servers(ctx)):
-            _close_without_servers(ctx)
+            await asyncio.to_thread(_close_without_servers, ctx)
         if ctx.state_get("mediaserver_hold_active"):
             await apply_hold(ctx, False)
             await apply_hold(ctx, False)
         return {**out, "configured": False}
-    _close_unfollowed(ctx, servers)
+    await asyncio.to_thread(_close_unfollowed, ctx, servers)
     single = len(servers) == 1
     per: dict[int, dict[str, Any]] = {}
     reached: set[int] = set()
@@ -948,7 +954,7 @@ async def tick(ctx: AppContext, *, sessions: bool = True) -> dict[str, Any]:
             M.mark_contact(ctx, srv, False, type(exc).__name__)
             res["error"] = type(exc).__name__
         per[srv.id] = res
-    summarize(ctx)
+    await asyncio.to_thread(summarize, ctx)
     try:
         from mediaguard.mediaserver import padwissel
 

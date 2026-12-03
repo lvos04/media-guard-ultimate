@@ -47,9 +47,22 @@ sys.modules[spec.name] = oud_jobs
 spec.loader.exec_module(oud_jobs)
 enqueue = oud_jobs.enqueue
 from mediaguard.maintenance import preupdate
+from mediaguard.maintenance import housekeeping
 from mediaguard.maintenance.housekeeping import prune, setting_defs
 from mediaguard.mediaserver import service
 from mediaguard.mediaserver.api import register_settings
+
+if klok := os.environ.get("PROEF_KLOK"):
+    # gesimuleerde klok voor de opruiming: de proef mag van geen kalenderdatum afhangen
+    from datetime import datetime as _datetime
+
+    class _Klok(_datetime):
+        @classmethod
+        def now(cls, tz=None):
+            moment = _datetime.fromisoformat(klok)
+            return moment.astimezone(tz) if tz else moment
+
+    housekeeping.datetime = _Klok
 
 BASIS = "29b9af2e55385d1f9f9c536d55dd3f42d8e92368"
 STAP = "151_outbox_event_identity"
@@ -453,6 +466,12 @@ def oude_client(werk):
             # De vorige versie ruimt vervallen gebeurtenissen op terwijl de client weg is.
             ctx.registry.register(*setting_defs())
             ctx.db.execute("UPDATE outbox_events SET ts=?", ("2000-01-01T00:00:00Z",))
+            # Alleen de events zijn vervallen. Taken en audit van de fixture zijn "nu" (zelfde
+            # klok als prune): anders vallen ze na hun vaste datum + bewaartermijn onder de
+            # opruiming, en die vraagt bewijstabellen op die het schema van vóór 151 niet kent.
+            nu = housekeeping._ago(0)
+            ctx.db.execute("UPDATE jobs SET created_at=?, finished_at=?", (nu, nu))
+            ctx.db.execute("UPDATE audit_events SET ts=?", (nu,))
             assert prune(ctx)["events"] == laatst
     ctx = build_context(conf)
     with closing(ctx.db):

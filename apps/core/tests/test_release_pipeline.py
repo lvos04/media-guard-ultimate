@@ -819,9 +819,27 @@ def test_smoke_picks_newest_fixture_not_newer_than_release(tmp_path):
         (tmp_path / f"core-{v}.sql").write_text("")
     assert smoke.pick_fixture(tmp_path, "1.2.5")[1]["version"] == "1.2.1"
     assert smoke.pick_fixture(tmp_path, "1.9.0")[1]["version"] == "1.3.0"
-    assert smoke.pick_fixture(tmp_path, "1.10.0")[0].name == "core-1.10.0.sql"
+    assert smoke.pick_fixture(tmp_path, "1.10.1")[0].name == "core-1.10.0.sql"
+    # een fixture van dezelfde versie is een herstart, geen upgrade
+    assert smoke.pick_fixture(tmp_path, "1.10.0")[1]["version"] == "1.3.0"
     with pytest.raises(SystemExit):
-        smoke.pick_fixture(tmp_path, "1.0.0")
+        smoke.pick_fixture(tmp_path, "1.2.1")
+
+
+def test_smoke_start_is_an_upgrade_so_the_nightly_round_waits(tmp_path):
+    """De rooktest moet een upgrade starten: staat in de fixture dezelfde versie als het image,
+    dan ruimt de nachtronde na 04:15 meteen oude outbox-rijen op (rooktest 1.3.7 rood)."""
+    import sqlite3
+
+    smoke = _smoke()
+    current = __import__("mediaguard").__version__
+    sql, fixture = smoke.pick_fixture(FIXTURES, current)
+    assert smoke.version_tuple(fixture["version"]) < smoke.version_tuple(current)
+    db = tmp_path / "mediaguard.db"
+    smoke.restore(sql, db)
+    with sqlite3.connect(db) as conn:
+        row = conn.execute("SELECT value_json FROM system_state WHERE key='app.version'").fetchone()
+    assert row is None or json.loads(row[0]).get("version") != current
 
 
 def test_fixture_database_migrates_and_stays_usable(tmp_path, monkeypatch):

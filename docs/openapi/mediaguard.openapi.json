@@ -7038,7 +7038,7 @@
   "info": {
     "description": "Rollen: viewer < operator < admin. API-sleutels (header X-Api-Key) hebben rol viewer of operator, nooit admin.",
     "title": "MediaGuard Ultimate API",
-    "version": "1.3.7"
+    "version": "1.3.8"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -9477,6 +9477,51 @@
           }
         },
         "summary": "Download Backup",
+        "tags": [
+          "maintenance"
+        ]
+      }
+    },
+    "/api/v1/backups/{name}/hersteltest": {
+      "post": {
+        "description": "Nieuwe hersteltest op verzoek; de lijst toont tot dan 'bezig'.",
+        "operationId": "retest_backup_api_v1_backups__name__hersteltest_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "title": "Name",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Retest Backup Api V1 Backups  Name  Hersteltest Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Retest Backup",
         "tags": [
           "maintenance"
         ]
