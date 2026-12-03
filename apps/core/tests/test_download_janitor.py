@@ -14,6 +14,8 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import threading
+import time
 from contextlib import ExitStack, closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -24,6 +26,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from mediaguard import db as db_mod
 from mediaguard import jobs, monitor, pool_workers
 from mediaguard import storage_forecast as storage
 from mediaguard.app import create_app
@@ -32,6 +35,51 @@ from mediaguard.downloads import janitor as J
 from mediaguard.downloads.clients import ClientItem, QbitClient, Root, SabClient, seeding_status
 from mediaguard.provisioning import store
 from mediaguard.provisioning.store import DownloadClientCfg
+
+# Een geweigerde boeking is een IntegrityError (SQLite) of een db.Error (PostgreSQL).
+DB_FOUT = (sqlite3.IntegrityError, db_mod.Error)
+
+
+@pytest.fixture
+def alleen_sqlite(monkeypatch):
+    """Poolwerker-register en proces-mechaniek van de opruimer (kanaal, werkerslot, kindprocessen,
+    oude migraties) draaien tot S9 bewust op SQLite, ook in de PG-run: de kern zelf blijft
+    tot S5/S9 SQLite en een kindproces erft de PG-app van de test niet."""
+    from mediaguard import app as appmod
+
+    monkeypatch.setattr(appmod, "Database", db_mod.Database)
+
+
+def _weiger(db, naam, tabel, wanneer, bericht, voorwaarde=None, actie=None, hoe="ABORT",
+            temp=False):
+    """Trigger die een schrijfactie op ``tabel`` weigert (of ``actie`` uitvoert), op beide motoren.
+    ``temp``: alleen voor de verbinding van deze schrijver (SQLite TEMP TRIGGER; op PostgreSQL
+    een voorwaarde op het backendnummer)."""
+    if db.DIALECT == "sqlite":
+        waar = f" WHEN {voorwaarde}" if voorwaarde else ""
+        body = actie or f"SELECT RAISE({hoe}, '{bericht}')"
+        db.execute(f"CREATE {'TEMP ' if temp else ''}TRIGGER {naam} {wanneer} ON {tabel}{waar} "
+                   f"BEGIN {body}; END")
+        return
+    if temp:
+        with db.transaction() as conn:
+            pid = conn.execute("SELECT pg_backend_pid()").fetchone()[0]
+        voorwaarde = f"({voorwaarde}) AND pg_backend_pid() = {pid}" if voorwaarde else (
+            f"pg_backend_pid() = {pid}")
+    body = actie or f"RAISE EXCEPTION '{bericht}'"
+    db.execute(f"CREATE FUNCTION {naam}_f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+               f"{body}; RETURN NEW; END $$")
+    waar = f" WHEN ({voorwaarde})" if voorwaarde else ""
+    db.execute(f"CREATE TRIGGER {naam} {wanneer} ON {tabel} FOR EACH ROW{waar} "
+               f"EXECUTE FUNCTION {naam}_f()")
+
+
+def _laat_toe(db, naam, tabel):
+    if db.DIALECT == "sqlite":
+        db.execute(f"DROP TRIGGER {naam}")
+        return
+    db.execute(f"DROP TRIGGER {naam} ON {tabel}")
+    db.execute(f"DROP FUNCTION {naam}_f()")
 
 NOW = datetime(2026, 11, 5, 12, 0, tzinfo=UTC)
 OLD = NOW - timedelta(days=30)
@@ -534,6 +582,7 @@ async def test_pool_publicatiefout(ctx, cleanup_round, pool_configured, monkeypa
         await _resume_with_healthy_pool(worker, cleanup_round)
 
 
+@pytest.mark.usefixtures("alleen_sqlite")
 async def test_meetstart_alleen_lezen(ctx, cleanup_round, pool_configured):
     _pool_response(ctx, True)
     oud = await storage.refresh_pool(ctx)
@@ -555,6 +604,7 @@ async def test_meetstart_alleen_lezen(ctx, cleanup_round, pool_configured):
         await _resume_with_healthy_pool(opnieuw, cleanup_round, "truenas.invalid")
 
 
+@pytest.mark.usefixtures("alleen_sqlite")
 async def test_meetstart_in_ander_proces(ctx, cleanup_round, pool_configured):
     _healthy_pool(ctx)
     # Een apart proces erft geen kanaal of SQLite-verbinding van de opruimer.
@@ -584,6 +634,7 @@ else:
     await _resume_with_healthy_pool(ctx, cleanup_round)
 
 
+@pytest.mark.usefixtures("alleen_sqlite")
 @pytest.mark.parametrize("rechten", ["444", "777"], ids=["datamapslot", "zoekrecht"])
 async def test_slotfout_aparte_meetwerker(ctx, cleanup_round, pool_configured, rechten):
     # De meetwerker is al gestart voordat de opruimer zijn eerste gezonde meting krijgt.
@@ -802,6 +853,7 @@ async def test_werkerslot_onleesbaar_trekt_toestemming_in(ctx, cleanup_round, po
     await _resume_with_healthy_pool(ctx, cleanup_round)
 
 
+@pytest.mark.usefixtures("alleen_sqlite")
 @pytest.mark.parametrize("ingesteld", [False, True], ids=["los", "met-pool"])
 @pytest.mark.parametrize("herverbinden", [False, True], ids=["herstart", "kanaal-herstellen"])
 async def test_kern_bereikbaar_bij_onleesbaar_kanaal_en_werkerslot(
@@ -902,9 +954,8 @@ def _werk_zonder_terugvalslot(worker, client, signal, errors, requests):
 
 
 def _weiger_eerste_inschrijving(ctx):
-    ctx.db.execute("CREATE TRIGGER weiger_werker BEFORE INSERT ON system_state "
-                   "WHEN NEW.key GLOB 'pool_worker_v1:*' "
-                   "BEGIN SELECT RAISE(FAIL, 'Inschrijving geweigerd'); END")
+    _weiger(ctx.db, "weiger_werker", "system_state", "BEFORE INSERT", "Inschrijving geweigerd",
+            "NEW.key LIKE 'pool_worker_v1:%'", hoe="FAIL")
 
 
 async def _controleer_aanmeldpauze(ctx, cleanup_round, toestand):
@@ -964,35 +1015,38 @@ async def _controleer_aanmeldpauze(ctx, cleanup_round, toestand):
             werker.kill()
             werker.join()
         werker.close()
-        ctx.db.execute("DROP TRIGGER weiger_werker")
+        _laat_toe(ctx.db, "weiger_werker", "system_state")
         await storage.shutdown(ctx)
 
 
+@pytest.mark.usefixtures("alleen_sqlite")
 async def test_bezet_aanmeldslot_pauzeert_opruimen(ctx, cleanup_round, pool_configured):
     await _controleer_aanmeldpauze(ctx, cleanup_round, "bezet")
 
 
+@pytest.mark.usefixtures("alleen_sqlite")
 async def test_onleesbaar_aanmeldbestand_pauzeert_opruimen(ctx, cleanup_round, pool_configured):
     await _controleer_aanmeldpauze(ctx, cleanup_round, "onleesbaar")
 
 
+@pytest.mark.usefixtures("alleen_sqlite")
 async def test_oude_registerkopie_pauzeert_opruimen(ctx, cleanup_round, pool_configured):
     await _controleer_aanmeldpauze(ctx, cleanup_round, "oude-kopie")
 
 
+@pytest.mark.usefixtures("alleen_sqlite")
 def test_geen_nieuwe_werker_zonder_zichtbare_inschrijving(ctx, client):
     datamap = ctx.db.path.parent
     modus = stat.S_IMODE(datamap.stat().st_mode)
-    ctx.db.execute("CREATE TRIGGER weiger_toelating BEFORE INSERT ON system_state "
-                   "WHEN NEW.key GLOB 'pool_worker_v1:*' OR NEW.key GLOB 'pool_toelating_v2:*' "
-                   "BEGIN SELECT RAISE(FAIL, 'Geen inschrijving'); END")
+    _weiger(ctx.db, "weiger_toelating", "system_state", "BEFORE INSERT", "Geen inschrijving",
+            "NEW.key LIKE 'pool_worker_v1:%' OR NEW.key LIKE 'pool_toelating_v2:%'", hoe="FAIL")
     try:
         datamap.chmod(modus & ~0o222)
-        with pytest.raises(sqlite3.IntegrityError, match="Geen inschrijving"):
+        with pytest.raises(DB_FOUT, match="Geen inschrijving"):
             create_app(ctx.settings)
     finally:
         datamap.chmod(modus)
-        ctx.db.execute("DROP TRIGGER weiger_toelating")
+        _laat_toe(ctx.db, "weiger_toelating", "system_state")
     assert client.get("/readyz").status_code == 200
 
 
@@ -1057,6 +1111,7 @@ async def test_registerkopie_behoudt_eerder_gelezen_oude_aanmelding(
     (errno.ENOLCK, "bij-start"), (errno.ENOLCK, "sqlite-geweigerd"),
 ], ids=["ENOLCK", "EACCES", "EIO", "ETIMEDOUT", "ENOENT", "ENOLCK-bij-inschrijving",
         "ENOLCK-en-SQLite-geweigerd"])
+@pytest.mark.usefixtures("alleen_sqlite")
 async def test_onbekende_werker_zonder_terugvalslot(ctx, settings, cleanup_round, pool_configured,
                                                     foutnummer, inschrijving):
     gather, source, trash, sab = cleanup_round
@@ -1090,7 +1145,7 @@ async def test_onbekende_werker_zonder_terugvalslot(ctx, settings, cleanup_round
             worker.join(20)
             assert worker.exitcode == 0
         if inschrijving == "sqlite-geweigerd":
-            ctx.db.execute("DROP TRIGGER weiger_werker")
+            _laat_toe(ctx.db, "weiger_werker", "system_state")
         await _expect_pause(ctx, cleanup_round)
         await _resume_with_healthy_pool(ctx, cleanup_round)
     finally:
@@ -1168,6 +1223,7 @@ async def test_verdwenen_werkerslot_trekt_meting_in(ctx, cleanup_round, pool_con
     await _resume_with_healthy_pool(ctx, cleanup_round)
 
 
+@pytest.mark.usefixtures("alleen_sqlite")
 @pytest.mark.parametrize("herstel", ["herverbinden", "afsluiten"])
 async def test_eerste_sqlite_inschrijving_geweigerd(ctx, cleanup_round, pool_configured, herstel):
     _healthy_pool(ctx)
@@ -1183,7 +1239,7 @@ async def test_eerste_sqlite_inschrijving_geweigerd(ctx, cleanup_round, pool_con
             await _expect_pause(ctx, cleanup_round)
             for folder in cleanup_round[1:3]:
                 assert (folder / "video.mkv").read_bytes() == b"x" * 10
-            ctx.db.execute("DROP TRIGGER weiger_werker")
+            _laat_toe(ctx.db, "weiger_werker", "system_state")
             if herstel == "herverbinden":
                 await storage.startup(worker)
                 await _expect_pause(ctx, cleanup_round)
@@ -1193,6 +1249,7 @@ async def test_eerste_sqlite_inschrijving_geweigerd(ctx, cleanup_round, pool_con
             await _resume_with_healthy_pool(ctx, cleanup_round)
 
 
+@pytest.mark.usefixtures("alleen_sqlite")
 async def test_aanmelding_zonder_schrijfbare_datamap(ctx, cleanup_round, pool_configured):
     _healthy_pool(ctx)
     _weiger_eerste_inschrijving(ctx)
@@ -1207,11 +1264,12 @@ async def test_aanmelding_zonder_schrijfbare_datamap(ctx, cleanup_round, pool_co
             await _expect_pause(ctx, cleanup_round)
     finally:
         folder.chmod(mode)
-        ctx.db.execute("DROP TRIGGER weiger_werker")
+        _laat_toe(ctx.db, "weiger_werker", "system_state")
     await _expect_pause(ctx, cleanup_round)
     await _resume_with_healthy_pool(ctx, cleanup_round)
 
 
+@pytest.mark.usefixtures("alleen_sqlite")
 @pytest.mark.parametrize("writable", [True, False], ids=["schrijfbaar", "alleen-lezen"])
 async def test_vervangen_aanmeldbestand_vergeet_geen_werker(
         ctx, cleanup_round, pool_configured, writable):
@@ -1241,7 +1299,7 @@ async def test_vervangen_aanmeldbestand_vergeet_geen_werker(
                 assert client.get("/readyz").status_code == 200
     finally:
         folder.chmod(mode)
-        ctx.db.execute("DROP TRIGGER weiger_werker")
+        _laat_toe(ctx.db, "weiger_werker", "system_state")
     await _expect_pause(ctx, cleanup_round)
     await _resume_with_healthy_pool(ctx, cleanup_round)
 
@@ -1456,8 +1514,7 @@ async def test_onderbroken_vrijgave_behoudt_prullenbak(ctx, layout):
     source = Path(item.path)
     plan = J.plan(ctx, _snap(layout, [item], imported_ids={item.id}), NOW)
     # De vrijgave gebeurt vanuit een andere thread, op een eigen SQLite-verbinding.
-    ctx.db.execute("CREATE TRIGGER onderbreek BEFORE UPDATE OF moved_at ON download_janitor_trash "
-                   "BEGIN SELECT RAISE(ABORT, 'vrijgave'); END")
+    _weiger(ctx.db, "onderbreek", "download_janitor_trash", "BEFORE UPDATE OF moved_at", "vrijgave")
     sab = FakeSab()
     result = await J.execute(ctx, plan, {"sab": sab}, actor="test")
     assert not result["done"] and "vrijgave" in result["errors"][0] and sab.deleted == [item.id]
@@ -1466,10 +1523,9 @@ async def test_onderbroken_vrijgave_behoudt_prullenbak(ctx, layout):
         assert J.purge(worker, datetime.now(UTC) + timedelta(days=30))["purged"] == 0
         entry, = J.cleanup_status(None, worker)["trash"]
         assert entry["manual_only"]
-        worker.db.execute("CREATE TEMP TRIGGER weiger_audit BEFORE INSERT ON audit_events "
-                          "WHEN NEW.action='downloads.restored' "
-                          "BEGIN SELECT RAISE(ABORT, 'herstelboeking'); END")
-        with pytest.raises(sqlite3.IntegrityError, match="herstelboeking"):
+        _weiger(worker.db, "weiger_audit", "audit_events", "BEFORE INSERT", "herstelboeking",
+                "NEW.action='downloads.restored'", temp=True)
+        with pytest.raises(DB_FOUT, match="herstelboeking"):
             J.restore(worker, entry["id"], actor="test")
     restarted = create_app(ctx.settings).state.ctx
     with closing(restarted.db):
@@ -1504,6 +1560,7 @@ async def test_onbevestigde_afmelding_blijft_bij_de_client(ctx, layout):
         assert sab.deleted == [item.id] and len(retry["done"]) == 1
 
 
+@pytest.mark.usefixtures("alleen_sqlite")
 def test_historische_clientboeking_blijft_terugzetbaar(settings, layout, tmp_path, monkeypatch):
     from mediaguard import db
 
@@ -1539,9 +1596,9 @@ def test_bewaartermijn_na_onderbroken_boeking(ctx, layout, pool_configured, monk
     first = J._trash(ctx, source, root, "test", actor="test", now=NOW)
     usage = type(J.shutil.disk_usage(root))
     monkeypatch.setattr(J.shutil, "disk_usage", lambda _: usage(100, 99, 1))
-    ctx.db.execute("CREATE TEMP TRIGGER weiger_einde BEFORE UPDATE OF purged_at ON "
-                   "download_janitor_trash BEGIN SELECT RAISE(ABORT, 'eindboeking'); END")
-    with pytest.raises(sqlite3.IntegrityError, match="eindboeking"):
+    _weiger(ctx.db, "weiger_einde", "download_janitor_trash", "BEFORE UPDATE OF purged_at",
+            "eindboeking", temp=True)
+    with pytest.raises(DB_FOUT, match="eindboeking"):
         J.purge(ctx, NOW + timedelta(hours=1))
     ctx.db.close()
     worker = create_app(ctx.settings).state.ctx
@@ -1585,8 +1642,7 @@ async def test_geweigerde_reservering_behoudt_download_en_client(ctx, layout, cl
     source = Path(item.path)
     plan = J.plan(ctx, _snap(layout, [item], imported_ids={item.id}), NOW)
     sab, qbit = FakeSab(), FakeQbit()
-    ctx.db.execute("CREATE TRIGGER weiger_reservering BEFORE INSERT ON "
-                   "download_janitor_trash BEGIN SELECT RAISE(ABORT, 'reservering'); END")
+    _weiger(ctx.db, "weiger_reservering", "download_janitor_trash", "BEFORE INSERT", "reservering")
     result = await J.execute(ctx, plan, {"sab": sab, "qbit": qbit}, actor="test")
     assert result["errors"] and not result["done"]
     assert (source / "video.mkv").is_file() and not sab.deleted and not qbit.removed
@@ -1598,12 +1654,12 @@ def test_geweigerde_herstelboeking_behoudt_prullenbak(ctx, layout):
     source.write_bytes(b"inhoud")
     item = J._trash(ctx, source, root, "test", actor="test", now=NOW)
     trash = Path(J._trash_entry(ctx, item["id"])["trash_path"])
-    ctx.db.execute("CREATE TEMP TRIGGER weiger_herstel BEFORE UPDATE OF restored_at ON "
-                   "download_janitor_trash BEGIN SELECT RAISE(ABORT, 'herstelboeking'); END")
-    with pytest.raises(sqlite3.IntegrityError, match="herstelboeking"):
+    _weiger(ctx.db, "weiger_herstel", "download_janitor_trash", "BEFORE UPDATE OF restored_at",
+            "herstelboeking", temp=True)
+    with pytest.raises(DB_FOUT, match="herstelboeking"):
         J.restore(ctx, item["id"], actor="test")
     assert not source.exists() and trash.read_bytes() == b"inhoud"
-    ctx.db.execute("DROP TRIGGER weiger_herstel")
+    _laat_toe(ctx.db, "weiger_herstel", "download_janitor_trash")
     assert J.restore(ctx, item["id"], actor="test")["restored"] and source.read_bytes() == b"inhoud"
 
 
@@ -1619,10 +1675,9 @@ def test_onderbroken_terugplaatsing_hervat_na_herstart(ctx, layout, monkeypatch,
 
             error.setattr(os, "rename", weigeren)
         else:
-            ctx.db.execute("CREATE TEMP TRIGGER onderbreek_audit BEFORE INSERT ON audit_events "
-                           "WHEN NEW.action='downloads.restored' BEGIN SELECT RAISE(ABORT, "
-                           "'audit'); END")
-        with pytest.raises((PermissionError, sqlite3.IntegrityError), match=onderbreking):
+            _weiger(ctx.db, "onderbreek_audit", "audit_events", "BEFORE INSERT", "audit",
+                    "NEW.action='downloads.restored'", temp=True)
+        with pytest.raises((PermissionError, *DB_FOUT), match=onderbreking):
             J.restore(ctx, tid, actor="test")
     ctx.db.close()
     worker = create_app(ctx.settings).state.ctx
@@ -1641,27 +1696,33 @@ def test_geweigerde_commit_voor_unlink_behoudt_bestand(ctx, layout):
     tid = J._trash(ctx, source, root, "test", actor="test", now=NOW)["id"]
     trash = Path(J._trash_entry(ctx, tid)["trash_path"])
     # De INSERT lukt. Pas COMMIT ziet de ontbrekende verwijzing.
-    ctx.db.execute("CREATE TABLE proef_boeking(id INTEGER REFERENCES download_janitor_trash(id) "
+    ctx.db.execute("CREATE TABLE proef_boeking(id BIGINT REFERENCES download_janitor_trash(id) "
                    "DEFERRABLE INITIALLY DEFERRED)")
-    ctx.db.execute("CREATE TRIGGER weiger_commit AFTER INSERT ON download_janitor_purge_state "
-                   "BEGIN INSERT INTO proef_boeking VALUES(-1); END")
-    with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
+    _weiger(ctx.db, "weiger_commit", "download_janitor_purge_state", "AFTER INSERT", None,
+            actie="INSERT INTO proef_boeking VALUES(-1)")
+    with pytest.raises(DB_FOUT, match="(?i)foreign key"):
         J.purge(ctx, NOW + timedelta(days=8))
     assert trash.read_bytes() == b"bewaren" and not J._trash_entry(ctx, tid)["purged_at"]
 
 
 def test_boekingen_gebruiken_duurzame_commit(ctx, layout):
-    # Controleer de feitelijke SQLite-instelling op de verbinding van de schrijver.
-    normal = ctx.db.fetch_one("PRAGMA synchronous")[0]
+    # Controleer de feitelijke instelling op de verbinding van de schrijver.
+    pg = ctx.db.DIALECT == "postgres"
+    # PostgreSQL: elke commit wacht op fsync (synchronous_commit=on, ontwerp 2026-12-03)
+    stand = "SHOW synchronous_commit" if pg else "PRAGMA synchronous"
+    normal = ctx.db.fetch_one(stand)[0]
     for table in ("download_janitor_trash", "download_janitor_purge_state"):
-        ctx.db.execute(f"CREATE TEMP TRIGGER sync_{table} BEFORE INSERT ON {table} "
-                       "WHEN (SELECT synchronous FROM pragma_synchronous)<2 BEGIN "
-                       "SELECT RAISE(ABORT, 'geen duurzame boeking'); END")
+        if pg:
+            _weiger(ctx.db, f"sync_{table}", table, "BEFORE INSERT", "geen duurzame boeking",
+                    "current_setting('synchronous_commit') <> 'on'", temp=True)
+        else:
+            _weiger(ctx.db, f"sync_{table}", table, "BEFORE INSERT", "geen duurzame boeking",
+                    "(SELECT synchronous FROM pragma_synchronous)<2", temp=True)
     root = layout["tv"]
     source = _mk(root / "delen")
     J._trash(ctx, source, root, "test", actor="test", now=NOW)
     assert J.purge(ctx, NOW + timedelta(days=8))["purged"] == 1
-    assert ctx.db.fetch_one("PRAGMA synchronous")[0] == normal
+    assert ctx.db.fetch_one(stand)[0] == normal
 
 
 def test_meetuitval_tijdens_deelboeking_behoudt_eerste_bestand(ctx, layout, pool_configured,
@@ -1946,3 +2007,79 @@ def test_name_known_to_client_is_never_orphan(ctx, layout):
     it = ClientItem("sab", "nzb", "Z", "Same.Name", "tv", "/onbekend/Same.Name", active=True)
     J.plan(ctx, _snap(layout, [it]), NOW)
     assert J.plan(ctx, _snap(layout, [it]), NOW + timedelta(days=5)).actions == []
+
+
+# -- bestandswerk-slot (ontwerp §2.8, MG-140 S3c) -------------------------------------------
+def test_wissen_en_terugzetten_van_hetzelfde_pad_nooit_tegelijk(ctx, layout, pool_configured,
+                                                                monkeypatch):
+    """Purge en terugzetten zijn twee 'processen' (eigen app en verbinding) op dezelfde
+    prullenbakkopie: hun bestandswerk (verwijderen resp. terugplaatsen) loopt nooit door elkaar."""
+    root = layout["tv"]
+    _healthy_pool(ctx)
+    tid = J._trash(ctx, _mk(root / "tegelijk"), root, "test", actor="test", now=NOW)["id"]
+    worker = create_app(ctx.settings).state.ctx
+    teller = {"nu": 0, "max": 0}
+    gedeeld = threading.Lock()
+
+    def bewaakt(functie):
+        def omhuld(*args, **kwargs):
+            with gedeeld:
+                teller["nu"] += 1
+                teller["max"] = max(teller["max"], teller["nu"])
+            time.sleep(0.3)  # lang genoeg om een tweede werker er tussen te laten komen
+            try:
+                return functie(*args, **kwargs)
+            finally:
+                with gedeeld:
+                    teller["nu"] -= 1
+        return omhuld
+
+    monkeypatch.setattr(J, "_rm", bewaakt(J._rm))
+    monkeypatch.setattr(J.os, "rename", bewaakt(os.rename))
+    uitkomst: dict[str, object] = {}
+
+    def wis() -> None:
+        uitkomst["purge"] = J.purge(ctx, NOW + timedelta(days=30))
+
+    def zet_terug() -> None:
+        try:
+            uitkomst["restore"] = J.restore(worker, tid, actor="test")
+        except ValueError as exc:  # purge was eerst: dan is er niets meer terug te zetten
+            uitkomst["restore"] = exc
+
+    with closing(worker.db):
+        draden = [threading.Thread(target=wis), threading.Thread(target=zet_terug)]
+        for draad in draden:
+            draad.start()
+        for draad in draden:
+            draad.join(60)
+        assert not any(draad.is_alive() for draad in draden)
+    assert teller["max"] == 1
+    purged = uitkomst["purge"]["purged"] == 1
+    restored = isinstance(uitkomst["restore"], dict) and uitkomst["restore"]["restored"]
+    assert not (purged and restored)  # nooit allebei gelukt
+    entry = J._trash_entry(ctx, tid)
+    assert bool(entry["purged_at"]) == purged
+
+
+async def test_opslagstart_wacht_op_het_bestandswerkslot_van_een_andere_werker(
+        ctx, layout, pool_configured):
+    """storage_forecast.startup neemt het bestandswerk-slot: een andere werker die het vasthoudt
+    laat hem wachten, zonder fout, en daarna loopt hij door."""
+    worker = create_app(ctx.settings).state.ctx
+    vast, vrij = threading.Event(), threading.Event()
+
+    def houd_vast() -> None:
+        with worker.db.startup_lock():
+            vast.set()
+            vrij.wait(10)
+
+    with closing(worker.db):
+        draad = threading.Thread(target=houd_vast)
+        draad.start()
+        assert vast.wait(10)
+        threading.Timer(0.6, vrij.set).start()
+        begin = time.monotonic()
+        await asyncio.to_thread(lambda: asyncio.run(storage.startup(ctx)))
+        assert time.monotonic() - begin >= 0.5
+        draad.join(10)

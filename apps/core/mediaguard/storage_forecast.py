@@ -30,6 +30,7 @@ from fastapi import APIRouter, Depends
 from mediaguard import pool_workers
 from mediaguard.auth import Principal, require_viewer
 from mediaguard.context import AppContext, get_app_context
+from mediaguard.db import Error as DbError
 from mediaguard.db import utcnow
 from mediaguard.settings_registry import SettingsService
 
@@ -269,7 +270,7 @@ def _workers_connected(ctx: AppContext, *, new_measurement: bool = False) -> boo
         # kan zijn eigen meetfouten nog steeds via zijn bevestigde kanaal melden.
         LOGGER.warning("Een slot voor de poolwerkers is bezet, opruimen is gepauzeerd")
         return False
-    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError) as exc:
+    except (OSError, sqlite3.Error, DbError, ValueError, TypeError, KeyError) as exc:
         if vote := ctx.services.get(pool_workers.SERVICE):
             vote.withdraw()
         LOGGER.warning("Register of slot van de poolwerkers niet beschikbaar (%s)",
@@ -409,13 +410,13 @@ async def startup(ctx: AppContext) -> None:
     try:
         with ctx.db.startup_lock():
             _hold_request_pipe(ctx)
-    except (OSError, sqlite3.Error):
+    except (OSError, sqlite3.Error, DbError):
         try:
             try:
                 _block_disconnected_worker(ctx)
             finally:
                 _revoke_pool_request(ctx)
-        except (OSError, sqlite3.Error):
+        except (OSError, sqlite3.Error, DbError):
             LOGGER.exception("Opruimtoestemming bij de start niet vastgelegd")
         LOGGER.exception("Kanaal voor de poolmeting niet beschikbaar bij de start")
 
@@ -519,7 +520,7 @@ async def storage_forecast(_: Principal = Depends(require_viewer),
                            ctx: AppContext = Depends(get_app_context)) -> dict[str, Any]:
     try:
         health, _ = await _measure_pool(ctx)
-    except (OSError, sqlite3.Error):
+    except (OSError, sqlite3.Error, DbError):
         LOGGER.exception("Poolmeting voor de opslagprognose niet beschikbaar")
         health = None
         if ctx.secrets.exists("truenas:apikey"):

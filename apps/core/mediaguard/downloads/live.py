@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
+from mediaguard.db import Error as DbError
 from mediaguard.provisioning.templates import owned_name
 
 if TYPE_CHECKING:
@@ -145,7 +146,7 @@ async def client_downloads(ctx: AppContext) -> tuple[list[dict[str, Any]], list[
 
     try:
         clients = [dc for dc in load(ctx).download_clients if dc.enabled]
-    except (sqlite3.Error, OSError, ValueError):
+    except (sqlite3.Error, DbError, OSError, ValueError):
         return [], [{"client": "Inrichting", "code": "configuratie_onbeschikbaar",
                      "error": "Downloadconfiguratie niet beschikbaar."}]
 

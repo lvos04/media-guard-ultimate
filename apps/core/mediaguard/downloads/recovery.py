@@ -219,7 +219,7 @@ async def _unblocklist(ctx: AppContext, owner: dict[str, Any], release: str) -> 
 
     marked = ctx.db.fetch_one(
         "SELECT 1 AS x FROM audit_events WHERE action='download.marked_failed' AND "
-        "instance_id=? AND old_value LIKE ? LIMIT 1",
+        "instance_id=? AND lower(old_value) LIKE lower(?) LIMIT 1",
         (owner["instance_id"], f'%{release.replace("%", "")[:120]}%'))
     if marked is None:
         return 0

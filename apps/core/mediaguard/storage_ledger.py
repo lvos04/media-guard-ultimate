@@ -135,10 +135,11 @@ def record_history(ctx: AppContext, instance_id: str, app: str,
         repack = bool(revision.get("isRepack") or int(revision.get("version") or 1) > 1)
         try:
             ctx.db.execute(
-                "INSERT OR IGNORE INTO storage_ledger_events(instance_id,history_id,at,event,"
+                "INSERT INTO storage_ledger_events(instance_id,history_id,at,event,"
                 "media_kind,owner_id,item_id,size,quality,release_group,indexer,download_id,"
                 "source_title,reason,cf_score,custom_formats_json,is_repack) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT (instance_id, history_id) DO NOTHING",
                 (instance_id, hid, _iso(_parse(rec.get("date")) or datetime.now(UTC)), event,
                  kind, owner, item, _int(data.get("size")), quality,
                  data.get("releaseGroup") or None, data.get("indexer") or None,
@@ -364,13 +365,16 @@ def imports(ctx: AppContext, start: str, end: str) -> list[dict[str, Any]]:
         if size is None:
             size = _file_size(ctx, ev)
         at = _parse(ev["at"]) or datetime.now(UTC)
-        deleted = ctx.db.fetch_one(
-            "SELECT size, reason, source_title FROM storage_ledger_events WHERE "
+        # dichtstbijzijnde verwijdering in het venster; Python rekent de afstand uit
+        candidates = ctx.db.fetch_all(
+            "SELECT size, reason, source_title, at FROM storage_ledger_events WHERE "
             "event='deleted' AND "
             "instance_id=? AND item_id=? AND at>=? AND at<=? AND LOWER(COALESCE(reason,''))"
-            " IN ('upgrade','') ORDER BY ABS(julianday(at)-julianday(?)) LIMIT 1",
+            " IN ('upgrade','')",
             (ev["instance_id"], ev["item_id"], _iso(at - UPGRADE_WINDOW),
-             _iso(at + UPGRADE_WINDOW), ev["at"]))
+             _iso(at + UPGRADE_WINDOW)))
+        deleted = min(candidates, key=lambda c: abs(((_parse(c["at"]) or at) - at).total_seconds()),
+                      default=None)
         is_upgrade = deleted is not None
         if not is_upgrade and ev["download_id"]:
             hook = ctx.db.fetch_one(

@@ -566,7 +566,7 @@ def _purge_entry(ctx: AppContext, trash_id: int, when: str, actor: str, early: b
         # Reserveer de enige automatische poging vóór het aanraken van het bestand.
         ctx.db.execute("INSERT INTO download_janitor_purge_state(trash_id,manual_only) VALUES(?,?) "
                        "ON CONFLICT(trash_id) DO UPDATE SET manual_only=excluded.manual_only",
-                       (trash_id, standalone))
+                       (trash_id, int(standalone)))
     try:
         _rm(ctx, Path(row["trash_path"]), paused, trash_id=trash_id, partial=bool(row["partial"]))
     except _PoolPaused:
@@ -675,7 +675,7 @@ def restore(ctx: AppContext, trash_id: int, *, actor: str) -> dict[str, Any]:
                     "restore_file) VALUES(?,1,?,?) ON CONFLICT(trash_id) DO UPDATE SET "
                     "manual_only=1,partial=excluded.partial,restore_file=excluded.restore_file,"
                     "source_file=NULL",
-                    (trash_id, partial, identity))
+                    (trash_id, int(partial), identity))
         if _path_present(trash):
             if _path_present(orig) or _restore_identity(trash) != identity:
                 raise ValueError("De bestanden zijn veranderd sinds de herstelboeking")

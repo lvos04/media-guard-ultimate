@@ -17,8 +17,8 @@ def _seed(ctx) -> None:
     now = utcnow()
     for iid, app, mt, name in (("sonarr-series", "sonarr", "tv", "Series"),
                                ("radarr-films", "radarr", "movie", "Films")):
-        ctx.db.execute("INSERT OR IGNORE INTO instances(id,app,media_type,name,url,created_at,"
-                       "updated_at) VALUES (?,?,?,?,'http://x',?,?)",
+        ctx.db.execute("INSERT INTO instances(id,app,media_type,name,url,created_at,"
+                       "updated_at) VALUES (?,?,?,?,'http://x',?,?) ON CONFLICT DO NOTHING",
                        (iid, app, mt, name, now, now))
     ctx.db.execute("INSERT INTO lib_items(instance_id,kind,provider_id,title,monitored,"
                    "synced_at) VALUES ('sonarr-series','series',7,'Dr. Steen',1,?)", (now,))

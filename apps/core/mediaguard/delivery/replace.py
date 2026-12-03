@@ -260,7 +260,8 @@ def restored_by(ctx: AppContext, instance_id: str, path: Path) -> str | None:
     row = ctx.db.fetch_one(
         "SELECT t.created_by FROM quarantine_items q JOIN replacement_transactions t ON "
         "t.restore_of_item_id=q.id AND t.kind='restore' AND t.state='committed' WHERE "
-        "q.instance_id=? AND q.original_path=? AND q.reason LIKE ? ORDER BY t.id DESC LIMIT 1",
+        "q.instance_id=? AND q.original_path=? AND lower(q.reason) LIKE lower(?) "
+        "ORDER BY t.id DESC LIMIT 1",
         (instance_id, str(path), f"{REASON_PREFIX}%"))
     return str(row["created_by"] or "gebruiker") if row else None
 

@@ -163,7 +163,7 @@ def reserve(ctx: AppContext, *, provider: str, model: str, task_type: str | None
         if int(n) >= max_calls:
             raise BudgetExceeded("daily_calls",
                                  f"Maximum aantal AI-calls per dag bereikt ({max_calls}).")
-        cur = conn.execute(
+        usage_id = ctx.db.execute_insert(
             "INSERT INTO ai_usage(ts,period_month,period_day,provider,model,task_type,case_id,"
             "purpose,status,attempt,reserved_cost,currency) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
             (utcnow(), month, day, provider, model, task_type, case_id, purpose, "reserved",
@@ -173,7 +173,6 @@ def reserve(ctx: AppContext, *, provider: str, model: str, task_type: str | None
         if attempt > 1:
             conn.execute("UPDATE ai_budgets SET retries=retries+1 WHERE period_key IN (?,?)",
                          (f"month:{month}", f"day:{day}"))
-        usage_id = int(cur.lastrowid or 0)
     return usage_id, reserved
 
 
@@ -250,12 +249,16 @@ def usage_summary(ctx: AppContext) -> dict[str, Any]:
                                   (f"month:{month}",))
     day_row = ctx.db.fetch_one("SELECT * FROM ai_budgets WHERE period_key=?", (f"day:{day}",))
 
+    # PostgreSQL kent round(double precision, int) niet; numeric en terug geeft dezelfde afronding
+    rounded = ("ROUND(SUM(cost)::numeric, 6)::float8" if ctx.db.DIALECT == "postgres"
+               else "ROUND(SUM(cost), 6)")
+
     def breakdown(column: str, where: str, param: str) -> list[dict[str, Any]]:
         return ctx.db.fetch_dicts(
             f"SELECT {column} AS key, COUNT(*) AS calls, "
             "SUM(CASE WHEN status='cache_hit' THEN 1 ELSE 0 END) AS cache_hits, "
             "SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens, "
-            "ROUND(SUM(cost), 6) AS cost, "
+            f"{rounded} AS cost, "
             "SUM(CASE WHEN cost_source LIKE 'estimate%' THEN 1 ELSE 0 END) AS estimated "
             f"FROM ai_usage WHERE {where}=? GROUP BY {column} ORDER BY {column}", (param,))
 

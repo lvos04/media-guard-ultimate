@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 import os
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -485,8 +486,9 @@ def _identity(ctx: AppContext) -> list[dict[str, Any]]:
         "SELECT r.* "
         "FROM identity_results r JOIN (SELECT instance_id, kind, provider_id, MAX(id) AS mid "
         "FROM identity_results GROUP BY instance_id, kind, provider_id) m ON m.mid=r.id "
-        "WHERE r.status IN ('mismatch','uncertain') AND r.created_at >= datetime('now','-30 "
-        "days') ORDER BY r.id DESC LIMIT 100")
+        "WHERE r.status IN ('mismatch','uncertain') AND r.created_at >= ? "
+        "ORDER BY r.id DESC LIMIT 100",
+        ((datetime.now(UTC) - timedelta(days=30)).isoformat(timespec="seconds"),))
     # alleen zwakke aanwijzingen (bestandsnaam, speelduur) is geen taak voor de gebruiker
     rows = [r for r in rows if not automation.weak_only(r)]
     if not rows:

@@ -1133,7 +1133,7 @@ async def run_once(ctx: AppContext, *, force: bool = False) -> dict[str, Any]:
         "SELECT * FROM delivery_items WHERE stopped_at IS NULL AND "
         "(? OR next_action_at IS NULL OR next_action_at <= ?) "
         "ORDER BY CASE state WHEN 'active' THEN 0 ELSE 1 END, next_action_at LIMIT ?",
-        (int(force), now, MAX_ITEMS_PER_RUN))
+        (bool(force), now, MAX_ITEMS_PER_RUN))
     rows += _search_back_on(ctx, now, {int(r["id"]) for r in rows})
     for row in rows:
         if emergency.active(ctx):

@@ -19,6 +19,7 @@ from mediaguard.arr.client import ArrError
 from mediaguard.audit import audit
 from mediaguard.auth import Principal, require_admin, require_operator, require_viewer
 from mediaguard.context import AppContext, get_app_context
+from mediaguard.db import Error as DbError
 from mediaguard.db import loads
 from mediaguard.instances.registry import arr_client, instance_row, validate_url
 from mediaguard.provisioning import engine, optimize, store
@@ -420,7 +421,7 @@ async def put_config(body: dict[str, Any], principal: Principal = Depends(requir
                   new_value={k: after.get(k) for k in body})
     except (ValidationError, ValueError) as exc:
         raise _bad(exc) from exc
-    except sqlite3.OperationalError as exc:
+    except (sqlite3.OperationalError, DbError) as exc:
         raise HTTPException(503, "De inrichting kon niet worden opgeslagen. Probeer het opnieuw.",
                             headers={"Retry-After": "5"}) from exc
     finally:
