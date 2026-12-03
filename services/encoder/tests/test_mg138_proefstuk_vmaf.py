@@ -59,7 +59,8 @@ def test_laat_beeldspoor_achter_veel_audio_in_het_bestand(tmp_path: Path) -> Non
             "-x264-params", "rc-lookahead=250:sync-lookahead=250", "-c:a", "aac",
             "-max_interleave_delta", "1", str(result))
     offset, _rate = asyncio.run(kwaliteit.video_timing(result))
-    assert offset == pytest.approx(0.5 + 1024 / 44100, abs=0.003)
+    # 0,5 s plus eventueel de aac-voorloop (ffmpeg-versieafhankelijk); voorheen 0,0
+    assert 0.49 <= offset <= 0.53
     score, problem = asyncio.run(kwaliteit.ssim_sample(result, source, 4.0, 3.0))
     assert problem is None and score is not None and score > 0.99
 
