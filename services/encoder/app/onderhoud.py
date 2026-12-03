@@ -281,19 +281,26 @@ def weekly_database_maintenance(database: Database, now: datetime | None = None)
             if not _weekonderhoud_nodig(conn, current):
                 return False
             if database.dialect == "postgresql":
-                # PG: autovacuum doet het grove werk; ANALYZE houdt de planner bij.
-                conn.execute("VACUUM (ANALYZE)")
+                # PG: autovacuum doet het grove werk; ANALYZE houdt de planner bij. Alleen de
+                # eigen tabellen: core deelt de database en houdt zijn eigen onderhoud.
+                tables = [r[0] for r in conn.execute(
+                    "SELECT tablename FROM pg_tables WHERE schemaname='encode' "
+                    "ORDER BY tablename").fetchall()]
+                conn.execute("VACUUM (ANALYZE) " + ", ".join(
+                    'encode."' + name.replace('"', '""') + '"' for name in tables))
+                result = "VACUUM (ANALYZE) van schema encode uitgevoerd"
             else:
                 conn.execute("PRAGMA optimize")
                 conn.execute("VACUUM")
+                result = "VACUUM en PRAGMA optimize geslaagd"
             conn.execute(
                 """
                 INSERT INTO onderhoud_status(sleutel,laatst_op,resultaat)
-                VALUES ('sqlite_weekonderhoud',?,'VACUUM en PRAGMA optimize geslaagd')
+                VALUES ('sqlite_weekonderhoud',?,?)
                 ON CONFLICT(sleutel) DO UPDATE SET laatst_op=excluded.laatst_op,
                                                    resultaat=excluded.resultaat
                 """,
-                (current.isoformat(),),
+                (current.isoformat(), result),
             )
             conn.commit()
     except BlockingIOError:

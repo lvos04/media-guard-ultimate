@@ -242,9 +242,60 @@ def test_weekonderhoud_en_uurcyclus_op_pg(enc: PgDatabase) -> None:
     enc.settings.cache_root.mkdir(parents=True, exist_ok=True)
     enc.settings.backup_root.mkdir(parents=True, exist_ok=True)
     enc.execute("UPDATE functie SET ingeschakeld=1 WHERE sleutel='automatische_backups'")
+    import psycopg
+
+    with psycopg.connect(enc.dsn, autocommit=True) as admin:  # een core-tabel ernaast
+        admin.execute("CREATE SCHEMA IF NOT EXISTS core")
+        admin.execute("CREATE TABLE IF NOT EXISTS core.weekproef (x int)")
+        admin.execute("INSERT INTO core.weekproef VALUES (1)")
     assert weekly_database_maintenance(enc, datetime.now(UTC))
     assert not weekly_database_maintenance(enc, datetime.now(UTC))  # pas over een week weer
     run_maintenance(enc, enc.settings)
     keys = {r["sleutel"] for r in enc.fetch_all("SELECT sleutel FROM onderhoud_status")}
     # De app.db-back-up bestaat op PG niet (S7a): de uurcyclus slaat hem over en loopt door.
     assert {"sqlite_weekonderhoud", "algemeen"} <= keys and "automatische_backup" not in keys
+    label = enc.fetch_one("SELECT resultaat FROM onderhoud_status "
+                          "WHERE sleutel='sqlite_weekonderhoud'")["resultaat"]
+    assert "PRAGMA" not in label and "VACUUM (ANALYZE)" in label
+    # Alleen de encode-tabellen: core-tabellen in dezelfde database blijven ongemoeid.
+    rows = enc.fetch_all("SELECT schemaname, last_analyze FROM pg_stat_user_tables "
+                         "WHERE schemaname IN ('encode','core')")
+    assert any(r["schemaname"] == "encode" and r["last_analyze"] for r in rows)
+    assert any(r["schemaname"] == "core" for r in rows)
+    assert not any(r["schemaname"] == "core" and r["last_analyze"] for r in rows)
+
+
+def test_los_image_zonder_kernmigraties_schrijft_en_leest_de_bestanden_een_keer(
+    enc: PgDatabase, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Los encoder-image: geen mediaguard-pakket en geen repopad. De eigen kopie van
+    migrations_pg/encode volstaat en de migratiebestanden worden niet per schrijfactie gelezen."""
+    leeg = tmp_path / "geen-kern"
+    monkeypatch.setenv("MG_PG_MIGRATIONS", str(leeg))
+    monkeypatch.setenv("MG_SCHEMA_CORE_MIGRATIONS", str(leeg))
+    fresh = PgDatabase(enc.settings, dsn=enc.dsn)
+    gelezen: list[int] = []
+    origineel = fresh.pg_migration_files
+
+    def tellen() -> list[tuple[int, Path]]:
+        gelezen.append(1)
+        return origineel()
+
+    monkeypatch.setattr(fresh, "pg_migration_files", tellen)
+    try:
+        for nummer in range(3):
+            fresh.execute("INSERT INTO onderhoud_status(sleutel) VALUES (?)", (f"los{nummer}",))
+        assert not fresh.read_only
+        assert len(gelezen) == 1
+    finally:
+        fresh.close()
+
+
+def test_eigen_kopie_van_de_encodemigratie_is_gelijk_aan_die_van_de_kern() -> None:
+    eigen = Path(encdb.__file__).with_name("migrations_pg") / "encode"
+    kern = Path(encdb.__file__).resolve().parents[3] / "apps/core/mediaguard/migrations_pg/encode"
+    if not kern.is_dir():
+        pytest.skip("kernmigraties niet aanwezig (los encoder-image)")
+    assert sorted(p.name for p in eigen.glob("*.sql")) == sorted(p.name for p in kern.glob("*.sql"))
+    for path in kern.glob("*.sql"):
+        assert (eigen / path.name).read_bytes() == path.read_bytes(), path.name

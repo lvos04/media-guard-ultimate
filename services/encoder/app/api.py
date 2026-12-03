@@ -37,7 +37,7 @@ from app.bronnen import (
 )
 from app.config import Settings
 from app.cpubudget import effective_cpu_percent
-from app.db import LOOP_LOCK_WAIT_S, Database
+from app.db import LOOP_LOCK_WAIT_S, Database, _lock_wait
 from app.duurschatting import seconds_between
 from app.geheimen import SecretError, SecretStore
 from app.health import cached_dependency_report
@@ -2073,6 +2073,8 @@ def create_api_router() -> APIRouter:
         def write() -> None:
             # Eerst het mapslot (hooguit LOOP_LOCK_WAIT_S), dan pas cache, besluit en job: een
             # time-out (503) valt vóór de eerste schrijfactie, nooit halverwege.
+            # Ook het PG-schrijfslot hooguit LOOP_LOCK_WAIT_S (Busy wordt 503).
+            _lock_wait.set(LOOP_LOCK_WAIT_S)  # eigen context van to_thread
             with database.startup_lock(shared=True, timeout=LOOP_LOCK_WAIT_S):
                 if not hervat:
                     try:

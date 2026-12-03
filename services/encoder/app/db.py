@@ -821,6 +821,7 @@ class PgDatabase:
         self._writer: PgConnection | None = None
         self._files: PgConnection | None = None
         self._schema_ok_until = 0.0
+        self._known: tuple[set[int | str], set[int | str]] | None = None
 
     # -- verbindingen ---------------------------------------------------------------------
     def _conninfo(self, **settings: str) -> str:
@@ -885,6 +886,8 @@ class PgDatabase:
 
     def pg_migration_files(self) -> list[tuple[int, Path]]:
         folder = _pg_migrations_root() / PG_SCHEMA
+        if not folder.is_dir():  # los encoder-image: eigen kopie (gelijk aan die van de kern)
+            folder = Path(__file__).with_name("migrations_pg") / PG_SCHEMA
         files = []
         for path in sorted(folder.glob("*.sql")):
             match = PG_MIGRATION_NAME.match(path.name)
@@ -895,14 +898,24 @@ class PgDatabase:
             raise MigrationError(f"PG-migraties van de AV1-engine ontbreken in {folder}")
         return files
 
+    def _known_versions(self) -> tuple[set[int | str], set[int | str]]:
+        """Bekende versies, één keer per proces uit de bestanden gelezen (niet per schrijfactie)."""
+        if self._known is None:
+            known: set[int | str] = {v for v, _ in self.migration_files()}
+            known |= {v for v, _ in self.pg_migration_files()}
+            core_known: set[int | str] = {f.stem for f in _core_migrations().glob("*.sql")}
+            core_known |= {f.stem for f in (_pg_migrations_root() / "core").glob("*.sql")}
+            self._known = (known, core_known)
+        return self._known
+
     def _too_new(self, conn: PgConnection) -> bool:
-        have = _pg_versions(conn, f"{PG_SCHEMA}.schema_versie", "versie")
-        known: set[int | str] = {v for v, _ in self.migration_files()}
-        known |= {v for v, _ in self.pg_migration_files()}
-        core = _pg_versions(conn, "core.schema_migrations", "version")
-        core_known: set[int | str] = {f.stem for f in _core_migrations().glob("*.sql")}
-        core_known |= {f.stem for f in (_pg_migrations_root() / "core").glob("*.sql")}
-        return bool(have - known or core - core_known)
+        known, core_known = self._known_versions()
+        if _pg_versions(conn, f"{PG_SCHEMA}.schema_versie", "versie") - known:
+            return True
+        # Los encoder-image zonder kernmigraties: de kern bewaakt zijn eigen schema (zoals op
+        # SQLite, waar de kerndatabase dan niet zichtbaar is).
+        return bool(core_known) and bool(
+            _pg_versions(conn, "core.schema_migrations", "version") - core_known)
 
     def check_schema(self, connection: PgConnection | None = None, *,
                      timeout: float = 30) -> bool:
@@ -1001,7 +1014,7 @@ class PgDatabase:
                 conn.raw.execute(f"SET LOCAL lock_timeout = '{LOOP_PG_LOCK_TIMEOUT}'")
                 conn.raw.execute(f"SET LOCAL statement_timeout = '{LOOP_PG_STATEMENT_TIMEOUT}'")
             else:
-                conn.raw.execute(f"SET LOCAL lock_timeout = '{int(LOCK_TIMEOUT_S)}s'")
+                conn.raw.execute(f"SET LOCAL lock_timeout = '{int(self._wait_s() * 1000)}ms'")
             if blocking:
                 conn.raw.execute("SELECT pg_advisory_xact_lock(%s)", (LOCK_KEY_ENCODE_WRITE,))
             elif not conn.raw.execute("SELECT pg_try_advisory_xact_lock(%s)",
