@@ -596,3 +596,33 @@ def test_execute_insert_met_afsluitend_commentaar_en_parametercontrole(pgdb: PgD
         pgdb.execute("INSERT INTO teller(n) VALUES (1)", (2,))
     with pytest.raises(dbmod.Error, match="plaatshouders"):
         pgdb.fetch_all("SELECT 1", (2,))
+
+
+# -- S3a: eigen savepoints van aanroepers (REVIEW-S2a-R2) -----------------------------------
+
+def test_eigen_savepoint_van_de_aanroeper_blijft_bestaan(pgdb: PgDatabase) -> None:
+    """Het patroon van api/settings.py simulate: SAVEPOINT, werk, ROLLBACK TO, RELEASE; de
+    rest van de transactie blijft en commit."""
+    with pgdb.transaction() as conn:
+        conn.execute("INSERT INTO teller(v) VALUES ('blijft')")
+        conn.execute("SAVEPOINT simulate")
+        conn.execute("INSERT INTO teller(v) VALUES ('gesimuleerd')")
+        assert conn.execute("SELECT count(*) AS c FROM teller").fetchone()["c"] == 2
+        conn.execute("ROLLBACK TO simulate")
+        conn.execute("RELEASE simulate")
+        conn.execute("INSERT INTO teller(v) VALUES ('daarna')")
+    assert [r["v"] for r in pgdb.fetch_all("SELECT v FROM teller ORDER BY id")] == [
+        "blijft", "daarna"]
+
+
+def test_afgevangen_fout_binnen_een_eigen_savepoint(pgdb: PgDatabase) -> None:
+    pgdb.execute("CREATE UNIQUE INDEX teller_v ON teller(v)")
+    with pgdb.transaction() as conn:
+        conn.execute("SAVEPOINT  eigen")
+        conn.execute("INSERT INTO teller(v) VALUES ('a')")
+        with pytest.raises(dbmod.Integrity):
+            conn.execute("INSERT INTO teller(v) VALUES ('a')")
+        conn.execute("insert into teller(v) values ('b')")
+        conn.execute("rollback to savepoint eigen")
+        conn.execute("INSERT INTO teller(v) VALUES ('c')")
+    assert [r["v"] for r in pgdb.fetch_all("SELECT v FROM teller ORDER BY id")] == ["c"]
