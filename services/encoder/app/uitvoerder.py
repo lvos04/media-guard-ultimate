@@ -140,7 +140,7 @@ def requeue_for_emergency(database: Database, job_id: int, percent: float = 0) -
         """
         UPDATE job SET status='wacht',fout=?,foutsoort=NULL,proces_pid=NULL,worker_id=NULL,
                        cache_reservering=0,percent=?,klaar_op=NULL,noodstop_gepauzeerd=0,
-                       pogingen=MAX(0,pogingen-1)
+                       pogingen=CASE WHEN pogingen>1 THEN pogingen-1 ELSE 0 END
         WHERE id=?
         """,
         ("gepauzeerd (noodstop); wacht op hervatting", percent, job_id),
@@ -2133,11 +2133,19 @@ async def run_job(
         result_probe = verification.result_probe or {}
         database.execute(
             """
-            INSERT OR REPLACE INTO verificatie(
+            INSERT INTO verificatie(
                 job_id,hdr_bron,hdr_resultaat,dv_bron,dv_resultaat,md_gelijk,
                 audio_bron,audio_resultaat,attachments_bron,attachments_resultaat,
                 geslaagd,toelichting
             ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(job_id) DO UPDATE SET
+                hdr_bron=excluded.hdr_bron,hdr_resultaat=excluded.hdr_resultaat,
+                dv_bron=excluded.dv_bron,dv_resultaat=excluded.dv_resultaat,
+                md_gelijk=excluded.md_gelijk,audio_bron=excluded.audio_bron,
+                audio_resultaat=excluded.audio_resultaat,
+                attachments_bron=excluded.attachments_bron,
+                attachments_resultaat=excluded.attachments_resultaat,
+                geslaagd=excluded.geslaagd,toelichting=excluded.toelichting
             """,
             (
                 job_id,
@@ -2380,9 +2388,10 @@ async def run_job(
         database.execute(
             """
             INSERT INTO besparing(job_id,library_id,bytes_voor,bytes_na,dag)
-            VALUES (?,?,?,?,date('now'))
+            VALUES (?,?,?,?,?)
             """,
-            (job_id, int(row["library_id"]), source_stat.st_size, final_size),
+            (job_id, int(row["library_id"]), source_stat.st_size, final_size,
+             datetime.now(UTC).date().isoformat()),
         )
         await refresh_after_replacement(database, settings, source, job_id)
         _finish_attempt(database, job_id, "klaar")

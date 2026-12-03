@@ -28,6 +28,9 @@ test = [
   "ruff>=0.12,<1",
   "mypy>=1.17,<2",
   "types-psutil>=7,<8",
+  # PG-facade (app.db.PgDatabase, MG-140); naar de runtime-afhankelijkheden bij de overstap (S5)
+  "psycopg>=3.2,<4",
+  "psycopg-pool>=3.2,<4",
 ]
 
 [tool.hatch.build.targets.wheel]

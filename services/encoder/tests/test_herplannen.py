@@ -209,6 +209,34 @@ def test_bezet_mapslot_geeft_binnen_5_s_een_503_en_schrijft_niets(
         ("post", "/api/jobs/opnieuw-plannen", {"ids": [rejected], "baan": "gpu"}),
     ]
     before = _snapshot(database)
+    if database.dialect == "postgresql":
+        # PG (ontwerp §2.8): geen mapslot meer. Houdt een ander proces het bestandswerk-slot
+        # vast, dan gaan deze routes (alleen het schrijfslot) gewoon en direct door.
+        import psycopg
+
+        from app.db import LOCK_KEY_ENCODE_FILES, LOCK_KEY_ENCODE_WRITE
+
+        # Houdt een ander proces het schrijfslot vast, dan begrensd 503 zoals op SQLite.
+        with psycopg.connect(database.dsn, autocommit=True) as pg_holder:
+            pg_holder.execute("SELECT pg_advisory_lock(%s)", (LOCK_KEY_ENCODE_WRITE,))
+            for method, url, body in calls:
+                start = time.monotonic()
+                response = client.request(method.upper(), url, json=body, headers=HEADERS)
+                elapsed = time.monotonic() - start
+                assert response.status_code == 503, (url, response.text)
+                assert "bezig met onderhoud" in response.text
+                assert elapsed < 9, (url, elapsed)
+        assert _snapshot(database) == before
+        with psycopg.connect(database.dsn, autocommit=True) as pg_holder:
+            pg_holder.execute("SELECT pg_advisory_lock(%s)", (LOCK_KEY_ENCODE_FILES,))
+            for method, url, body in calls:
+                start = time.monotonic()
+                response = client.request(method.upper(), url, json=body, headers=HEADERS)
+                assert response.status_code == 200, (url, response.text)
+                assert time.monotonic() - start < 2, url
+        for job_id in jobs:
+            assert _plan(database, job_id) == ("wacht", "gpu", "av1_qsv", "gpu", None)
+        return
     holder = os.open(database.path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(holder, fcntl.LOCK_EX)

@@ -37,7 +37,8 @@ from app.bronnen import (
 )
 from app.config import Settings
 from app.cpubudget import effective_cpu_percent
-from app.db import LOOP_LOCK_WAIT_S, Database
+from app.db import LOOP_LOCK_WAIT_S, Database, _lock_wait
+from app.duurschatting import seconds_between
 from app.geheimen import SecretError, SecretStore
 from app.health import cached_dependency_report
 from app.hervatpunten import heeft_tussenresultaat
@@ -451,12 +452,12 @@ def _canary_report(database: Database, library_id: int) -> dict[str, Any]:
                COALESCE(SUM(CASE WHEN j.status IN {DONE_SQL}
                                  THEN COALESCE(j.resultaat_grootte,0) ELSE 0 END),0)
                    AS resultaat_bytes,
-               SUM(CASE WHEN date(j.gestart_op)=date('now') THEN 1 ELSE 0 END) AS vandaag
+               SUM(CASE WHEN substr(j.gestart_op,1,10)=? THEN 1 ELSE 0 END) AS vandaag
         FROM job j JOIN bestand f ON f.id=j.bestand_id
         LEFT JOIN verificatie v ON v.job_id=j.id
         WHERE f.library_id=?
         """,
-        (library_id,),
+        (datetime.now(UTC).date().isoformat(), library_id),
     )
     assert summary is not None
     completed = int(summary["klaar"] or 0)
@@ -618,20 +619,20 @@ def lane_throughput(database: Database) -> dict[str, float]:
     """Gemiddelde doorvoer per baan (bronbytes per seconde) over de laatste 30 dagen."""
     rows = database.fetch_all(
         """
-        SELECT j.baan,SUM(f.grootte) AS bytes,
-               SUM((julianday(j.klaar_op)-julianday(j.gestart_op))*86400) AS seconden
+        SELECT j.baan,f.grootte,j.gestart_op,j.klaar_op
         FROM job j JOIN bestand f ON f.id=j.bestand_id
         WHERE j.status IN ('klaar','gecommit','wacht_op_commit') AND j.gestart_op IS NOT NULL
-          AND j.klaar_op IS NOT NULL AND j.klaar_op>=datetime('now','-30 days')
-        GROUP BY j.baan
-        """
+          AND j.klaar_op IS NOT NULL AND j.klaar_op>=?
+        """,
+        ((datetime.now(UTC) - timedelta(days=30)).isoformat(),),
     )
-    out: dict[str, float] = {}
-    for row in rows:
-        seconds = float(row["seconden"] or 0)
-        if seconds > 60 and row["bytes"]:
-            out[str(row["baan"])] = float(row["bytes"]) / seconds
-    return out
+    totals: dict[str, list[float]] = {}
+    for row in rows:  # som per baan in Python: julianday() bestaat niet in PostgreSQL
+        bucket = totals.setdefault(str(row["baan"]), [0.0, 0.0])
+        bucket[0] += float(row["grootte"] or 0)
+        bucket[1] += seconds_between(row["gestart_op"], row["klaar_op"])
+    return {lane: size / seconds for lane, (size, seconds) in totals.items()
+            if seconds > 60 and size}
 
 
 def throughput_24h(database: Database) -> dict[str, float]:
@@ -689,8 +690,9 @@ def statistics_report(database: Database) -> dict[str, Any]:
     daily = database.fetch_all(
         """
         SELECT dag,SUM(bytes_voor-bytes_na) AS bespaard_bytes,COUNT(*) AS jobs
-        FROM besparing WHERE dag >= date('now','-29 days') GROUP BY dag ORDER BY dag
-        """
+        FROM besparing WHERE dag >= ? GROUP BY dag ORDER BY dag
+        """,
+        ((datetime.now(UTC).date() - timedelta(days=29)).isoformat(),),
     )
     totals = database.fetch_one(
         """
@@ -701,8 +703,10 @@ def statistics_report(database: Database) -> dict[str, Any]:
     )
     # gemiddelde over de dagen waarop echt iets klaar kwam (niet /7 bij één dag historie)
     last_week = database.fetch_one(
-        "SELECT COALESCE(SUM(bytes_voor),0)*1.0/MAX(COUNT(DISTINCT dag),1) AS bytes_per_dag "
-        "FROM besparing WHERE dag >= date('now','-6 days')"
+        "SELECT COALESCE(SUM(bytes_voor),0)*1.0/CASE WHEN COUNT(DISTINCT dag)>1 "
+        "THEN COUNT(DISTINCT dag) ELSE 1 END AS bytes_per_dag "
+        "FROM besparing WHERE dag >= ?",
+        ((datetime.now(UTC).date() - timedelta(days=6)).isoformat(),),
     )
     # Per bestand één keer, en niet als een job voor dat bestand al klaar,
     # gecommit of (definitief) overgeslagen is: het besluit blijft dan op
@@ -1035,7 +1039,7 @@ def create_api_router() -> APIRouter:
             FROM library l JOIN profiel p ON p.id=l.profiel_id
             LEFT JOIN scan_run s ON s.id=(SELECT MAX(id) FROM scan_run WHERE library_id=l.id)
             LEFT JOIN scan_bijdrage b ON b.scan_id=s.id
-            GROUP BY l.id
+            GROUP BY l.id,p.id,s.id
             ORDER BY l.naam
             """
         )
@@ -2101,6 +2105,8 @@ def create_api_router() -> APIRouter:
         def write() -> None:
             # Eerst het mapslot (hooguit LOOP_LOCK_WAIT_S), dan pas cache, besluit en job: een
             # time-out (503) valt vóór de eerste schrijfactie, nooit halverwege.
+            # Ook het PG-schrijfslot hooguit LOOP_LOCK_WAIT_S (Busy wordt 503).
+            _lock_wait.set(LOOP_LOCK_WAIT_S)  # eigen context van to_thread
             with database.startup_lock(shared=True, timeout=LOOP_LOCK_WAIT_S):
                 if not hervat:
                     try:
@@ -2124,7 +2130,7 @@ def create_api_router() -> APIRouter:
                     UPDATE job SET status='wacht',fout=NULL,foutsoort=NULL,afbreken_gevraagd=0,
                                    percent=?,proces_pid=NULL,worker_id=NULL,klaar_op=NULL,
                                    cache_reservering=0,
-                                   zelfde_fout_pogingen=CASE WHEN ? THEN 0
+                                   zelfde_fout_pogingen=CASE WHEN ?=1 THEN 0
                                                         ELSE zelfde_fout_pogingen END
                     WHERE id=?
                     """,
@@ -2479,12 +2485,15 @@ def create_api_router() -> APIRouter:
             database.execute(
                 """
                 UPDATE instelling
-                SET cache_pauze_gb=MAX(cache_pauze_gb,?),
-                    cache_waarschuwing_gb=MAX(cache_waarschuwing_gb,?)
+                SET cache_pauze_gb=CASE WHEN cache_pauze_gb>? THEN cache_pauze_gb ELSE ? END,
+                    cache_waarschuwing_gb=CASE WHEN cache_waarschuwing_gb>? THEN
+                                          cache_waarschuwing_gb ELSE ? END
                 WHERE id=1
                 """,
                 (
                     candidate.system_disk_reserve_gb,
+                    candidate.system_disk_reserve_gb,
+                    candidate.system_disk_reserve_gb + 100,
                     candidate.system_disk_reserve_gb + 100,
                 ),
             )

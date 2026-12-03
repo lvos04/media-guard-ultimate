@@ -257,6 +257,32 @@ jobs:
           docker cp "$id:/opt/mediaguard-encode/app" "$OUDE_ENCODER/app"
           PYTHONPATH="$PWD:$PWD/tests" bash "$GITHUB_WORKSPACE/.forgejo/scripts/als-testgebruiker" python -m pytest -q -s -p no:cacheprovider tests/grenzen_1_2_2.py
 
+  # MG-140 S4: de encoderdomeinen uit services/encoder/tests/pg_domeinen.txt draaien op PostgreSQL 18
+  # (zelfde runtime en wegwerpcluster als de core-job op 3.14); de overige encodertests krijgen pg_open.
+  encoder-pg:
+    name: encoder op PostgreSQL 18 (domeinen uit pg_domeinen.txt)
+    if: github.event_name != 'schedule' && format('{0}', inputs.dagproeven) != 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: https://code.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Werkkopie voor deze job
+        run: bash .forgejo/scripts/werkkopie
+      - name: Encodertests op PostgreSQL
+        env:
+          PYTHON_REEKS: "3.14"
+          MG_CI_PG: "1"
+          # zelfde gereedschap als encoder-unit (ACL-proef bij eerste gebruik, mkvmerge)
+          MG_CI_EXTRA_PAKKETTEN: acl mkvtoolnix
+        run: |
+          bash .forgejo/scripts/kern-op-volume bash -se <<'PROEVEN'
+          python3 -m venv /werk/thuis/encoder-python
+          /werk/thuis/encoder-python/bin/pip install -q -e '../../services/encoder[test]' -e .
+          cd ../../services/encoder
+          MG_ENCODE_OP_PG=1 /werk/thuis/encoder-python/bin/python -m pytest -v -rfEs \
+            -o faulthandler_timeout=180 --durations=5 -p no:cacheprovider
+          PROEVEN
+
   encoder-image:
     name: encoder-image en FFmpeg-bewijs
     if: >

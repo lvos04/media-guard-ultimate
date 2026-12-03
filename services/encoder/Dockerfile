@@ -310,7 +310,8 @@ RUN --mount=type=secret,id=ca_bundle,required=false \
     set -eu; \
     if [ -f /run/secrets/ca_bundle ]; then export SSL_CERT_FILE=/run/secrets/ca_bundle PIP_CERT=/run/secrets/ca_bundle; fi; \
     /opt/venv/bin/pip install --no-cache-dir "pytest>=8.4,<10" "pytest-asyncio>=1.1,<2" \
-      "pytest-cov>=6,<8" "ruff>=0.12,<1" "mypy>=1.17,<2" "types-psutil>=7,<8"
+      "pytest-cov>=6,<8" "ruff>=0.12,<1" "mypy>=1.17,<2" "types-psutil>=7,<8" \
+      "psycopg>=3.2,<4" "psycopg-pool>=3.2,<4"
 COPY tests ./tests
 # test_smb_helper.py test het Ubuntu-hulpscript uit host/ (niet in het runtime-image).
 COPY host ./host

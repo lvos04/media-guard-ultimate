@@ -82,4 +82,4 @@ def unify_cpu_percent(database: Any, *, container_mode: bool) -> None:
     if container_mode:
         database.execute(
             "UPDATE instelling SET cpu_max_percent=av1_cpu_procent WHERE id=1 "
-            "AND av1_cpu_procent IS NOT NULL AND cpu_max_percent IS NOT av1_cpu_procent")
+            "AND av1_cpu_procent IS NOT NULL AND cpu_max_percent IS DISTINCT FROM av1_cpu_procent")

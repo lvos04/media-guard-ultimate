@@ -1,0 +1,14 @@
+# Encoderdomeinen waarvan de tests op PostgreSQL draaien (MG-140, ontwerp §7, ADR-0026).
+# Regel: "<domein>: <glob> [<glob> ...]" over de bestandsnamen in services/encoder/tests.
+# Met MG_ENCODE_OP_PG=1 draaien deze bestanden op PostgreSQL en krijgen de andere tests de marker
+# pg_open (overgeslagen, met een teller). S9 verwijdert dit bestand. Het aantal overgeslagen
+# tests mag nooit stijgen. Proeven van het SQLite-bestand zelf dragen de marker alleen_sqlite.
+# Bewust niet: test_db.py en test_schema_ingangen.py (SQLite-facade en app.db-schemapoorten;
+# de PG-tegenhanger is test_db_pg.py).
+facade: test_db_pg.py
+planner: test_planner.py test_herplannen.py test_e9_routes.py test_geplandestop.py test_rebalance.py
+uitvoerder: test_uitvoerder.py test_mg138_proefstuk_vmaf.py test_encodehervatting.py test_lookahead_137.py test_herstel.py test_verificatie.py test_commandos.py test_gpu_*.py test_r?_*.py test_kwaliteitsmeting.py test_vmaf_uitlijning.py test_robuustheid.py test_reviewfixes.py test_runtime_idle.py
+scanner: test_scanner.py test_scanscheduler.py test_bestandsfilter.py test_beslissen.py test_bronnen.py
+api: test_api.py test_mg138_opgevolgd.py test_baanknop_gateway.py test_logboek.py test_ai_controller.py test_integraties.py test_playback_hold.py test_systeem.py test_smb_helper.py
+onderhoud: test_onderhoud.py test_opslag.py
+mediaguard: test_mediaguard_*.py

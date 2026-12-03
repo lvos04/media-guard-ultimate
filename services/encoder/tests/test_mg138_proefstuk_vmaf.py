@@ -11,6 +11,7 @@ Oorzaken (lokaal gereproduceerd met de iGPU, zie RAPPORT-VMAF):
 from __future__ import annotations
 
 import asyncio
+import json
 import shutil
 import subprocess
 from pathlib import Path
@@ -75,9 +76,12 @@ async def test_gpu_proefstuk_decodeert_op_de_cpu(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     database, configured, _source, job_id = _case(tmp_path, "sdr-meertalig.mkv")
     _naar_gpu(database, job_id)
-    database.execute(
-        "UPDATE besluit SET payload=json_set(payload,'$.herstel_hdr_na',json('false')) "
-        "WHERE id=(SELECT besluit_id FROM job WHERE id=?)", (job_id,))
+    row = database.fetch_one(  # in Python: ook op PostgreSQL (geen json_set)
+        "SELECT b.id, b.payload FROM besluit b JOIN job j ON j.besluit_id=b.id WHERE j.id=?",
+        (job_id,))
+    payload = json.loads(row["payload"])
+    payload["herstel_hdr_na"] = False
+    database.execute("UPDATE besluit SET payload=? WHERE id=?", (json.dumps(payload), row["id"]))
     _mg_policy(database, job_id)
     seen: dict[str, list[str]] = {}
 
