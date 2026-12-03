@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 from datetime import UTC, datetime
@@ -100,13 +101,23 @@ class EventPage(BaseModel):
     next_cursor: str
 
 
+def _refresh_transaction(payload: str | None) -> int | None:
+    """``correlation_id`` als het een geheel JSON-getal is (vroeger json_type 'integer')."""
+    try:
+        value = json.loads(payload) if payload is not None else None
+    except (TypeError, ValueError):
+        return None  # zoals json_valid: ongeldige JSON telt niet
+    txn = value.get("correlation_id") if isinstance(value, dict) else None
+    return txn if isinstance(txn, int) and not isinstance(txn, bool) else None
+
+
 def _envelope(row: sqlite3.Row) -> EventEnvelope:
     identifier = source_id(row["id"], row["generation"], row["birth"])
     event_type, ernst = TOPICS.get(row["topic"], ("media.event.recorded", "info"))
     timestamp = datetime.fromisoformat(row["ts"])
     if timestamp.tzinfo is None:
         timestamp = timestamp.replace(tzinfo=UTC)  # oude timestamps zonder offset waren UTC
-    txn = row["refresh_transaction"]
+    txn = _refresh_transaction(row["refresh_payload"])
     return EventEnvelope(
         event_id=uuid5(NAMESPACE_URL, f"mediaguard:{identifier}"),
         source_event_id=identifier,

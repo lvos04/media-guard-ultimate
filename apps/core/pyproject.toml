@@ -43,7 +43,10 @@ packages = ["mediaguard"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
-markers = ["pg_open: domein nog niet omgezet naar PostgreSQL (tests/pg_domeinen.txt)"]
+markers = [
+    "pg_open: domein nog niet omgezet naar PostgreSQL (tests/pg_domeinen.txt)",
+    "sqlite_motor(reden): proef van het SQLite-pad binnen een omgezet domein; draait op SQLite",
+]
 
 [tool.ruff]
 line-length = 100

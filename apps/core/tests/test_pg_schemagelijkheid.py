@@ -87,6 +87,8 @@ def sqlite_schema(schema: str) -> sqlite3.Connection:
         folder = ENCODE_SQLITE
     for path in sorted(folder.glob("*.sql")):
         conn.executescript(path.read_text(encoding="utf-8"))
+    if schema == "core":  # zoals freeze_existing na 157 bij een verse installatie (MG-140 S3b)
+        conn.execute("INSERT INTO connector_evidence_origin(schema_version) VALUES ('')")
     return conn
 
 

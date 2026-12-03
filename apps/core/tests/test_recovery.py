@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import errno
 import os
+from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
@@ -250,8 +251,8 @@ async def test_lock_import_emergency_and_corrupt_staged(env, ctx):
                   "import:sonarr")
     ctx.db.execute(
         "INSERT INTO release_provenance(instance_id,event_type,download_id,episode_ids_json,"
-        "idempotency_key,received_at) VALUES ('sonarr-series','Grab','D9','[345]','g',"
-        "datetime('now'))")
+        "idempotency_key,received_at) VALUES ('sonarr-series','Grab','D9','[345]','g',?)",
+        (datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S"),))  # zoals datetime('now')
     txn = await executor.run_transaction(ctx, env.txn())
     assert txn["state"] == "aborted" and "download" in txn["error"]
     ctx.db.execute("DELETE FROM release_provenance")

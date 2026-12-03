@@ -110,8 +110,15 @@ def _batched_delete(ctx: AppContext, table: str, where: str, params: tuple[Any, 
 
 
 def _exists(ctx: AppContext, table: str) -> bool:
+    if ctx.db.DIALECT == "postgres":  # MG-140 S3b: outbox-retentie ook op PostgreSQL
+        return ctx.db.fetch_one("SELECT to_regclass(?) AS t", (table,))["t"] is not None
     return ctx.db.fetch_one("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
                             (table,)) is not None
+
+
+def _rowid(ctx: AppContext, pg_key: str) -> str:
+    """Batchsleutel zonder ``id``: SQLite ``rowid``, PostgreSQL de primaire sleutel."""
+    return pg_key if ctx.db.DIALECT == "postgres" else "rowid"
 
 
 def prune(ctx: AppContext) -> dict[str, int]:
@@ -133,12 +140,13 @@ def prune(ctx: AppContext) -> dict[str, int]:
         (_ago(max(FAILED_JOBS_DAYS, _days(ctx, "jobs"))),), key="id", batch=JOB_BATCH_ROWS)
     out["events"] = _batched_delete(ctx, "outbox_events", "ts<?",
                                     (_ago(_days(ctx, "events")),), key="id")
-    out["hook_decisions"] = _batched_delete(ctx, "hook_decisions", "ts<?",
-                                            (_ago(_days(ctx, "hooks")),))
+    out["hook_decisions"] = _batched_delete(ctx, "hook_decisions", "ts<?",  # id = rowid
+                                            (_ago(_days(ctx, "hooks")),), key="id")
     out["notifications"] = _batched_delete(
         ctx, "notifications", "read=1 AND ts<?", (_ago(_days(ctx, "notifications")),),
         key="id")
-    out["sessions"] = _batched_delete(ctx, "sessions", "expires_at<?", (now,))
+    out["sessions"] = _batched_delete(ctx, "sessions", "expires_at<?", (now,),
+                                      key=_rowid(ctx, "token_hash"))
     with ctx.db.transaction() as conn:
         out["library_sync_runs"] = conn.execute(
             "DELETE FROM library_sync_runs WHERE id NOT IN (SELECT id FROM library_sync_runs r "
@@ -192,8 +200,8 @@ def prune(ctx: AppContext) -> dict[str, int]:
             continue
         try:
             out[name] = _batched_delete(ctx, table, where, params,
-                                        key="rowid" if table == "encoding_autopilot_skips"
-                                        else "id")
+                                        key=_rowid(ctx, "path")
+                                        if table == "encoding_autopilot_skips" else "id")
         except Exception:  # noqa: BLE001 - één tabel mag de rest niet tegenhouden
             LOGGER.exception("opruimen van %s mislukt", table)
             out[name] = -1

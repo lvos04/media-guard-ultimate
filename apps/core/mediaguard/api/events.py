@@ -18,6 +18,7 @@ from mediaguard.connector.errors import (
     temporary_database_error,
 )
 from mediaguard.context import AppContext, get_app_context
+from mediaguard.db import Error as DbError
 from mediaguard.db import loads
 from mediaguard.event_cursor import (
     MAX_SQLITE_ID,
@@ -71,7 +72,7 @@ async def stream(request: Request, _: Principal = Depends(require_viewer),
                 through = MAX_SQLITE_ID
                 yield _reset()
                 continue
-            except sqlite3.OperationalError as exc:
+            except (sqlite3.OperationalError, DbError) as exc:
                 if not temporary_database_error(exc):
                     raise
                 yield ": keepalive\n\n"

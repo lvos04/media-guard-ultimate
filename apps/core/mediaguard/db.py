@@ -679,6 +679,10 @@ class Integrity(Error):
     """Schending van een sleutel- of andere beperking."""
 
 
+#: Databasefouten van beide motoren, voor ``except`` buiten de facade (MG-140 S3b).
+ERRORS: tuple[type[Exception], ...] = (sqlite3.Error, Error)
+
+
 def _map_error(exc: Exception) -> Error:
     from psycopg import IntegrityError, errors
 
@@ -1322,6 +1326,8 @@ class PgDatabase:
                 with self._write_transaction() as conn:
                     if file.stem in schema.pg_applied_versions(conn):
                         continue
+                    if file.stem == "200_basis":  # cursor_key 'core/outbox.key', als SQLite 156
+                        event_keys.ensure_key(event_keys.key_path(folder))
                     conn.execute_script(file.read_text(encoding="utf-8"))
                     conn.execute(f"CREATE TABLE IF NOT EXISTS {schema.PG_SCHEMA}.schema_migrations("
                                  "version text PRIMARY KEY, applied_at text NOT NULL)")

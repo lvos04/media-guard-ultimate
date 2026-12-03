@@ -27,6 +27,7 @@ from mediaguard.config import Settings, load_settings
 from mediaguard.context import AppContext
 from mediaguard.correlation import CorrelationId
 from mediaguard.db import Database
+from mediaguard.db import Error as DbError
 from mediaguard.events import EventBus
 from mediaguard.jobs import JobRunner
 from mediaguard.secrets_store import SecretStore, install_log_redaction, redact
@@ -254,7 +255,7 @@ class SchemaRecovery:
                     return
             else:
                 recovery = await run_in_threadpool(self.database.check_schema)
-        except sqlite3.OperationalError as exc:
+        except (sqlite3.OperationalError, DbError) as exc:
             from mediaguard.connector.errors import database_failure
 
             response = database_failure(scope["path"], exc)

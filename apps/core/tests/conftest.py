@@ -153,6 +153,12 @@ def domein_op_postgres(request: pytest.FixtureRequest,
     if PG_POORT_ACTIEF or not _domeintest_op_pg(request.node):
         yield
         return
+    if (marker := request.node.get_closest_marker("sqlite_motor")) is not None:
+        # MG-140 S3b: deze proef toetst het SQLite-pad dat tot S5/S9 in productie draait
+        # (SQLite-migraties, releasefixture, back-up tot S7a). Hij draait, niet overgeslagen.
+        assert marker.args and marker.args[0], "sqlite_motor vraagt een reden"
+        yield
+        return
     if not _pg_mogelijk():
         if os.environ.get("MG_PG_VERPLICHT") == "1":
             pytest.fail("PostgreSQL verplicht (MG_PG_VERPLICHT=1) voor een omgezet domein")

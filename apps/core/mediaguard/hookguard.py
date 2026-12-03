@@ -13,9 +13,12 @@ Oplossing zonder de C#-forks opnieuw te bouwen: de forks praten met deze kleine 
 - Antwoordt core niet op tijd, met een 5xx-fout, of op een pre-grab met een andere fout
   (de fork ziet die als 'onbereikbaar' en staat de grab toe), dan kijkt de wachter naar de
   vastgelegde noodstop (``noodstop.json`` naast de database, door core bijgehouden; anders
-  de database zelf, alleen-lezen). Staat de noodstop aan, dan weigert hij de grab zelf
-  (``EMERGENCY_STOP``). Staat hij uit, dan antwoordt hij 503 en past de fork zijn eigen fail
-  policy toe: normale downloads gaan dus gewoon door, net als zonder wachter.
+  de database zelf, alleen-lezen). Vanaf 1.4.0 (``MG_HOOKGUARD_PG_DSN``) is dat PostgreSQL
+  met de rol ``mg_hookguard`` (alleen ``SELECT``): één korte verbinding per controle, en elke
+  fout (PostgreSQL weg, traag, schema onbekend) telt als noodstop aan. Staat de noodstop aan,
+  dan weigert hij de grab zelf (``EMERGENCY_STOP``). Staat hij uit, dan antwoordt hij 503 en
+  past de fork zijn eigen fail policy toe: normale downloads gaan dus gewoon door, net als
+  zonder wachter.
 - Een pre-import van een **upgrade** (``is_upgrade``: er staat al een bestand) geldt net zo:
   tijdens de noodstop stelt de wachter hem uit (``defer``), zoals core zelf doet. Het huidige
   bestand blijft dan staan. Een gewone import zonder bestaand bestand houdt de 503.
@@ -58,6 +61,9 @@ REJECT = {"decision": "reject", "reason_code": "EMERGENCY_STOP",
           "message": "Noodstop actief: geen nieuwe downloads (MediaGuard herstart, de noodstop "
                      "blijft gelden)",
           "score_adjustment": 0}
+#: PostgreSQL (ontwerp MG-140 §2.6): één losse verbinding per controle, nooit lang wachten.
+PG_CONNECT_TIMEOUT_S = 1
+PG_STATEMENT_TIMEOUT_MS = 500
 DEFER_UPGRADE = {"decision": "defer", "reason_code": "EMERGENCY_STOP",
                  "message": "Noodstop actief: upgrade wacht, het huidige bestand blijft staan"}
 
@@ -71,6 +77,8 @@ def write_flag(ctx: AppContext) -> bool:
     """Noodstopstatus naar ``noodstop.json`` (atomair). Nooit fataal."""
     # De minuuttaak en beide API-processen mogen geen oudere vlag terugschrijven.
     # Herlees na BEGIN IMMEDIATE; de toestandsovergang is vóór deze aanroep gecommit.
+    from mediaguard.db import ERRORS
+
     try:
         with ctx.db.transaction():
             state = ctx.state_get("emergency_stop", {"active": False}) or {}
@@ -86,7 +94,7 @@ def write_flag(ctx: AppContext) -> bool:
                     tmp.unlink()
                 return False
             return True
-    except sqlite3.Error:
+    except ERRORS:
         logging.getLogger(__name__).warning(
             "Noodstopvlag niet ververst door een databasefout; "
             "de volgende verversing probeert opnieuw")
@@ -170,17 +178,55 @@ def _db_active(db: Path | None) -> bool:
     return isinstance(data, dict) and bool(data.get("active"))
 
 
-def emergency_active(flag: Path | None, db: Path | None) -> bool:
+def _pg_active(dsn: str) -> bool:
+    """Noodstop volgens PostgreSQL, alleen-lezen. Elke fout geeft 'aan': de fork mag niets
+    starten zolang de toestand onzeker is (ook als PostgreSQL weg is)."""
+    try:
+        import psycopg
+        from psycopg.conninfo import make_conninfo
+
+        from mediaguard import schema
+        from mediaguard.maintenance.preupdate import _encoder_versions, encoder_migrations
+
+        conninfo = make_conninfo(
+            dsn, connect_timeout=PG_CONNECT_TIMEOUT_S, application_name="mediaguard-hookguard",
+            options=f"-c statement_timeout={PG_STATEMENT_TIMEOUT_MS} "
+                    "-c default_transaction_read_only=on")
+        with psycopg.connect(conninfo, autocommit=True) as conn:
+            core = {r[0] for r in conn.execute("SELECT version FROM core.schema_migrations")}
+            if core - schema.pg_known_versions():
+                return True
+            if conn.execute("SELECT to_regclass('encode.schema_versie')").fetchone()[0]:
+                known = _encoder_versions(encoder_migrations(os.environ)) | {
+                    int(f.name[:3]) for f in (Path(schema.__file__).parent / "migrations_pg"
+                                              / "encode").glob("[0-9][0-9][0-9]_*.sql")}
+                if {int(r[0]) for r in conn.execute("SELECT versie FROM encode.schema_versie")
+                        } - known:
+                    return True
+            row = conn.execute("SELECT value_json FROM core.system_state "
+                               "WHERE key='emergency_stop'").fetchone()
+        data = json.loads(row[0]) if row is not None else None
+    except Exception:  # noqa: BLE001 - PostgreSQL weg of onleesbaar: noodstop geldt
+        logging.getLogger(__name__).warning(
+            "hookwacht: noodstop niet te lezen uit PostgreSQL; de noodstop geldt", exc_info=True)
+        return True
+    return isinstance(data, dict) and bool(data.get("active"))
+
+
+def emergency_active(flag: Path | None, db: Path | None, pg_dsn: str | None = None) -> bool:
     """Noodstop volgens het bestand van core óf de database (alleen-lezen). Bij twijfel
-    (één van beide zegt 'aan') geldt de noodstop: alleen zolang core zelf niet antwoordt."""
-    return _flag_active(flag) or _db_active(db)
+    (één van beide zegt 'aan') geldt de noodstop: alleen zolang core zelf niet antwoordt.
+    Met ``pg_dsn`` is PostgreSQL de database (1.4.0) en blijft het SQLite-bestand buiten
+    beschouwing."""
+    return _flag_active(flag) or (_pg_active(pg_dsn) if pg_dsn else _db_active(db))
 
 
 class Guard:
     def __init__(self, core_host: str, core_port: int, *, timeout: float,
-                 flag: Path | None, db: Path | None, schema_recovery: bool = False) -> None:
+                 flag: Path | None, db: Path | None, schema_recovery: bool = False,
+                 pg_dsn: str | None = None) -> None:
         self.core_host, self.core_port = core_host, core_port
-        self.timeout, self.flag, self.db = timeout, flag, db
+        self.timeout, self.flag, self.db, self.pg_dsn = timeout, flag, db, pg_dsn
         self.schema_recovery = schema_recovery
 
     def forward(self, method: str, path: str, headers: dict[str, str],
@@ -240,7 +286,7 @@ class Guard:
 
     def holds(self, path: str, body: bytes = b"") -> bool:
         return self.guarded(path, body) and (
-            self.schema_recovery or emergency_active(self.flag, self.db)
+            self.schema_recovery or emergency_active(self.flag, self.db, self.pg_dsn)
         )
 
     def fallback(self, path: str, body: bytes = b"") -> tuple[int, bytes]:
@@ -318,7 +364,8 @@ def serve(env: dict[str, str] | None = None) -> ThreadingHTTPServer:
     from mediaguard.schema import AIO_RECOVERY_ENV
 
     guard = Guard(host or "127.0.0.1", int(core_port or 38100), timeout=timeout_ms / 1000,
-                  flag=flag, db=db, schema_recovery=bool(env.get(AIO_RECOVERY_ENV)))
+                  flag=flag, db=db, schema_recovery=bool(env.get(AIO_RECOVERY_ENV)),
+                  pg_dsn=env.get("MG_HOOKGUARD_PG_DSN") or None)
     server = ThreadingHTTPServer((env.get("MG_HOOKGUARD_BIND", "127.0.0.1"), port),
                                  _handler(guard))
     server.daemon_threads = True

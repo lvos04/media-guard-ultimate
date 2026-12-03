@@ -179,8 +179,8 @@ RELATED_AUDIT = """
           AND id <= :cutoff
         UNION ALL
         SELECT id, ts FROM connector_audit_evidence WHERE job_target=:target AND id <= :cutoff
-    ) WHERE julianday(ts) >= julianday(:created)
-    ORDER BY julianday(ts) DESC, id DESC LIMIT 1
+    ) AS related WHERE mg_utc_measurement(ts) >= mg_utc_measurement(:created)
+    ORDER BY mg_utc_measurement(ts) DESC, id DESC LIMIT 1
 """
 
 

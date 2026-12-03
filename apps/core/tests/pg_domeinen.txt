@@ -11,3 +11,9 @@ wanted: test_backfill.py test_wanted_diagnosis.py
 routing: test_anime_routing.py
 policy: test_policy.py
 loop: test_looplag_pg.py
+recovery: test_recovery.py test_bestandswerk_pg.py
+connector: test_connector_verzoekherstel.py test_evidence_contract.py
+events: test_connector_events.py test_event_herstel.py test_event_leesposities.py test_correlatie.py
+auth: test_api_keys.py test_security_2fa.py test_user_preferences.py test_beveiliging.py
+api: test_hub_url_setting.py
+noodstop: test_emergency_stop_wedloop.py test_backuplijst_hooks.py test_hookguard_pg.py

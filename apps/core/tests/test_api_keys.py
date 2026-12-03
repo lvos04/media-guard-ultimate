@@ -251,6 +251,7 @@ def _routes_script():  # type: ignore[no-untyped-def]
     return mod
 
 
+@pytest.mark.sqlite_motor("SQLite-migratie 005 (PG: 200_basis)")
 def test_migratie_005_voegt_alleen_de_kolom_scopes_toe(ctx):  # type: ignore[no-untyped-def]
     sql = (ROOT / "apps/core/mediaguard/migrations/005_api_key_scopes.sql").read_text("utf-8")
     body = "\n".join(line.split("--", 1)[0] for line in sql.splitlines())
@@ -428,6 +429,7 @@ def test_lege_rechtenlijst_is_null_en_een_gewone_kijker(client, machine, ctx):  
     assert op["scopes"] is None
 
 
+@pytest.mark.sqlite_motor("SQLite-migratie 005 (PG: 200_basis)")
 def test_bestaande_sleutels_werken_na_migratie_005_precies_als_ervoor(  # type: ignore[no-untyped-def]
         tmp_path, monkeypatch, fake_search):
     """(d) Een database van vóór 005 met sleutels zoals 1.2.2 ze maakte (MSO-operator, kijker,
