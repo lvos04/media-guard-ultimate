@@ -497,6 +497,11 @@ def rejected_job_ids(database: Database, limit: int = 5000) -> list[int]:
     return [int(row["id"]) for row in rows]
 
 
+def is_quality_rejected(database: Database, job_id: int) -> bool:
+    return database.fetch_one(
+        f"SELECT 1 FROM job j WHERE j.id=? AND {REJECTED_SQL}", (job_id,)) is not None
+
+
 def replan(
     database: Database,
     settings: Settings,

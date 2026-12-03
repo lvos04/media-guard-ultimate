@@ -28,3 +28,11 @@ def sql_in(statuses: tuple[str, ...]) -> str:
 
 ACTIVE_SQL = sql_in(ACTIVE_STATUSES)
 DONE_SQL = sql_in(DONE_STATUSES)
+
+
+# Een mislukte (of geweigerde) job is opgevolgd als een latere job voor hetzelfde bestand klaar of
+# gecommit is: de fout is dan opgelost en hoort niet meer onder "Mislukt" (alias ``j`` verplicht).
+OPGEVOLGD_SQL = (
+    "EXISTS (SELECT 1 FROM job k WHERE k.bestand_id=j.bestand_id AND k.id>j.id "
+    f"AND k.status IN {DONE_SQL})"
+)
