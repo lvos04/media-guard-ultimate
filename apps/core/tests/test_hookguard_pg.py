@@ -6,8 +6,11 @@ Ontwerp §2.4/§2.6: alleen ``SELECT`` op ``core.system_state``, ``core.schema_m
 
 from __future__ import annotations
 
+import http.client
 import json
 import socket
+import threading
+import time
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
@@ -153,3 +156,61 @@ def test_serve_leest_de_pg_verbinding_uit_de_omgeving(hookguard_dsn: str) -> Non
         assert guard.pg_dsn == hookguard_dsn
     finally:
         server.server_close()
+
+
+def test_pg_fout_logt_geen_wachtwoord_en_hooguit_eens_per_minuut(
+        monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    monkeypatch.setattr(hookguard, "_pg_warned_at", [-hookguard.PG_WARN_INTERVAL_S])
+    misvormd = "postgresql://mg_hookguard:GEHEIMWW@[::bad/mediaguard"
+    with caplog.at_level("DEBUG"):
+        assert hookguard.emergency_active(None, None, misvormd)
+        assert hookguard.emergency_active(None, None, misvormd)
+    assert "GEHEIMWW" not in caplog.text
+    assert not any(r.exc_info for r in caplog.records)
+    assert [r.levelname for r in caplog.records if r.name == hookguard.__name__] == ["WARNING"]
+
+
+@pytest.fixture
+def hangende_pg(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
+    """Een PostgreSQL-socket die verbindingen aanneemt en dan zwijgt (zoals ``docker pause``)."""
+    map_ = tmp_path_factory.mktemp("h")  # kort pad: unix-sockets hebben een lengtegrens
+    sock = socket.socket(socket.AF_UNIX)
+    sock.bind(str(map_ / ".s.PGSQL.5432"))
+    sock.listen(16)
+    try:
+        yield f"host={map_} user=mg_hookguard dbname=mediaguard"
+    finally:
+        sock.close()
+
+
+def test_hangende_pg_blokkeert_binnen_het_budget(hangende_pg: str) -> None:
+    start = time.monotonic()
+    assert hookguard.emergency_active(None, None, hangende_pg)
+    assert time.monotonic() - start < hookguard.PG_BUDGET_S + 0.15
+
+
+def test_hangende_core_en_pg_geeft_de_fork_op_tijd_een_reject(hangende_pg: str) -> None:
+    """Eind-tot-eind zoals AIO het instelt: de wachter wacht forktijd - 500 ms op core en
+    beslist daarna binnen de marge; de fork krijgt een reject, nooit een time-out."""
+    fork_timeout_ms = 1500
+    core = socket.socket()  # neemt verbindingen aan, antwoordt nooit
+    core.bind(("127.0.0.1", 0))
+    core.listen(16)
+    server = hookguard.serve({
+        "MG_HOOKGUARD_PORT": "0", "MG_HOOKGUARD_PG_DSN": hangende_pg,
+        "MG_HOOKGUARD_CORE": f"127.0.0.1:{core.getsockname()[1]}",
+        "MG_HOOKGUARD_TIMEOUT_MS": str(fork_timeout_ms - 500)})
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        for _ in range(2):  # ook de eerste aanvraag past in het budget
+            fork = http.client.HTTPConnection("127.0.0.1", server.server_address[1],
+                                              timeout=fork_timeout_ms / 1000)
+            fork.request("POST", PRE_GRAB, body=b"{}",
+                         headers={"Content-Type": "application/json"})
+            antwoord = fork.getresponse()
+            assert (antwoord.status, antwoord.read()) == (200, json.dumps(REJECT).encode())
+            fork.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        core.close()

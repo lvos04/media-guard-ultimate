@@ -101,11 +101,15 @@ class EventPage(BaseModel):
     next_cursor: str
 
 
+def _reject(constant: str) -> None:
+    raise ValueError(constant)
+
+
 def _refresh_transaction(payload: str | None) -> int | None:
     """``correlation_id`` als het een geheel JSON-getal is (vroeger json_type 'integer')."""
-    try:
-        value = json.loads(payload) if payload is not None else None
-    except (TypeError, ValueError):
+    try:  # NaN/Infinity en te diep genest zijn voor json_valid ongeldig
+        value = json.loads(payload, parse_constant=_reject) if payload is not None else None
+    except (TypeError, ValueError, RecursionError):
         return None  # zoals json_valid: ongeldige JSON telt niet
     txn = value.get("correlation_id") if isinstance(value, dict) else None
     return txn if isinstance(txn, int) and not isinstance(txn, bool) else None

@@ -41,6 +41,7 @@ import logging
 import os
 import sqlite3
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -64,6 +65,11 @@ REJECT = {"decision": "reject", "reason_code": "EMERGENCY_STOP",
 #: PostgreSQL (ontwerp MG-140 §2.6): één losse verbinding per controle, nooit lang wachten.
 PG_CONNECT_TIMEOUT_S = 1
 PG_STATEMENT_TIMEOUT_MS = 500
+#: Totaal voor de hele PG-controle, ruim binnen de marge van 500 ms tot de fork afhaakt: een
+#: hangende PostgreSQL mag nooit tot een time-out bij de fork (fail-open) leiden.
+PG_BUDGET_S = 0.3
+PG_WARN_INTERVAL_S = 60.0
+_pg_warned_at = [-PG_WARN_INTERVAL_S]
 DEFER_UPGRADE = {"decision": "defer", "reason_code": "EMERGENCY_STOP",
                  "message": "Noodstop actief: upgrade wacht, het huidige bestand blijft staan"}
 
@@ -178,7 +184,30 @@ def _db_active(db: Path | None) -> bool:
     return isinstance(data, dict) and bool(data.get("active"))
 
 
+def _pg_warn(reason: str) -> None:
+    """Hooguit één waarschuwing per minuut, zonder DSN of foutdetails (die kunnen een
+    wachtwoord bevatten)."""
+    now = time.monotonic()
+    if now - _pg_warned_at[0] >= PG_WARN_INTERVAL_S:
+        _pg_warned_at[0] = now
+        logging.getLogger(__name__).warning(
+            "hookwacht: noodstop niet te lezen uit PostgreSQL (%s); de noodstop geldt", reason)
+
+
 def _pg_active(dsn: str) -> bool:
+    """Noodstop volgens PostgreSQL binnen :data:`PG_BUDGET_S`. Te laat of een fout: 'aan'."""
+    result: list[bool] = []
+    worker = threading.Thread(target=lambda: result.append(_pg_read(dsn)), daemon=True,
+                              name="hookwacht-pg")
+    worker.start()
+    worker.join(PG_BUDGET_S)
+    if not result:  # de draad loopt vanzelf af via connect_timeout/statement_timeout
+        _pg_warn("tijdbudget verstreken")
+        return True
+    return result[0]
+
+
+def _pg_read(dsn: str) -> bool:
     """Noodstop volgens PostgreSQL, alleen-lezen. Elke fout geeft 'aan': de fork mag niets
     starten zolang de toestand onzeker is (ook als PostgreSQL weg is)."""
     try:
@@ -206,9 +235,8 @@ def _pg_active(dsn: str) -> bool:
             row = conn.execute("SELECT value_json FROM core.system_state "
                                "WHERE key='emergency_stop'").fetchone()
         data = json.loads(row[0]) if row is not None else None
-    except Exception:  # noqa: BLE001 - PostgreSQL weg of onleesbaar: noodstop geldt
-        logging.getLogger(__name__).warning(
-            "hookwacht: noodstop niet te lezen uit PostgreSQL; de noodstop geldt", exc_info=True)
+    except Exception as exc:  # noqa: BLE001 - PostgreSQL weg of onleesbaar: noodstop geldt
+        _pg_warn(type(exc).__name__)
         return True
     return isinstance(data, dict) and bool(data.get("active"))
 
@@ -363,6 +391,10 @@ def serve(env: dict[str, str] | None = None) -> ThreadingHTTPServer:
     db = Path(env["MG_HOOKGUARD_DB"]) if env.get("MG_HOOKGUARD_DB") else None
     from mediaguard.schema import AIO_RECOVERY_ENV
 
+    if env.get("MG_HOOKGUARD_PG_DSN"):  # vooraf laden: de eerste controle past in het budget
+        import psycopg  # noqa: F401
+
+        from mediaguard.maintenance import preupdate  # noqa: F401
     guard = Guard(host or "127.0.0.1", int(core_port or 38100), timeout=timeout_ms / 1000,
                   flag=flag, db=db, schema_recovery=bool(env.get(AIO_RECOVERY_ENV)),
                   pg_dsn=env.get("MG_HOOKGUARD_PG_DSN") or None)
