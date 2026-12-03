@@ -343,7 +343,7 @@ def _check_state(ctx: AppContext) -> dict[str, Any]:
             pass  # geen of onleesbaar bestand: de back-ups krijgen opnieuw een hersteltest
         state = ctx.services.setdefault(_CHECKS, {
             "lock": lock, "cond": threading.Condition(lock), "done": done, "todo": {},
-            "busy": False, "folder": _backup_dir(ctx)})
+            "running": None, "busy": False, "folder": _backup_dir(ctx)})
     return state
 
 
@@ -376,7 +376,8 @@ def _checked(ctx: AppContext, key: str, stamp: tuple, check: Any, *,
         hit = state["done"].get(key)
         if hit is not None and hit[0] == stamp:
             return hit[1]
-        state["todo"][key] = (stamp, check)
+        if state["running"] != (key, stamp):  # loopt al: niet nog eens achteraan zetten
+            state["todo"][key] = (stamp, check)
         if not state["busy"]:
             state["busy"] = True
             threading.Thread(target=_run_checks, args=(state,), name="backup-hersteltest",
@@ -410,6 +411,7 @@ def _run_checks(state: dict[str, Any]) -> None:
                 state["cond"].notify_all()
                 return
             key, (stamp, check) = state["todo"].popitem()
+            state["running"] = (key, stamp)
         try:
             ok = bool(check())
         except Exception:  # noqa: BLE001 - een mislukte controle is 'niet bevestigd'
@@ -417,6 +419,7 @@ def _run_checks(state: dict[str, Any]) -> None:
             ok = False
         with state["lock"]:
             state["done"][key] = (stamp, ok)
+            state["running"] = None
             _save_checks(state)
             state["cond"].notify_all()
 

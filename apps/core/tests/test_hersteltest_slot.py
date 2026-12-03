@@ -161,3 +161,28 @@ async def test_overdracht_met_vastgehouden_slot_houdt_de_loop_vrij(ctx):
     with closing(sqlite3.connect(ctx.db.path)) as db:
         assert db.execute("SELECT COUNT(*) FROM mediaserver_pending WHERE transaction_id=?",
                           (txn,)).fetchone()[0] == 1
+
+
+def test_lopende_hersteltest_wordt_niet_nog_eens_achteraan_gezet(client, ctx, monkeypatch):
+    """CI-run 327: een lijst die opent terwijl de test van een back-up loopt (niet meer in de
+    wachtrij, nog geen uitkomst) zette dezelfde back-up opnieuw in de wachtrij."""
+    naam = client.post("/api/v1/backups").json()["file"]
+    poort, bezig, aanroepen = threading.Event(), threading.Event(), []
+    echte = maint.verified
+
+    def traag(pad, row=None):
+        aanroepen.append(pad.name)
+        bezig.set()
+        poort.wait(30)
+        return echte(pad, row)
+
+    monkeypatch.setattr(maint, "verified", traag)
+    client.get("/api/v1/backups")
+    assert bezig.wait(30)
+    for _ in range(3):  # de test loopt: geen tweede aanvraag
+        rij = next(r for r in client.get("/api/v1/backups").json() if r["name"] == naam)
+        assert rij["verification"] == "bezig"
+    poort.set()
+    assert _wacht_op(client, naam)["verification"] == "ok"
+    time.sleep(0.3)
+    assert aanroepen == [naam]

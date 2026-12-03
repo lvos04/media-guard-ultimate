@@ -15,7 +15,7 @@ from test_planner import _planner_case
 
 from app import db as db_module
 from app.integraties import IntegrationMonitor
-from app.planner import Planner
+from app.planner import LANE_BLOCK_REASON, Planner
 
 
 async def _loop_vrij(seconden: float) -> float:
@@ -28,7 +28,10 @@ async def _loop_vrij(seconden: float) -> float:
 
 
 @pytest.mark.asyncio
-async def test_planner_en_bewaking_wachten_netjes_op_een_bezet_mapslot(tmp_path, caplog):
+async def test_planner_en_bewaking_wachten_netjes_op_een_bezet_mapslot(tmp_path, caplog,
+                                                                       monkeypatch):
+    for baan in list(LANE_BLOCK_REASON):  # de wachtreden van deze planner niet laten lekken
+        monkeypatch.setitem(LANE_BLOCK_REASON, baan, LANE_BLOCK_REASON[baan])
     getattr(db_module, "_waiting_for_folder", set()).clear()  # zonder herstel: bestaat niet
     caplog.set_level(logging.INFO)
     database, configured, _jobs = _planner_case(tmp_path)

@@ -9398,6 +9398,51 @@
         ]
       }
     },
+    "/api/v1/backups/{name}/hersteltest": {
+      "post": {
+        "description": "Nieuwe hersteltest op verzoek; de lijst toont tot dan 'bezig'.",
+        "operationId": "retest_backup_api_v1_backups__name__hersteltest_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "title": "Name",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Retest Backup Api V1 Backups  Name  Hersteltest Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Retest Backup",
+        "tags": [
+          "maintenance"
+        ]
+      }
+    },
     "/api/v1/backups/{name}/restore": {
       "post": {
         "description": "Herstelt de core-DB. Maakt eerst een veiligheidsback-up van de huidige staat.\nGeheimen blijven geldig zolang secret.key niet verandert.",
