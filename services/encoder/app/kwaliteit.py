@@ -124,11 +124,18 @@ PAIRING = "ts_sync_mode=nearest"
 
 async def video_timing(path: Path) -> tuple[float, float | None]:
     """(begin van het beeldspoor ten opzichte van de bestandsstart, beeldsnelheid).
-    (0.0, None) als ffprobe het niet kan zeggen; dan blijft de oude uitlijning."""
+    (0.0, None) als ffprobe het niet kan zeggen; dan blijft de oude uitlijning.
+
+    Het begin komt uit de eerste beeldpakketten zelf (laagste pts, ook bij B-beelden), niet
+    uit ``stream.start_time``: begint het beeld laat (MG-138: 1,5 s na de audio) en zijn de
+    AV1-pakketten groot, dan ziet ffprobe het beeld niet in zijn proefvenster en vult het de
+    bestandsstart in. De meting zocht dan 1,5 s naast het resultaat (VMAF 5 bij een goede
+    encode)."""
     try:
         process = await asyncio.create_subprocess_exec(
-            "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
-            "stream=start_time,r_frame_rate:format=start_time", "-of", "json", str(path),
+            "ffprobe", "-v", "error", "-select_streams", "v:0", "-read_intervals", "%+#32",
+            "-show_entries", "packet=pts_time:stream=r_frame_rate:format=start_time",
+            "-of", "json", str(path),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
     except OSError:
         return 0.0, None
@@ -136,7 +143,9 @@ async def video_timing(path: Path) -> tuple[float, float | None]:
         output, _ = await asyncio.wait_for(process.communicate(), timeout=60)
         data = json.loads(output or b"{}")
         stream = data["streams"][0]
-        offset = float(stream["start_time"]) - float(data["format"]["start_time"])
+        first = min(float(p["pts_time"]) for p in data["packets"]
+                    if p.get("pts_time") not in (None, "N/A"))
+        offset = first - float(data["format"]["start_time"])
     except TimeoutError:
         with suppress(ProcessLookupError):
             process.kill()

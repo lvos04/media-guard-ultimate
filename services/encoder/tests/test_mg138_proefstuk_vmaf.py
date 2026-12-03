@@ -45,6 +45,25 @@ def test_mp4_bron_tegen_mkv_resultaat_blijft_beeld_naast_beeld(tmp_path: Path) -
     assert "ts_sync_mode=nearest" in kwaliteit.PAIRING
 
 
+@needs_ffmpeg
+def test_laat_beeldspoor_achter_veel_audio_in_het_bestand(tmp_path: Path) -> None:
+    """Resultaat met beeld vanaf 0,5 s waarvan het eerste beeldpakket pas na ruim 5 s audio
+    in het bestand staat (encoderlatentie, zoals SVT-AV1 op 1080p). ffprobe meldt dan de
+    bestandsstart als begin van het beeld; de meting zocht daardoor 0,5 s ernaast."""
+    source, result = tmp_path / "bron.mkv", tmp_path / "resultaat.mkv"
+    _ffmpeg("-itsoffset", "0.5", "-f", "lavfi", "-i",
+            "testsrc2=s=160x90:r=24000/1001:d=12,noise=alls=40:allf=t",
+            "-f", "lavfi", "-i", "sine=f=660:d=12.5", "-map", "0:v", "-map", "1:a",
+            "-c:v", "ffv1", "-c:a", "flac", str(source))
+    _ffmpeg("-i", str(source), "-map", "0:v", "-map", "0:a", "-c:v", "libx264", "-qp", "0",
+            "-x264-params", "rc-lookahead=250:sync-lookahead=250", "-c:a", "aac",
+            "-max_interleave_delta", "1", str(result))
+    offset, _rate = asyncio.run(kwaliteit.video_timing(result))
+    assert offset == pytest.approx(0.5 + 1024 / 44100, abs=0.003)
+    score, problem = asyncio.run(kwaliteit.ssim_sample(result, source, 4.0, 3.0))
+    assert problem is None and score is not None and score > 0.99
+
+
 def _mg_policy(database: Any, job_id: int) -> None:
     database.execute(
         "UPDATE job SET mg_policy=? WHERE id=?", ('{"min_saving_percent": 0}', job_id))
