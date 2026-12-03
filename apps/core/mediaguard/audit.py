@@ -12,7 +12,7 @@ from mediaguard.secrets_store import redact
 _INSERT = (
     "INSERT INTO audit_events(id,ts,actor,action,target_type,target_id,instance_id,"
     "correlation_id,reason,old_value,new_value,undo_hint{column}) "
-    "VALUES (max((SELECT coalesce(max(id),0) FROM audit_events),coalesce((SELECT "
+    "VALUES (greatest((SELECT coalesce(max(id),0) FROM audit_events),coalesce((SELECT "
     "CAST(value_json AS INTEGER) FROM system_state WHERE key='evidence:audit_floor'),0))+1,"
     "?,?,?,?,?,?,?,?,?,?,?{value})"
 )

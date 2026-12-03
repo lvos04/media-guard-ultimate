@@ -34,6 +34,7 @@ import logging
 import os
 import stat as stat_mod
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -149,8 +150,8 @@ def download_blocker(ctx: AppContext, txn: dict[str, Any]) -> dict[str, Any] | N
     rows = ctx.db.fetch_all(
         "SELECT download_id, episode_ids_json, movie_id, release_title, received_at "
         "FROM release_provenance WHERE instance_id=? AND event_type='Grab' "
-        "AND received_at >= datetime('now','-2 days') ORDER BY received_at DESC",
-        (instance,))
+        "AND received_at >= ? ORDER BY received_at DESC",
+        (instance, (datetime.now(UTC) - timedelta(days=2)).isoformat(timespec="seconds")))
     want_eps = {int(e) for e in refresh.get("episode_ids") or []}
     want_movie = refresh.get("movie_id")
     outcomes = dict(ctx.state_get("download_outcomes", {}) or {})
@@ -652,15 +653,28 @@ def _interrupted_open(ctx: AppContext, txn_id: int) -> bool:
     """Onderbroken herstel zonder oordeel. Ook het journaal van vóór de write-ahead-stap
     (R-HARDE-EIS-5): een herstel bij opstarten ('reconcile' met reden 'Onderbroken
     (herstart…') zonder enige 'interrupted'-regel. Bij twijfel open: dan wacht de encode."""
-    row = ctx.db.fetch_one(
-        "SELECT SUM(step='interrupted' AND phase='begin') AS b, "
-        "SUM(step='interrupted' AND phase='done') AS d, SUM(step='interrupted') AS i, "
-        "SUM(step='reconcile' AND json_valid(detail_json) AND "
-        "json_extract(detail_json,'$.failure') LIKE 'Onderbroken (herstart%') AS oud "
-        "FROM replacement_journal WHERE transaction_id=?", (txn_id,))
-    if row is None or row["d"]:
+    # in Python i.p.v. json_valid/json_extract: zelfde uitkomst op SQLite en PostgreSQL
+    rows = ctx.db.fetch_all("SELECT step, phase, detail_json FROM replacement_journal "
+                            "WHERE transaction_id=? AND step IN ('interrupted','reconcile')",
+                            (txn_id,))
+    steps = [(r["step"], r["phase"]) for r in rows]
+    if ("interrupted", "done") in steps:
         return False
-    return bool(row["b"] or (not row["i"] and row["oud"]))
+    if ("interrupted", "begin") in steps:
+        return True
+    return not any(s == "interrupted" for s, _ in steps) and any(
+        r["step"] == "reconcile" and _failure(r["detail_json"]).startswith("Onderbroken (herstart")
+        for r in rows)
+
+
+def _failure(detail: Any) -> str:
+    """``failure`` uit een journaalregel; ongeldige JSON telt als leeg (zoals json_valid)."""
+    try:
+        value = loads(detail, {})
+    except (TypeError, ValueError):
+        return ""
+    failure = value.get("failure") if isinstance(value, dict) else None
+    return failure if isinstance(failure, str) else ""
 
 
 def finish_interrupted(ctx: AppContext, txn_id: int, failure: str | None = None) -> None:

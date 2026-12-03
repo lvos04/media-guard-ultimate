@@ -4,3 +4,10 @@
 # en worden ze overgeslagen. Elke stap die een domein omzet, zet het hier; S9 verwijdert
 # dit bestand. Het aantal overgeslagen tests mag nooit stijgen.
 facade: test_db_pg.py
+mediaserver: test_mediaserver.py test_mediaserver_dual.py
+hooks: test_hooks.py
+library: test_library.py
+wanted: test_backfill.py test_wanted_diagnosis.py
+routing: test_anime_routing.py
+policy: test_policy.py
+loop: test_looplag_pg.py

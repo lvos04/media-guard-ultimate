@@ -14,8 +14,10 @@ recovery-worker (eigen proces, zelfde database) elkaar niet overschrijven.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import os
+import threading
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -156,6 +158,33 @@ def spawn(ctx: AppContext, name: str, loop: Callable[[AppContext], Awaitable[Any
     task = asyncio.create_task(supervise(), name=f"mediaguard-{name}")
     _mem(ctx)["tasks"][name] = task
     return task
+
+
+_rounds_loop: asyncio.AbstractEventLoop | None = None
+_rounds_guard = threading.Lock()
+
+
+def _rounds() -> asyncio.AbstractEventLoop:
+    """Eén vaste event loop in een eigen draad voor async rondes (per proces). Vast, zodat
+    gedeelde httpx-verbindingen per loop (``instances.registry._pooled``) hergebruikt worden."""
+    global _rounds_loop
+    with _rounds_guard:
+        if _rounds_loop is None or _rounds_loop.is_closed():
+            _rounds_loop = asyncio.new_event_loop()
+            threading.Thread(target=_rounds_loop.run_forever, name="mediaguard-rondes",
+                             daemon=True).start()
+        return _rounds_loop
+
+
+async def off_loop(fn: Callable[..., Any], *args: Any) -> Any:
+    """Rondewerk met databasetoegang buiten de event loop van de kern (MG-140 ontwerp §2.9):
+    die wacht nooit op het schrijfslot of een commit. Synchroon werk gaat naar een werkdraad,
+    een coroutinefunctie naar de rondeloop; daar gelden de loopgrenzen van de facade (5 s,
+    daarna ``db.Busy``: de ronde mislukt, de lus gaat door). Annuleren stopt ook de ronde."""
+    if not inspect.iscoroutinefunction(fn):
+        return await asyncio.to_thread(fn, *args)
+    future = asyncio.run_coroutine_threadsafe(fn(*args), _rounds())
+    return await asyncio.wrap_future(future)
 
 
 def _note_restart(ctx: AppContext, name: str) -> None:
