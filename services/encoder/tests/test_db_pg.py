@@ -160,15 +160,20 @@ def test_bestandswerkslot_eigen_sleutel_en_gedeeld_is_geen_slot(enc: PgDatabase)
 
 
 def test_core_transactie_en_bestandsslot_houden_de_encodertick_niet_op(
-    enc: PgDatabase, tmp_path: Path,
+    enc: PgDatabase, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Core houdt een lange schrijftransactie én zijn bestandswerkslot vast; de encoder schrijft
     en leest gewoon door (04:16-incident)."""
     from mediaguard.db import LOCK_KEY_CORE_FILES, LOCK_KEY_CORE_WRITE
     from mediaguard.db import PgDatabase as CorePgDatabase
 
+    from app import planner as planner_module
     from app.planner import Planner
 
+    for lane in ("cpu", "gpu"):  # de tick zet baanblokkades globaal; na de test terug
+        monkeypatch.setitem(planner_module.LANE_BLOCK_REASON, lane, None)
+    for root in (enc.settings.cache_root, enc.settings.work_root):
+        root.mkdir(parents=True, exist_ok=True)
     core = CorePgDatabase(tmp_path / "mediaguard.db", dsn=enc.dsn)
     held, release = threading.Event(), threading.Event()
 
