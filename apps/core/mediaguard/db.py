@@ -136,7 +136,18 @@ def check_schema_versions(path: Path, *, connection: sqlite3.Connection | None =
         raise schema.SchemaTooNew()
 
 
+_thread_state = threading.local()
+
+
+def mark_off_loop() -> None:
+    """Deze draad draait wel een event loop, maar niet die van de kern (taskwatch-rondeloop):
+    de facade gebruikt hier de gewone wachttijden, niet de korte loopgrenzen."""
+    _thread_state.off_loop = True
+
+
 def _on_event_loop() -> bool:
+    if getattr(_thread_state, "off_loop", False):
+        return False
     try:
         asyncio.get_running_loop()
     except RuntimeError:
@@ -147,10 +158,6 @@ def _on_event_loop() -> bool:
 def _greatest(*values: Any) -> Any:
     """Zoals PostgreSQL GREATEST: NULL telt niet mee; alleen NULL geeft NULL."""
     return max((v for v in values if v is not None), default=None)
-
-
-def _least(*values: Any) -> Any:
-    return min((v for v in values if v is not None), default=None)
 
 
 class Database:
@@ -186,7 +193,6 @@ class Database:
             conn.create_function("mg_utc_measurement", 1, utc_measurement, deterministic=True)
             # PostgreSQL-namen voor scalaire max/min, zodat één SQL-tekst op beide motoren werkt
             conn.create_function("greatest", -1, _greatest, deterministic=True)
-            conn.create_function("least", -1, _least, deterministic=True)
             conn.execute(f"PRAGMA synchronous={self.synchronous}")
             conn.execute("PRAGMA foreign_keys=ON")
             conn.execute("PRAGMA temp_store=MEMORY")

@@ -2036,3 +2036,27 @@ async def test_terugzetten_met_provider_id_controleert_kijkgegevens(ctx, net, tm
     await S.tick(ctx, sessions=False)
     assert padwissel.release_state(ctx, terug)[0] == "passed"
     assert Path(item["quarantine_path"]).exists()
+
+
+def test_busy_in_de_ronde_is_geen_serverstoring_maar_wel_een_mislukte_ronde(  # type: ignore[no-untyped-def]
+        ctx, net, monkeypatch) -> None:
+    """MG-140 S3a ronde 2: een bezet schrijfslot (db.Busy) markeert Emby nooit als
+    onbereikbaar; taskwatch legt de mislukte ronde wel vast."""
+    from mediaguard import taskwatch
+    from mediaguard.db import Busy
+    from mediaguard.mediaserver import api as mediaserver_api
+
+    tick(ctx)
+    emby = M.followed(ctx)[0]
+    assert M.connected(ctx, emby)
+
+    async def bezet(*_a: Any, **_k: Any) -> Any:
+        raise Busy("schrijfslot bezet")
+
+    monkeypatch.setattr(S, "refresh_pending", bezet)
+    asyncio.run(mediaserver_api._round(ctx, 1))
+    assert M.connected(ctx, emby)
+    contact = M.sget(ctx, emby, "contact", {})
+    assert contact["ok"] and not contact["error"]
+    row = ctx.state_get(taskwatch.PREFIX + "mediaserver")
+    assert "Busy" in row["last_error"] and row["fails"] == 1

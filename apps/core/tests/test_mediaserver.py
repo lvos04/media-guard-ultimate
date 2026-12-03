@@ -341,3 +341,13 @@ def test_opensubtitles_saves_srt_next_to_file_never_overwrites(ctx, tmp_path) ->
     assert video.with_suffix(".nl.srt").read_bytes().startswith(b"1\n")
     assert keep.read_text() == "van de gebruiker"  # bestond al: overgeslagen, niet gezocht
     assert T.downloads_today(ctx) == 1
+
+
+def test_greatest_en_table_exists_op_beide_motoren(ctx):  # type: ignore[no-untyped-def]
+    """MG-140 S3a ronde 2: GREATEST negeert NULL (SQLite-functie zoals PostgreSQL);
+    table_exists kent de kerntabellen en niet de rest."""
+    rij = ctx.db.fetch_one("SELECT greatest(1, NULL, 3) AS a, greatest(NULL, NULL) AS b, "
+                           "greatest(2) AS c")
+    assert (rij["a"], rij["b"], rij["c"]) == (3, None, 2)
+    assert ctx.db.table_exists("mediaserver_servers")
+    assert not ctx.db.table_exists("bestaat_niet")

@@ -515,7 +515,8 @@ def store_webhook(ctx: AppContext, instance_id: str, payload: dict[str, Any]) ->
             # episodeFile) vat een import samen die per bestand al binnenkwam
             prior = conn.execute(
                 "SELECT id, analysis_job_id FROM import_events WHERE instance_id=? AND "
-                "series_id IS ? AND movie_id IS ? AND download_id=? AND event_type IN "
+                "series_id IS NOT DISTINCT FROM ? AND movie_id IS NOT DISTINCT FROM ? "
+                "AND download_id=? AND event_type IN "
                 "('Download','Upgrade') ORDER BY id DESC LIMIT 1",
                 (instance_id, series.get("id"), movie.get("id"), download_id)).fetchone()
             if prior is not None:

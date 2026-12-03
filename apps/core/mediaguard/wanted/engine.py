@@ -351,8 +351,8 @@ def list_wanted(ctx: AppContext, *, instance_id: str | None = None,
         # 'Nog niet onderzocht' = nog geen oorzaak bekend (was: lege lijst, rapport H6)
         sql += " AND w.last_reason_code IS NULL"
     if q:
-        sql += " AND lower(w.title) LIKE ?"  # zoals SQLite LIKE: zonder hoofdlettergevoeligheid
-        params.append(f"%{q.lower()}%")
+        sql += " AND lower(w.title) LIKE lower(?)"  # op SQLite exact het oude LIKE
+        params.append(f"%{q}%")
     if searched_before:
         sql += " AND w.last_searched_at<?"
         params.append(searched_before)
