@@ -214,3 +214,13 @@ def test_hangende_core_en_pg_geeft_de_fork_op_tijd_een_reject(hangende_pg: str) 
         server.shutdown()
         server.server_close()
         core.close()
+
+
+def test_zonder_libpq_start_de_wachter_en_blokkeert(
+        hangende_pg: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+
+    monkeypatch.setitem(sys.modules, "psycopg", None)  # import psycopg -> ImportError
+    server = hookguard.serve({"MG_HOOKGUARD_PORT": "0", "MG_HOOKGUARD_PG_DSN": hangende_pg})
+    server.server_close()
+    assert hookguard.emergency_active(None, None, hangende_pg)

@@ -392,9 +392,12 @@ def serve(env: dict[str, str] | None = None) -> ThreadingHTTPServer:
     from mediaguard.schema import AIO_RECOVERY_ENV
 
     if env.get("MG_HOOKGUARD_PG_DSN"):  # vooraf laden: de eerste controle past in het budget
-        import psycopg  # noqa: F401
+        try:
+            import psycopg  # noqa: F401
 
-        from mediaguard.maintenance import preupdate  # noqa: F401
+            from mediaguard.maintenance import preupdate  # noqa: F401
+        except ImportError:  # geen libpq: de wachter start toch, elke controle faalt dan dicht
+            pass
     guard = Guard(host or "127.0.0.1", int(core_port or 38100), timeout=timeout_ms / 1000,
                   flag=flag, db=db, schema_recovery=bool(env.get(AIO_RECOVERY_ENV)),
                   pg_dsn=env.get("MG_HOOKGUARD_PG_DSN") or None)
