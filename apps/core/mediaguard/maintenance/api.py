@@ -147,7 +147,12 @@ def _create_backup(ctx: AppContext, kind: str, actor: str) -> dict[str, Any]:
           new_value={"sha256": meta["sha256"], "integrity_ok": True})
     if kind == "auto":
         try:
-            with ctx.db.startup_lock():  # niet tijdens een terugzetactie
+            # Hersteltests vóór het startslot (MG-138): onder het slot liepen ze voor alle
+            # back-ups achter elkaar en hield de kern /config/core 20 minuten exclusief vast.
+            for db in sorted(_backup_dir(ctx).glob("mediaguard-auto-*.db")):
+                if ".encode-" not in db.name and _published(db):
+                    _backup_ok(ctx, db, wait=True)
+            with ctx.db.startup_lock():  # niet tijdens een terugzetactie; nu alleen opruimen
                 _prune(ctx)
         except OSError:  # de back-up zelf is gelukt; opruimen lukt de volgende keer
             import logging
@@ -250,7 +255,7 @@ def _prune(ctx: AppContext, now: float | None = None) -> dict[str, int]:
             continue
         meta = _meta(db)
         if _published(db, meta):
-            if verified(db, meta):
+            if _backup_ok(ctx, db, meta, wait=True):
                 good.append(db)
             # Bij een onbesliste proef kunnen dit de laatste herstelbare bytes zijn.
             continue
@@ -285,6 +290,27 @@ def _prune(ctx: AppContext, now: float | None = None) -> dict[str, int]:
 
 _CHECKS = "backup_checks"
 _CHECK_ERRORS = (OSError, sqlite3.Error, RuntimeError, preupdate.SetError, ValueError, TypeError)
+# Laatst bekende uitkomst per back-up (naam -> stempel, uitkomst). Overleeft een herstart, zodat
+# het openen van de lijst niet opnieuw voor elke back-up een proefherstel start (MG-138).
+CHECKS_FILE = "hersteltests.json"
+_IOPRIO_SET = {"x86_64": 251, "aarch64": 30}  # syscall-nummer van ioprio_set
+
+
+def _low_priority() -> None:
+    """Laagste CPU-voorrang en laagste best-effort-I/O-voorrang voor deze draad (Linux kent
+    beide per draad). Zonder rechten of op een ander platform: gewoon doorgaan."""
+    import contextlib
+    import ctypes
+    import os
+
+    tid = threading.get_native_id()
+    with contextlib.suppress(AttributeError, OSError):
+        os.setpriority(os.PRIO_PROCESS, tid, 19)
+    nr = _IOPRIO_SET.get(platform.machine())
+    if nr is not None:
+        # IOPRIO_WHO_PROCESS=1, klasse best-effort (2) niveau 7; idle kan verhongeren
+        with contextlib.suppress(AttributeError, OSError):
+            ctypes.CDLL(None, use_errno=True).syscall(nr, 1, tid, (2 << 13) | 7)
 
 
 def _stamp(*paths: Path) -> tuple:
@@ -299,13 +325,53 @@ def _stamp(*paths: Path) -> tuple:
     return tuple(out)
 
 
-def _checked(ctx: AppContext, key: str, stamp: tuple, check: Any) -> bool | None:
-    """Uitkomst van een eerdere hersteltest, of ``None`` terwijl die op de achtergrond loopt.
+def _norm(stamp: tuple) -> Any:
+    return json.loads(json.dumps(stamp))  # zelfde vorm als na het inlezen van CHECKS_FILE
+
+
+def _check_state(ctx: AppContext) -> dict[str, Any]:
+    state = ctx.services.get(_CHECKS)
+    if state is None:
+        lock = threading.Lock()
+        done: dict[str, tuple[Any, bool]] = {}
+        try:
+            raw = json.loads((_backup_dir(ctx) / CHECKS_FILE).read_text(encoding="utf-8"))
+            for key, row in raw.items():
+                if isinstance(row, dict) and isinstance(row.get("ok"), bool):
+                    done[key] = (row.get("stamp"), row["ok"])
+        except (OSError, ValueError, AttributeError):
+            pass  # geen of onleesbaar bestand: de back-ups krijgen opnieuw een hersteltest
+        state = ctx.services.setdefault(_CHECKS, {
+            "lock": lock, "cond": threading.Condition(lock), "done": done, "todo": {},
+            "busy": False, "folder": _backup_dir(ctx)})
+    return state
+
+
+def _save_checks(state: dict[str, Any]) -> None:
+    """Onder ``state["lock"]``. Alleen bestaande back-ups; klaarzetten verloopt en blijft weg."""
+    import os
+
+    folder: Path = state["folder"]
+    rows = {key: {"stamp": stamp, "ok": ok} for key, (stamp, ok) in state["done"].items()
+            if not key.startswith("klaargezet:")
+            and ((folder / key).exists() or preupdate.find(folder / preupdate.FOLDER, key))}
+    tmp = folder / (CHECKS_FILE + ".part")
+    try:
+        tmp.write_text(json.dumps(rows), encoding="utf-8")
+        os.replace(tmp, folder / CHECKS_FILE)
+    except OSError:
+        logging.getLogger(__name__).warning("uitkomsten van de hersteltests niet bewaard")
+
+
+def _checked(ctx: AppContext, key: str, stamp: tuple, check: Any, *,
+             wait: bool = False) -> bool | None:
+    """Laatst bekende uitkomst van de hersteltest, of ``None`` terwijl die nog loopt.
 
     De lijst wacht nooit op een hersteltest: die kost bij een back-up van honderden MB's
-    minuten en hield zo de threadpool (en daarmee ook de hooks) bezet."""
-    state = ctx.services.setdefault(
-        _CHECKS, {"lock": threading.Lock(), "done": {}, "todo": {}, "busy": False})
+    minuten en hield zo de threadpool (en daarmee ook de hooks) bezet. Een nieuwe test start
+    alleen zonder uitkomst voor precies deze bytes; ``wait`` wacht op die uitkomst."""
+    state = _check_state(ctx)
+    stamp = _norm(stamp)
     with state["lock"]:
         hit = state["done"].get(key)
         if hit is not None and hit[0] == stamp:
@@ -315,15 +381,33 @@ def _checked(ctx: AppContext, key: str, stamp: tuple, check: Any) -> bool | None
             state["busy"] = True
             threading.Thread(target=_run_checks, args=(state,), name="backup-hersteltest",
                              daemon=True).start()
+        while wait:
+            state["cond"].wait()
+            hit = state["done"].get(key)
+            if hit is not None and hit[0] == stamp:
+                return hit[1]
+            if key not in state["todo"] and not state["busy"]:
+                return False  # vervangen door een nieuwere aanvraag die ook al klaar is
     return None
 
 
+def forget_check(ctx: AppContext, key: str) -> None:
+    """Op verzoek: de bewaarde uitkomst vervalt, de volgende lijst start een nieuwe test."""
+    state = _check_state(ctx)
+    with state["lock"]:
+        if state["done"].pop(key, None) is not None:
+            _save_checks(state)
+
+
 def _run_checks(state: dict[str, Any]) -> None:
-    """Eén hersteltest tegelijk, zodat de achtergrondcontrole de schijf niet overbelast."""
+    """Eén hersteltest tegelijk (wachtrij), met de laagste CPU- en I/O-voorrang, zodat de
+    achtergrondcontrole de schijf en de live database niet overbelast."""
+    _low_priority()
     while True:
         with state["lock"]:
             if not state["todo"]:
                 state["busy"] = False
+                state["cond"].notify_all()
                 return
             key, (stamp, check) = state["todo"].popitem()
         try:
@@ -333,6 +417,18 @@ def _run_checks(state: dict[str, Any]) -> None:
             ok = False
         with state["lock"]:
             state["done"][key] = (stamp, ok)
+            _save_checks(state)
+            state["cond"].notify_all()
+
+
+def _backup_ok(ctx: AppContext, db: Path, meta: dict[str, Any] | None = None, *,
+               wait: bool = False) -> bool | None:
+    """Hersteltest van een gewone back-up, met de bewaarde uitkomst als die er is."""
+    meta = _meta(db) if meta is None else meta
+    if not meta or meta.get("integrity_ok") is not True:
+        return False
+    return _checked(ctx, db.name, _stamp(db, db.with_suffix(".json")),
+                    lambda: verified(db, dict(meta)), wait=wait)
 
 
 def _check_fields(ok: bool | None, good_nl: str, bad_nl: str) -> dict[str, Any]:
@@ -358,9 +454,7 @@ def list_backups(_: Principal = Depends(require_viewer),
             continue
         name = str(row.get("file") or meta.with_suffix(".db").name)
         db = meta.with_suffix(".db")
-        ok = (_checked(ctx, db.name, _stamp(db, meta), lambda db=db, row=dict(row):
-                       verified(db, row))
-              if row.get("integrity_ok") is True else False)
+        ok = _backup_ok(ctx, db, row)
         # 'name'/'id' zijn wat de web-UI in de downloadlink gebruikt (was: /backups/undefined)
         row.update(name=name, id=name,
                    download_path=f"/api/v1/backups/{name}/download", restore_mode="direct",
@@ -433,6 +527,16 @@ def backup_now(principal: Principal = Depends(require_operator),
     except BackupError as exc:
         raise HTTPException(507 if "vol" in str(exc) else 500,
                             f"Back-up mislukt: {exc}") from exc
+
+
+@router.post("/backups/{name}/hersteltest")
+def retest_backup(name: str, _: Principal = Depends(require_operator),
+                  ctx: AppContext = Depends(get_app_context)) -> dict[str, Any]:
+    """Nieuwe hersteltest op verzoek; de lijst toont tot dan 'bezig'."""
+    if _pre_update_path(ctx, name) is None:
+        _backup_path(ctx, name)
+    forget_check(ctx, name)
+    return {"ok": True, "message_nl": "Hersteltest aangevraagd; vernieuw de lijst straks"}
 
 
 def _pre_update_path(ctx: AppContext, name: str) -> Path | None:
