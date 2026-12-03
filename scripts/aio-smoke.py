@@ -276,6 +276,82 @@ for path in ("/config/core/mediaguard.db", "/config/secrets/internal/token"):
 """)
 
 
+ISOLATION_PROBE = """\
+import sys
+from pathlib import Path
+
+eigen, vreemd = Path(sys.argv[1]), sys.argv[2:]
+for pad in vreemd:
+    try:
+        Path(pad).open("rb").close()
+    except PermissionError:
+        continue
+    raise SystemExit(f"{eigen.name} kan {pad} openen")
+(eigen / "config.xml").open("rb").close()
+proef = eigen / ".afschermproef"
+proef.write_text("x")
+proef.unlink()
+"""
+
+# Buiten de afscherming, als 568: alleen een eigen, niet-functioneel proefbestand in
+# /config/encode aanmaken (nooit secrets.key), en de environ van een andere draaiende fork zoeken.
+# Een ontbrekend doel gaf ENOENT en zou niets bewijzen: dan faalt de proef.
+ISOLATION_RUN = """\
+import os, subprocess, sys
+from pathlib import Path
+
+fork, ander, vreemd = sys.argv[1], sys.argv[2], sys.argv[3:]
+proef = Path("/config/encode/.afschermproef-fork")
+with open(proef, "x") as fh:
+    fh.write("afschermproef")
+try:
+    def argumenten(pad):
+        try:
+            return pad.read_bytes().split(b"\\0")
+        except OSError:  # proces net weg
+            return []
+
+    zoek = f"-data=/config/{ander}".encode()
+    pids = [p.parent.name for p in Path("/proc").glob("[0-9]*/cmdline") if zoek in argumenten(p)]
+    if not pids:
+        sys.exit(f"geen draaiend proces van {ander} gevonden")
+    doelen = [str(proef), *vreemd, f"/proc/{pids[0]}/environ"]
+    sleutel = Path("/config/encode/secrets.key")
+    if sleutel.exists():
+        doelen.append(str(sleutel))
+    for pad in doelen:
+        if not os.path.exists(pad):
+            sys.exit(f"{pad} ontbreekt, de proef bewijst niets")
+    afscherm = [sys.executable, "-I", "-m", "mediaguard.aio_access", "/config", "/work", "/data"]
+    proc = subprocess.run([*afscherm, fork, sys.executable, "-I", "-c", sys.stdin.read(),
+                           f"/config/{fork}", *doelen], check=False)
+finally:
+    proef.unlink()
+sys.exit(proc.returncode)
+"""
+
+
+def verify_fork_isolation(name: str) -> list[str]:
+    """R2: een fork (zelfde afscherming als de bewaker hem geeft) opent alleen zijn eigen map:
+    niet de encoder, de interne token, een andere fork, de logs of de environ van een andere
+    fork."""
+    problems = []
+    forks = [s for s in SERVICES if s.startswith(("sonarr-", "radarr-"))]
+    for fork in forks:
+        other = next(f for f in forks if f != fork)
+        vreemd = ["/config/encode/app.db", "/config/secrets/internal/token",
+                  f"/config/{other}/config.xml", "/config/logs/core.log"]
+        out = subprocess.run(["docker", "exec", "-i", "--user", f"{APP_UID}:{APP_GID}", name,
+                              "/opt/venv/bin/python", "-I", "-c", ISOLATION_RUN, fork, other,
+                              *vreemd],
+                             input=ISOLATION_PROBE, capture_output=True, text=True, check=False)
+        if out.returncode:
+            # laatste regel: de reden, niet een eventuele DeprecationWarning ervoor
+            reden = (out.stderr or out.stdout).strip().splitlines() or [f"exit {out.returncode}"]
+            problems.append(f"afscherming {fork}: {reden[-1]}")
+    return problems
+
+
 def service_snapshot(name: str) -> dict[str, Any]:
     output = docker("exec", "--user", f"{APP_UID}:{APP_GID}", name,
                     "cat", "/config/core/supervisor.json", check=False)
@@ -389,6 +465,7 @@ def run(args: argparse.Namespace, root_start: bool) -> tuple[list[str], str]:
                                       PROC_SNAPSHOT))
         problems += verify_process_tree(processes, snapshot["services"], root_start)
         problems += verify_healthcheck(container_id, root_start)
+        problems += verify_fork_isolation(container_id)
         if root_start:
             verify_web_isolation(container_id)
         if health.get("version") != args.version:
@@ -448,8 +525,8 @@ def main(argv: list[str] | None = None) -> int:
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     lines = [f"## AIO-rooktest {args.version}", ""]
     lines += [f"- ❌ {p}" for p in problems] or [
-        "- ✅ rootstart en vaste gebruiker: diensten, procesrechten, healthcheck, versie, "
-        "inloggen, migratie, nette stop en per tabel niets verloren"
+        "- ✅ rootstart en vaste gebruiker: diensten, procesrechten, healthcheck, afscherming "
+        "van de forks, versie, inloggen, migratie, nette stop en per tabel niets verloren"
     ]
     for label, (_errors, report) in zip(("Rootstart", "Vaste gebruiker"), results, strict=True):
         lines += ["", f"### {label}", "", report]
