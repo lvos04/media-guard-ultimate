@@ -24,3 +24,9 @@ delivery: test_delivery.py test_delivery_control.py
 downloads: test_download_janitor.py test_download_recovery.py test_r3_downloads.py test_r7_downloads_live.py
 attention: test_attention.py
 upgrade: test_upgrade_churn.py
+recovery: test_recovery.py test_bestandswerk_pg.py
+connector: test_connector_verzoekherstel.py test_evidence_contract.py
+events: test_connector_events.py test_event_herstel.py test_event_leesposities.py test_correlatie.py
+auth: test_api_keys.py test_security_2fa.py test_user_preferences.py test_beveiliging.py
+api: test_hub_url_setting.py
+noodstop: test_emergency_stop_wedloop.py test_backuplijst_hooks.py test_hookguard_pg.py

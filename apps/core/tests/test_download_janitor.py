@@ -853,7 +853,6 @@ async def test_werkerslot_onleesbaar_trekt_toestemming_in(ctx, cleanup_round, po
     await _resume_with_healthy_pool(ctx, cleanup_round)
 
 
-@pytest.mark.usefixtures("alleen_sqlite")
 @pytest.mark.parametrize("ingesteld", [False, True], ids=["los", "met-pool"])
 @pytest.mark.parametrize("herverbinden", [False, True], ids=["herstart", "kanaal-herstellen"])
 async def test_kern_bereikbaar_bij_onleesbaar_kanaal_en_werkerslot(
@@ -1034,7 +1033,6 @@ async def test_oude_registerkopie_pauzeert_opruimen(ctx, cleanup_round, pool_con
     await _controleer_aanmeldpauze(ctx, cleanup_round, "oude-kopie")
 
 
-@pytest.mark.usefixtures("alleen_sqlite")
 def test_geen_nieuwe_werker_zonder_zichtbare_inschrijving(ctx, client):
     datamap = ctx.db.path.parent
     modus = stat.S_IMODE(datamap.stat().st_mode)
@@ -1223,7 +1221,6 @@ async def test_verdwenen_werkerslot_trekt_meting_in(ctx, cleanup_round, pool_con
     await _resume_with_healthy_pool(ctx, cleanup_round)
 
 
-@pytest.mark.usefixtures("alleen_sqlite")
 @pytest.mark.parametrize("herstel", ["herverbinden", "afsluiten"])
 async def test_eerste_sqlite_inschrijving_geweigerd(ctx, cleanup_round, pool_configured, herstel):
     _healthy_pool(ctx)
@@ -1249,7 +1246,6 @@ async def test_eerste_sqlite_inschrijving_geweigerd(ctx, cleanup_round, pool_con
             await _resume_with_healthy_pool(ctx, cleanup_round)
 
 
-@pytest.mark.usefixtures("alleen_sqlite")
 async def test_aanmelding_zonder_schrijfbare_datamap(ctx, cleanup_round, pool_configured):
     _healthy_pool(ctx)
     _weiger_eerste_inschrijving(ctx)
@@ -1269,7 +1265,6 @@ async def test_aanmelding_zonder_schrijfbare_datamap(ctx, cleanup_round, pool_co
     await _resume_with_healthy_pool(ctx, cleanup_round)
 
 
-@pytest.mark.usefixtures("alleen_sqlite")
 @pytest.mark.parametrize("writable", [True, False], ids=["schrijfbaar", "alleen-lezen"])
 async def test_vervangen_aanmeldbestand_vergeet_geen_werker(
         ctx, cleanup_round, pool_configured, writable):

@@ -18,6 +18,7 @@ from mediaguard.api.events import stream
 from mediaguard.maintenance.housekeeping import prune
 
 
+@pytest.mark.sqlite_motor("terugzetten met backup_to (PG: S7a)")
 def test_lege_paginacursor_weigert_afgetakte_retentierevisie(settings, tmp_path):
     snapshot = tmp_path / "moment.db"
     with aangemeld(settings) as (ctx, client):
@@ -152,6 +153,7 @@ async def test_sse_tijdelijke_storing_na_de_eerste_500_bevestigde_rijen(ctx, mon
     assert len(await sse_herlezing(ctx, ids[-1].removeprefix("id: "))) == 1
 
 
+@pytest.mark.sqlite_motor("terugzetten met backup_to (PG: S7a)")
 def test_gelijke_revisienummers_na_terugzetten_blijven_onderscheidbaar(settings, tmp_path):
     snapshot = tmp_path / "voor-retentie.db"
     with aangemeld(settings) as (ctx, client):

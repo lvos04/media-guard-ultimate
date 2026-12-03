@@ -295,7 +295,14 @@ def test_connector_openapi_documents_only_current_routes(app):
 
 def database_snapshot(ctx, *, allow_auth_timestamps=False):
     snapshot = {}
-    for table in ctx.db.fetch_all("SELECT name, sql FROM sqlite_schema WHERE type='table'"):
+    tables = ("SELECT name, sql FROM sqlite_schema WHERE type='table'"
+              if ctx.db.DIALECT == "sqlite" else  # MG-140 S3b: kolommen en typen per tabel
+              "SELECT c.relname AS name, string_agg(a.attname || ' ' || format_type("
+              "a.atttypid, a.atttypmod), ',' ORDER BY a.attnum) AS sql FROM pg_class c "
+              "JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_attribute a ON "
+              "a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped "
+              "WHERE n.nspname=current_schema() AND c.relkind='r' GROUP BY c.relname")
+    for table in ctx.db.fetch_all(tables):
         name = table["name"]
         quoted_name = '"' + name.replace('"', '""') + '"'
         ignored = AUTH_TIMESTAMP_COLUMNS.get(name) if allow_auth_timestamps else None

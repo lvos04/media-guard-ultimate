@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -256,3 +257,19 @@ def test_migration_and_snapshot_restore_preserve_every_existing_row(tmp_path, mo
         db.initialize()
         assert database_snapshot(SimpleNamespace(db=db)) == before
     check_upgrade(restored)
+
+
+@pytest.mark.parametrize("payload", [
+    '{"correlation_id": NaN}', '{"correlation_id": 7, "x": Infinity}',
+    '{"correlation_id": 7, "x": -Infinity}', "[" * 5000 + "]" * 5000,
+    '{"correlation_id": 7, "a": ' + "[" * 100000 + "]" * 100000 + "}",  # RecursionError-pad
+    "{", None])
+def test_transactie_uit_refresh_payload_volgt_json_valid(payload):
+    """MG-140 S3b: wat SQLite ``json_valid`` afwijst (NaN, te diep genest) geeft NULL, geen 500."""
+    from mediaguard.connector.events import _refresh_transaction
+
+    assert _refresh_transaction(payload) is None
+    if payload is not None:
+        with closing(sqlite3.connect(":memory:")) as db:
+            assert db.execute("SELECT json_valid(?)", (payload,)).fetchone() == (0,)
+    assert _refresh_transaction('{"correlation_id": 7}') == 7

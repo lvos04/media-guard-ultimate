@@ -108,6 +108,7 @@ def herstel(snapshot, path):
         saved.backup(live)
 
 
+@pytest.mark.sqlite_motor("SQLite-migraties 151-153 (PG: 200_basis)")
 @pytest.mark.parametrize("zonder_generatie", [False, True])
 async def test_generatie_vanaf_151_en_bij_bestaande_installatie(
     settings, old_schema, monkeypatch, zonder_generatie,
@@ -151,6 +152,7 @@ async def test_generatie_vanaf_151_en_bij_bestaande_installatie(
         assert page(client) == eerste_pagina
 
 
+@pytest.mark.sqlite_motor("SQLite-migraties en terugzetten met backup_to (PG: S7a)")
 def test_afzonderlijke_bytegelijke_publicaties_na_herstel(
     settings, old_schema, tmp_path, monkeypatch,
 ):
@@ -208,6 +210,7 @@ async def sse_herlezing(ctx, last_id):
     return frames
 
 
+@pytest.mark.sqlite_motor("terugzetten met backup_to (PG: S7a)")
 def test_terugzetten_en_tweede_upgrade_geeft_geen_ids_opnieuw(settings, old_schema, monkeypatch):
     snapshot = settings.db_path.parent.parent / "snapshot.db"
     with closing(database.Database(settings.db_path)) as db:
@@ -341,6 +344,7 @@ def test_tijdelijke_databaseuitval_weigert_lezen(
     assert "database is locked" not in reply.text
 
 
+@pytest.mark.sqlite_motor("terugzetten met backup_to (PG: S7a)")
 def test_dezelfde_publicatie_na_terugzetten_van_huidig_schema(settings, tmp_path):
     snapshot = tmp_path / "stand.db"
     sql = "INSERT INTO outbox_events(ts,topic,payload) VALUES (?,?,?)"

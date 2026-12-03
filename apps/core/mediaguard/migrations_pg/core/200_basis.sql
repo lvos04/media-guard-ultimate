@@ -1812,6 +1812,8 @@ INSERT INTO core.outbox_generation (singleton, generation) VALUES
 SELECT setval(pg_get_serial_sequence('core.outbox_generation', 'singleton'), max(singleton)) FROM core.outbox_generation;
 INSERT INTO core.outbox_cursor_history (revision, witness, last_position) VALUES
     (0, uuid_send(gen_random_uuid()), NULL);
+-- Zoals connector/evidence.py freeze_existing bij een verse SQLite-installatie (vorig schema '').
+INSERT INTO core.connector_evidence_origin (schema_version) VALUES ('');
 
 -- @sleutels
 ALTER TABLE core.sessions ADD FOREIGN KEY (user_id) REFERENCES core.users (id) ON DELETE CASCADE;
