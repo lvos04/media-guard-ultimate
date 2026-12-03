@@ -66,9 +66,12 @@ jobs:
       - uses: https://code.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - name: Werkkopie voor deze job
         run: bash .forgejo/scripts/werkkopie
+      # Op 3.14 (Ubuntu 26.04) draait PostgreSQL 18 mee: de facadetests (tests/test_db_pg.py, MG-140)
+      # zijn daar verplicht. Op 3.12 (Debian bookworm, geen PostgreSQL 18) slaan ze over met een reden.
       - name: Ruff, volledige kernsuite en MSO-contracttest
         env:
           PYTHON_REEKS: ${{ matrix.python }}
+          MG_CI_PG: ${{ matrix.python == '3.14' && '1' || '' }}
         run: |
           bash .forgejo/scripts/kern-op-volume bash -se <<'PROEVEN'
           ruff check .

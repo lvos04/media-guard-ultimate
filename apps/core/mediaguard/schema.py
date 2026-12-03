@@ -257,3 +257,26 @@ def versions_in(db: sqlite3.Connection, table: str, column: str) -> set[str | in
     if not exists:
         return set()
     return {row[0] for row in db.execute(f"SELECT {column} FROM {table}")}  # noqa: S608
+
+
+# -- PostgreSQL (1.4.0, ADR-0026) -----------------------------------------------------------
+PG_SCHEMA = "core"
+
+
+def pg_known_versions(pg_dir: Path | None = None) -> set[str]:
+    """Alle kernversies die deze code kent: de historische SQLite-migraties (die het
+    basisschema samenvat) plus de PostgreSQL-migraties."""
+    base = Path(__file__).parent
+    pg_dir = base / "migrations_pg" / PG_SCHEMA if pg_dir is None else pg_dir
+    return ({f.stem for f in (base / "migrations").glob("*.sql")}
+            | {f.stem for f in pg_dir.glob("*.sql")})
+
+
+def pg_applied_versions(conn) -> set[str]:  # type: ignore[no-untyped-def]
+    """Versies in ``core.schema_migrations``; een database zonder die tabel heeft er nul.
+    ``conn``: een verbinding van de facade (lezend of schrijvend)."""
+    row = conn.execute(f"SELECT to_regclass('{PG_SCHEMA}.schema_migrations')").fetchone()
+    if row is None or row[0] is None:
+        return set()
+    return {r[0] for r in conn.execute(
+        f"SELECT version FROM {PG_SCHEMA}.schema_migrations")}  # noqa: S608

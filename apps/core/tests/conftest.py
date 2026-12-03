@@ -4,16 +4,127 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import os
 import secrets
+import shutil
+import subprocess
+import tempfile
+import uuid
 from collections.abc import Iterator
+from fnmatch import fnmatch
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
+from mediaguard import db as dbmod
 from mediaguard import storage_forecast
 from mediaguard.app import create_app
 from mediaguard.config import load_settings
+
+# -- PostgreSQL-harnas en CI-poort (MG-140 S2a, ontwerp §7) ---------------------------------
+PG_DOMEINEN = Path(__file__).with_name("pg_domeinen.txt")
+PG_OPEN_REDEN = "domein nog niet omgezet"
+#: De poort geldt pas als de kern zelf op PostgreSQL draait (ADR-0026: zolang de code SQLite
+#: gebruikt, is er niets over te slaan).
+PG_POORT_ACTIEF = dbmod.Database is getattr(dbmod, "PgDatabase", None)
+_PG_BIN_KANDIDATEN = ("/usr/lib/postgresql/18/bin",)
+_pg_open_teller = 0
+
+
+def pg_domeinen(path: Path = PG_DOMEINEN) -> dict[str, list[str]]:
+    """``domein: glob glob`` per regel; ``#`` is commentaar."""
+    domeinen: dict[str, list[str]] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        name, _, globs = line.partition(":")
+        if not name.strip() or not globs.split():
+            raise ValueError(f"ongeldige regel in {path.name}: {line!r}")
+        domeinen[name.strip()] = globs.split()
+    return domeinen
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    global _pg_open_teller
+    if not PG_POORT_ACTIEF:
+        return
+    globs = [g for patterns in pg_domeinen().values() for g in patterns]
+    skip = pytest.mark.skip(reason=PG_OPEN_REDEN)
+    for item in items:
+        if not any(fnmatch(item.path.name, g) for g in globs):
+            item.add_marker(pytest.mark.pg_open)
+            item.add_marker(skip)
+            _pg_open_teller += 1
+
+
+def pytest_terminal_summary(terminalreporter) -> None:  # type: ignore[no-untyped-def]
+    if PG_POORT_ACTIEF:
+        terminalreporter.write_line(
+            f"pg_open: {_pg_open_teller} tests overgeslagen: {PG_OPEN_REDEN}")
+
+
+def _pg_bin() -> Path | None:
+    for candidate in (os.environ.get("MG_PG_BIN"), *_PG_BIN_KANDIDATEN):
+        if candidate and (Path(candidate) / "initdb").is_file():
+            return Path(candidate)
+    return None
+
+
+def _geen_pg(reden: str) -> None:
+    if os.environ.get("MG_PG_VERPLICHT") == "1":
+        pytest.fail(f"PostgreSQL verplicht (MG_PG_VERPLICHT=1): {reden}")
+    pytest.skip(f"geen PostgreSQL 18 voor de facadetests: {reden}")
+
+
+@pytest.fixture(scope="session")
+def pg_server() -> Iterator[str]:
+    """Wegwerpcluster (PostgreSQL 18) met alleen een Unix-socket; geeft de beheer-DSN.
+
+    ``MG_TEST_PG_DSN`` gebruikt een bestaande wegwerpserver (bijvoorbeeld een eigen container).
+    Anders initdb + pg_ctl uit ``MG_PG_BIN`` of /usr/lib/postgresql/18/bin."""
+    if dsn := os.environ.get("MG_TEST_PG_DSN"):
+        yield dsn
+        return
+    bindir = _pg_bin()
+    if bindir is None:
+        _geen_pg("initdb niet gevonden (zet MG_PG_BIN of MG_TEST_PG_DSN)")
+    versie = subprocess.run([bindir / "postgres", "--version"], capture_output=True, text=True,
+                            check=True).stdout
+    if " 18." not in versie:
+        _geen_pg(f"verkeerde versie: {versie.strip()}")
+    root = Path(tempfile.mkdtemp(prefix="mgpg-"))  # kort pad: Unix-socket max ±100 tekens
+    data, sock = root / "data", root / "sock"
+    sock.mkdir(mode=0o700)
+    subprocess.run([bindir / "initdb", "-D", data, "-U", "mg_test", "-A", "trust", "-E", "UTF8",
+                    "--locale=C.UTF-8", "--no-sync"], check=True, capture_output=True)
+    options = (f"-k {sock} -c listen_addresses='' -F -c max_connections=200 "
+               "-c shared_buffers=32MB")
+    subprocess.run([bindir / "pg_ctl", "-D", data, "-w", "-l", root / "log", "-o", options,
+                    "start"], check=True, capture_output=True)
+    try:
+        yield f"host={sock} user=mg_test dbname=postgres"
+    finally:
+        subprocess.run([bindir / "pg_ctl", "-D", data, "-m", "immediate", "stop"],
+                       capture_output=True)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+@pytest.fixture
+def pg_dsn(pg_server: str) -> Iterator[str]:
+    """Een eigen, lege database per test."""
+    import psycopg
+    from psycopg.conninfo import conninfo_to_dict, make_conninfo
+
+    name = f"t_{uuid.uuid4().hex[:12]}"
+    with psycopg.connect(pg_server, autocommit=True) as admin:
+        admin.execute(f'CREATE DATABASE "{name}"')
+    try:
+        yield make_conninfo(**{**conninfo_to_dict(pg_server), "dbname": name})
+    finally:
+        with psycopg.connect(pg_server, autocommit=True) as admin:
+            admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
 
 
 @pytest.fixture(scope="module", autouse=True)
