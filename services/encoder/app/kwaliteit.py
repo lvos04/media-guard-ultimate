@@ -18,7 +18,7 @@ import signal
 import time
 from collections.abc import Callable
 from contextlib import suppress
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -407,7 +407,7 @@ async def capture_comparison_frames(
     # niet mee, en na 50 jobs stopte de meting anders voorgoed.
     completed = database.fetch_one(
         "SELECT COUNT(*) AS aantal FROM kwaliteitsmeting WHERE soort='vergelijking' "
-        "AND datetime(gemaakt_op)>=datetime('now','-7 days')"
+        "AND gemaakt_op>=?", ((datetime.now(UTC) - timedelta(days=7)).isoformat(),),
     )
     if completed is not None and int(completed["aantal"]) >= 50:
         return {"bron": None, "resultaat": None, "vmaf": None}

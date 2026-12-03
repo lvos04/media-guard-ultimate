@@ -71,6 +71,7 @@ async def test_na_noodstop_niet_te_traag(
     assert await asyncio.wait_for(task, timeout=30) is True
 
 
+@pytest.mark.alleen_sqlite  # schrijft app.db met sqlite3
 @pytest.mark.asyncio
 async def test_onbekend_schema_stopt_het_eigen_mediaproces(tmp_path, monkeypatch) -> None:
     database, job_id = _slow_case(tmp_path, monkeypatch)

@@ -121,9 +121,12 @@ def _gate(database: Any, job_id: int, source: Path, result: Path, timeout: float
 def _gpu_job(tmp_path: Path) -> tuple[Any, Any, int]:
     database, configured, _source, job_id = _case(tmp_path, "sdr-meertalig.mkv")
     _naar_gpu(database, job_id)
-    database.execute(
-        "UPDATE besluit SET payload=json_set(payload,'$.herstel_hdr_na',json('false')) "
-        "WHERE id=(SELECT besluit_id FROM job WHERE id=?)", (job_id,))
+    row = database.fetch_one(
+        "SELECT b.id, b.payload FROM besluit b JOIN job j ON j.besluit_id=b.id WHERE j.id=?",
+        (job_id,))
+    payload = json.loads(row["payload"])
+    payload["herstel_hdr_na"] = False
+    database.execute("UPDATE besluit SET payload=? WHERE id=?", (json.dumps(payload), row["id"]))
     return database, configured, job_id
 
 

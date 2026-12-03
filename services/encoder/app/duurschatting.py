@@ -9,6 +9,7 @@ krijgt zo vooraf "± 23 uur" in plaats van pas tijdens het encoderen.
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 # Realtimefactor (film-seconden per wandklok-seconde) als er nog niets gemeten is.
@@ -43,20 +44,30 @@ def _probe(raw: object) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def seconds_between(start: Any, end: Any) -> float:
+    """Zoals ``(julianday(eind)-julianday(start))*86400`` in SQLite; onleesbaar telt als 0."""
+    try:
+        return (datetime.fromisoformat(str(end))
+                - datetime.fromisoformat(str(start))).total_seconds()
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def measured_speeds(database: Any) -> dict[tuple[str, str, str], float]:
     """Gemeten realtimefactor per (baan, encoder, resolutie) over de laatste 30 dagen."""
     rows = database.fetch_all(
         """
         SELECT j.baan,b.encoder,f.probe,
-               (julianday(j.klaar_op)-julianday(j.gestart_op))*86400 AS seconden
+               j.gestart_op,j.klaar_op
         FROM job j JOIN bestand f ON f.id=j.bestand_id JOIN besluit b ON b.id=j.besluit_id
         WHERE j.status IN ('klaar','gecommit','wacht_op_commit') AND j.gestart_op IS NOT NULL
-          AND j.klaar_op IS NOT NULL AND j.klaar_op>=datetime('now','-30 days')
-        """
+          AND j.klaar_op IS NOT NULL AND j.klaar_op>=?
+        """,
+        ((datetime.now(UTC) - timedelta(days=30)).isoformat(),),
     )
     totals: dict[tuple[str, str, str], list[float]] = {}
     for row in rows:
-        seconds = float(row["seconden"] or 0)
+        seconds = seconds_between(row["gestart_op"], row["klaar_op"])
         probe = _probe(row["probe"])
         media = float(probe.get("duration") or 0)
         if seconds < 30 or media <= 0:

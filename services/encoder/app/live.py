@@ -29,7 +29,7 @@ def _queue_counts(database: Database) -> dict[str, int]:
         SELECT SUM(CASE WHEN status='wacht' THEN 1 ELSE 0 END) AS wachtend,
                SUM(CASE WHEN status IN ('bezig','verifieren') THEN 1 ELSE 0 END) AS bezig,
                SUM(CASE WHEN status='wacht_op_commit' THEN 1 ELSE 0 END) AS wacht_op_commit,
-               SUM(CASE WHEN status IN {DONE_SQL} AND datetime(klaar_op)>=datetime(?)
+               SUM(CASE WHEN status IN {DONE_SQL} AND klaar_op>=?
                         THEN 1 ELSE 0 END) AS klaar_vandaag,
                SUM(CASE WHEN status='mislukt' THEN 1 ELSE 0 END) AS fouten
         FROM job

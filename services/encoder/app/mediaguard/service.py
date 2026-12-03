@@ -728,12 +728,13 @@ def mark_committed(
     if library is not None and snapshot.get("size") and row["mg_staged_grootte"]:
         database.execute(
             "INSERT INTO besparing(job_id,library_id,bytes_voor,bytes_na,dag) "
-            "VALUES (?,?,?,?,date('now'))",
+            "VALUES (?,?,?,?,?)",
             (
                 job_id,
                 int(library["library_id"]),
                 int(snapshot["size"]),
                 int(row["mg_staged_grootte"]),
+                datetime.now(UTC).date().isoformat(),
             ),
         )
     database.execute(

@@ -516,6 +516,7 @@ def test_herstartlus_eindigt_na_drie_onderbrekingen_als_mislukt(tmp_path: Path) 
     assert "3×" in str(row["fout"])
 
 
+@pytest.mark.alleen_sqlite  # schrijft app.db met sqlite3
 def test_geen_nieuwe_encode_als_werkgeheugen_te_vol_raakt(tmp_path: Path) -> None:
     """Rapport 2: RAM liep naar 89% en processen werden gestopt; start dan niets nieuws."""
     import sqlite3

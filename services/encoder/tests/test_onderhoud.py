@@ -137,6 +137,7 @@ def test_weekonderhoud_en_drie_identieke_fouten(tmp_path: Path) -> None:
     assert record_failure(database, job_id, "zelfde fout", "ExecutionError") == 3
 
 
+@pytest.mark.alleen_sqlite  # SQLite-facade (mapsloten, BEGIN, app.db); PG: test_db_pg.py
 @pytest.mark.parametrize("transactie", ["BEGIN", "BEGIN IMMEDIATE"])
 def test_weekonderhoud_stelt_bezet_slot_uit_en_haalt_het_in(tmp_path, transactie):
     database, _, job = _case(tmp_path)
@@ -159,6 +160,7 @@ def test_weekonderhoud_stelt_bezet_slot_uit_en_haalt_het_in(tmp_path, transactie
     assert not weekly_database_maintenance(database)
 
 
+@pytest.mark.alleen_sqlite  # SQLite-facade (mapsloten, BEGIN, app.db); PG: test_db_pg.py
 def test_wachtende_schrijver_laat_mapsloten_vrij_en_herleest_schema(tmp_path, monkeypatch):
     import fcntl
     from threading import Event
@@ -231,6 +233,7 @@ def test_bezette_map_leidt_tot_begrensd_opnieuw_reserveren(tmp_path, monkeypatch
     assert pogingen <= 12
 
 
+@pytest.mark.alleen_sqlite  # SQLite-facade (mapsloten, BEGIN, app.db); PG: test_db_pg.py
 @pytest.mark.usefixtures("ruime_cache")
 def test_opslagbewaking_gebruikt_grenzen_van_de_schrijftransactie(tmp_path, monkeypatch):
     db, configured, _ = _case(tmp_path)
@@ -252,6 +255,7 @@ def test_opslagbewaking_gebruikt_grenzen_van_de_schrijftransactie(tmp_path, monk
     assert db.fetch_one("SELECT gepauzeerd FROM worker_config WHERE baan='cpu'")[0] == 1
 
 
+@pytest.mark.alleen_sqlite  # SQLite-facade (mapsloten, BEGIN, app.db); PG: test_db_pg.py
 @pytest.mark.usefixtures("ruime_cache")
 @pytest.mark.parametrize("herstel", [False, True], ids=["uitval", "herstel"])
 def test_wachtende_opslagcontrole_behoudt_actuele_pauzes(tmp_path, monkeypatch, herstel):
@@ -288,6 +292,7 @@ def test_wachtende_opslagcontrole_behoudt_actuele_pauzes(tmp_path, monkeypatch, 
         assert all(baan["reason"].startswith("automatisch: opslag") for baan in banen.values())
 
 
+@pytest.mark.alleen_sqlite  # SQLite-facade (mapsloten, BEGIN, app.db); PG: test_db_pg.py
 @pytest.mark.parametrize("wijziging", ["onbekend", "teruggezet"])
 def test_backup_wordt_alleen_bij_de_gekopieerde_database_geregistreerd(
     tmp_path, monkeypatch, wijziging
@@ -322,6 +327,7 @@ def test_backup_wordt_alleen_bij_de_gekopieerde_database_geregistreerd(
         assert current.execute("SELECT count(*) FROM backup_status").fetchone() == (0,)
 
 
+@pytest.mark.alleen_sqlite  # SQLite-facade (mapsloten, BEGIN, app.db); PG: test_db_pg.py
 def test_weekonderhoud_toetst_schema_in_het_exclusieve_slot(tmp_path, monkeypatch):
     from app.db import SchemaTooNew
 
@@ -342,6 +348,7 @@ def test_weekonderhoud_toetst_schema_in_het_exclusieve_slot(tmp_path, monkeypatc
         assert expected and list(check.iterdump()) == expected
 
 
+@pytest.mark.alleen_sqlite  # SQLite-facade (mapsloten, BEGIN, app.db); PG: test_db_pg.py
 def test_uurcyclus_neemt_sqlite_slot_buiten_de_mapsloten(tmp_path, monkeypatch):
     import fcntl
 
@@ -377,6 +384,7 @@ def test_uurcyclus_neemt_sqlite_slot_buiten_de_mapsloten(tmp_path, monkeypatch):
     assert db.fetch_one("SELECT 1 FROM onderhoud_status WHERE sleutel='sqlite_weekonderhoud'")
 
 
+@pytest.mark.alleen_sqlite  # SQLite-facade (mapsloten, BEGIN, app.db); PG: test_db_pg.py
 def test_wachtrijindex_blijft_snel_bij_honderdduizend_jobs(tmp_path: Path) -> None:
     database, _configured, _job_id = _case(tmp_path)
     with database.connection() as connection:

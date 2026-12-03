@@ -90,6 +90,7 @@ def beeldtijden(path: Path) -> list[float]:
     ]
 
 
+@pytest.mark.alleen_sqlite  # encoder in eigen proces op app.db
 @pytest.mark.parametrize("gepland", [True, False], ids=["gepland", "onverwacht"])
 def test_hervat_echte_encode_na_processtop(tmp_path: Path, gepland: bool) -> None:
     db, settings, source, job = _case(tmp_path)

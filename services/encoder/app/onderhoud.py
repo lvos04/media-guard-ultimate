@@ -280,8 +280,12 @@ def weekly_database_maintenance(database: Database, now: datetime | None = None)
             # Een claim of een andere onderhoudsronde kan de voorcontrole zijn ingehaald.
             if not _weekonderhoud_nodig(conn, current):
                 return False
-            conn.execute("PRAGMA optimize")
-            conn.execute("VACUUM")
+            if database.dialect == "postgresql":
+                # PG: autovacuum doet het grove werk; ANALYZE houdt de planner bij.
+                conn.execute("VACUUM (ANALYZE)")
+            else:
+                conn.execute("PRAGMA optimize")
+                conn.execute("VACUUM")
             conn.execute(
                 """
                 INSERT INTO onderhoud_status(sleutel,laatst_op,resultaat)
@@ -386,7 +390,9 @@ def run_maintenance(database: Database, settings: Settings) -> None:
         else None
     )
     if (
-        automatic is not None
+        # PG: het schema encode zit in de back-up van de hele database (S7a), niet in app.db.
+        database.dialect == "sqlite"
+        and automatic is not None
         and int(automatic["ingeschakeld"])
         and (last_backup is None or now - last_backup >= timedelta(days=1))
     ):

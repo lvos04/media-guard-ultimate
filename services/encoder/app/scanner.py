@@ -53,10 +53,13 @@ SCANTELLING_GEREGISTREERD = f"""EXISTS (
     AND waarde=CAST(s.library_id AS TEXT) AND tijd=s.gestart_op
 )"""
 # Een eerdere schrijver kon een lager totaal opslaan dan de bijdragen bewijzen.
-SCANTELLING_NIEUW = "MAX(COALESCE(s.nieuw,0), COALESCE(SUM(b.nieuw),0))"
-SCANTELLING_GEWIJZIGD = "MAX(COALESCE(s.gewijzigd,0), COALESCE(SUM(b.gewijzigd),0))"
+# Scalaire MAX(a,b) bestaat niet in PostgreSQL (GREATEST niet in SQLite): CASE werkt in beide.
+SCANTELLING_NIEUW = ("CASE WHEN COALESCE(s.nieuw,0) > COALESCE(SUM(b.nieuw),0) "
+                     "THEN COALESCE(s.nieuw,0) ELSE COALESCE(SUM(b.nieuw),0) END")
+SCANTELLING_GEWIJZIGD = ("CASE WHEN COALESCE(s.gewijzigd,0) > COALESCE(SUM(b.gewijzigd),0) "
+                         "THEN COALESCE(s.gewijzigd,0) ELSE COALESCE(SUM(b.gewijzigd),0) END")
 SCANTELLING_ONVOLLEDIG = f"""(s.id IS NOT NULL AND (
-    COALESCE(s.fout LIKE 'telling onvolledig%', 0) OR NOT {SCANTELLING_GEREGISTREERD}
+    COALESCE(s.fout LIKE 'telling onvolledig%', FALSE) OR NOT {SCANTELLING_GEREGISTREERD}
     OR COALESCE(SUM(b.nieuw),0)>s.nieuw OR COALESCE(SUM(b.gewijzigd),0)>s.gewijzigd
     OR EXISTS (SELECT 1 FROM bestand f
                WHERE f.library_id=s.library_id AND f.gescand_op=s.gestart_op AND f.aanwezig=1
@@ -177,7 +180,7 @@ class _ScanBijdragen:
         # zien is vastgelegd. De huidige mtime vertelt niets over de vorige meting.
         ontbrekend = conn.execute(
             """INSERT INTO scan_bijdrage(scan_id,bestand_id,nieuw,gewijzigd)
-               SELECT ?,id,COALESCE(eerste_gezien >= ?,0),0 FROM bestand
+               SELECT ?,id,CASE WHEN eerste_gezien >= ? THEN 1 ELSE 0 END,0 FROM bestand
                WHERE library_id=? AND gescand_op=? AND aanwezig=1
                ON CONFLICT(scan_id,bestand_id) DO NOTHING""",
             (self.scan_id, self.gestart_op, summary.library_id, self.gestart_op),
@@ -202,9 +205,9 @@ class _ScanBijdragen:
         self.ongekoppeld_gewijzigd = summary.gewijzigd - gewijzigd
         conn.execute(
             "UPDATE scan_run SET nieuw=?,gewijzigd=?,"
-            "fout=CASE WHEN ? AND fout IS NULL THEN 'telling onvolledig: eerdere scanner' "
+            "fout=CASE WHEN ?=1 AND fout IS NULL THEN 'telling onvolledig: eerdere scanner' "
             "ELSE fout END WHERE id=?",
-            (summary.nieuw, summary.gewijzigd, summary.telling_onvolledig, self.scan_id),
+            (summary.nieuw, summary.gewijzigd, int(bool(summary.telling_onvolledig)), self.scan_id),
         )
         if vanaf_begin:
             conn.execute(
@@ -364,9 +367,10 @@ def _scan_library_locked(
             with database.connection() as conn, conn:
                 try:
                     scan_id = conn.execute(
-                        "INSERT INTO scan_run(library_id,status,gestart_op) VALUES (?, 'bezig', ?)",
+                        "INSERT INTO scan_run(library_id,status,gestart_op) VALUES (?, 'bezig', ?) "
+                        "RETURNING id",
                         (library_id, started_at),
-                    ).lastrowid
+                    ).fetchone()[0]
                 except sqlite3.IntegrityError as exc:
                     raise ScanError("Voor deze library draait al een scan") from exc
                 if scan_id is None:
@@ -836,6 +840,7 @@ def _store_analysis(
                 device,inode,aanwezig,eerste_gezien,stabiel_vanaf,scan_status,
                 profiel_fingerprint
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 'gereed', ?)
+            RETURNING id
             """,
             (
                 library_id,
@@ -853,9 +858,10 @@ def _store_analysis(
                 profile_fingerprint,
             ),
         )
-        if cursor.lastrowid is None:
+        inserted = cursor.fetchone()
+        if inserted is None or inserted[0] is None:
             raise sqlite3.DatabaseError("Nieuw catalogusbestand heeft geen id")
-        bestand_id = cursor.lastrowid
+        bestand_id = int(inserted[0])
     else:
         bestand_id = int(existing["id"])
         connection.execute(

@@ -398,6 +398,7 @@ def test_hardlink_wordt_in_handoff_gemeld_niet_verbroken(
     assert source.stat().st_ino == seed.stat().st_ino  # hardlink intact
 
 
+@pytest.mark.alleen_sqlite  # leest sqlite_master; PG-schema komt uit 100_basis
 def test_migratie_016_is_additief(tmp_path: Path) -> None:
     configured = container_settings(tmp_path)
     configured.config_root.mkdir(parents=True)

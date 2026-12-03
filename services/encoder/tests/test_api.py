@@ -123,8 +123,8 @@ def test_library_scanschema_en_status_zijn_via_api_bedienbaar(
     library_id = _add_library(client, database, media)
     database.execute(
         "INSERT INTO besparing(library_id,bytes_voor,bytes_na,dag) "
-        "VALUES (?,?,?,date('now'))",
-        (library_id, 10_000, 6_000),
+        "VALUES (?,?,?,?)",
+        (library_id, 10_000, 6_000, datetime.now(UTC).date().isoformat()),
     )
 
     library = next(
@@ -185,8 +185,8 @@ def test_library_verwijderen_ruimt_pipelinehistorie_op_en_laat_media_staan(
     )
     database.execute(
         "INSERT INTO besparing(job_id,library_id,bytes_voor,bytes_na,dag) "
-        "VALUES (?,?,100,80,date('now'))",
-        (job_id, library_id),
+        "VALUES (?,?,100,80,?)",
+        (job_id, library_id, datetime.now(UTC).date().isoformat()),
     )
     analysis_id = database.execute_insert(
         """
@@ -908,6 +908,7 @@ def test_gpu_monitor_mislukking_is_niet_fataal(monkeypatch: pytest.MonkeyPatch) 
     assert "niet geïnstalleerd" in monitor.latest["fout"]
 
 
+@pytest.mark.alleen_sqlite  # back-up van app.db; PG-back-up is S7a
 def test_backup_wordt_met_checksum_en_integriteitscontrole_getest(
     api_case: tuple[TestClient, Database, Settings, Path],
 ) -> None:

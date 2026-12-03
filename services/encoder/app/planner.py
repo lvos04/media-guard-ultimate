@@ -352,8 +352,10 @@ def _recover_orphaned_jobs(database: Database, settings: Settings,
         try:
             checkpoint = Hervatpunt.lees(cache)
             if checkpoint is not None:
-                database.execute("UPDATE job SET percent=MAX(COALESCE(percent,0),?) WHERE id=?",
-                                 (checkpoint.percent, job_id))
+                database.execute(
+                    "UPDATE job SET percent=CASE WHEN COALESCE(percent,0) > ? "
+                    "THEN COALESCE(percent,0) ELSE ? END WHERE id=?",
+                    (checkpoint.percent, checkpoint.percent, job_id))
                 continue
             if eerder_geverifieerd(database, cache, job_id):
                 continue
@@ -700,9 +702,9 @@ class Planner:
                     connection.execute(
                         """
                         SELECT COUNT(*) FROM job j JOIN bestand f ON f.id=j.bestand_id
-                        WHERE f.library_id=? AND date(j.gestart_op)=date('now')
+                        WHERE f.library_id=? AND substr(j.gestart_op,1,10)=?
                         """,
-                        (int(row["library_id"]),),
+                        (int(row["library_id"]), datetime.now(UTC).date().isoformat()),
                     ).fetchone()[0]
                 )
                 if (
