@@ -115,15 +115,27 @@ async def run_measure(command: list[str], *, prefix: list[str] | None = None,
 # beginpunt (beeld k naast beeld k), zelfde schaal, bereik (limited) en 10-bit-formaat.
 NORMALIZE = ("setpts=PTS-STARTPTS,scale=1920:1080:flags=bicubic:out_range=tv,"
              "format=yuv420p10le")
+# MG-138: een mp4 telt in 1/24000 s, een mkv in hele milliseconden. Standaard koppelt de
+# vergelijking een beeld aan het laatste bronbeeld met een tijd <= de zijne; ligt de afgeronde
+# mkv-tijd net vóór de exacte mp4-tijd, dan was dat het vorige beeld (VMAF 25-58 bij een
+# foutloze encode). 'nearest' koppelt aan het dichtstbijzijnde bronbeeld.
+PAIRING = "ts_sync_mode=nearest"
 
 
 async def video_timing(path: Path) -> tuple[float, float | None]:
     """(begin van het beeldspoor ten opzichte van de bestandsstart, beeldsnelheid).
-    (0.0, None) als ffprobe het niet kan zeggen; dan blijft de oude uitlijning."""
+    (0.0, None) als ffprobe het niet kan zeggen; dan blijft de oude uitlijning.
+
+    Het begin komt uit de eerste beeldpakketten zelf (laagste pts, ook bij B-beelden), niet
+    uit ``stream.start_time``: begint het beeld laat (MG-138: 1,5 s na de audio) en zijn de
+    AV1-pakketten groot, dan ziet ffprobe het beeld niet in zijn proefvenster en vult het de
+    bestandsstart in. De meting zocht dan 1,5 s naast het resultaat (VMAF 5 bij een goede
+    encode)."""
     try:
         process = await asyncio.create_subprocess_exec(
-            "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
-            "stream=start_time,r_frame_rate:format=start_time", "-of", "json", str(path),
+            "ffprobe", "-v", "error", "-select_streams", "v:0", "-read_intervals", "%+#32",
+            "-show_entries", "packet=pts_time:stream=r_frame_rate:format=start_time",
+            "-of", "json", str(path),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
     except OSError:
         return 0.0, None
@@ -131,7 +143,9 @@ async def video_timing(path: Path) -> tuple[float, float | None]:
         output, _ = await asyncio.wait_for(process.communicate(), timeout=60)
         data = json.loads(output or b"{}")
         stream = data["streams"][0]
-        offset = float(stream["start_time"]) - float(data["format"]["start_time"])
+        first = min(float(p["pts_time"]) for p in data["packets"]
+                    if p.get("pts_time") not in (None, "N/A"))
+        offset = first - float(data["format"]["start_time"])
     except TimeoutError:
         with suppress(ProcessLookupError):
             process.kill()
@@ -240,7 +254,7 @@ async def vmaf_sample(
         *await aligned_inputs(result, source, start_second, sample_duration,
                               result_start_second),
         "-lavfi",
-        f"[0:v]{NORMALIZE}[a];[1:v]{NORMALIZE}[b];[a][b]libvmaf=n_threads=4",
+        f"[0:v]{NORMALIZE}[a];[1:v]{NORMALIZE}[b];[a][b]libvmaf=n_threads=4:{PAIRING}",
         "-f",
         "null",
         "-",
@@ -284,7 +298,8 @@ async def ssim_sample(
     """SSIM van één steekproef: (score, None) of (None, Nederlandse reden)."""
     command = [
         "ffmpeg", "-hide_banner", *await aligned_inputs(result, source, start_second, duration),
-        "-lavfi", f"[0:v]{NORMALIZE}[a];[1:v]{NORMALIZE}[b];[a][b]ssim", "-f", "null", "-",
+        "-lavfi", f"[0:v]{NORMALIZE}[a];[1:v]{NORMALIZE}[b];[a][b]ssim={PAIRING}",
+        "-f", "null", "-",
     ]
     code, output, problem = await run_measure(command, prefix=prefix, timeout=timeout)
     if problem:
