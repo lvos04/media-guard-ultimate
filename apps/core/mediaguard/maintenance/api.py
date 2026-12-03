@@ -149,11 +149,14 @@ def _create_backup(ctx: AppContext, kind: str, actor: str) -> dict[str, Any]:
         try:
             # Hersteltests vóór het startslot (MG-138): onder het slot liepen ze voor alle
             # back-ups achter elkaar en hield de kern /config/core 20 minuten exclusief vast.
-            for db in sorted(_backup_dir(ctx).glob("mediaguard-auto-*.db")):
-                if ".encode-" not in db.name and _published(db):
-                    _backup_ok(ctx, db, wait=True)
+            # De sha256 ook nu: een geteste back-up die later beschadigde, mag geen goede
+            # wegdrukken (de bewaarde uitkomst zegt alleen iets over de bytes van toen).
+            intact = {db.name: _stamp(db, db.with_suffix(".json"))
+                      for db in sorted(_backup_dir(ctx).glob("mediaguard-auto-*.db"))
+                      if ".encode-" not in db.name and _published(db)
+                      and _backup_ok(ctx, db, wait=True) and _intact(db)}
             with ctx.db.startup_lock():  # niet tijdens een terugzetactie; nu alleen opruimen
-                _prune(ctx)
+                _prune(ctx, intact=intact)
         except OSError:  # de back-up zelf is gelukt; opruimen lukt de volgende keer
             import logging
 
@@ -233,16 +236,27 @@ def verified(db: Path, meta: dict[str, Any] | None = None) -> bool:
         return False
 
 
+def _intact(db: Path, meta: dict[str, Any] | None = None) -> bool:
+    meta = _meta(db) if meta is None else meta
+    try:
+        return bool(meta) and _sha256(db) == meta.get("sha256")
+    except OSError:
+        return False
+
+
 def _auto_day(db: Path) -> str:
     """Dag (UTC) uit de naam ``mediaguard-auto-20261108T021500Z.db``."""
     stamp = db.stem.removeprefix("mediaguard-auto-")
     return stamp[:8] if stamp[:8].isdigit() else stamp
 
 
-def _prune(ctx: AppContext, now: float | None = None) -> dict[str, int]:
+def _prune(ctx: AppContext, now: float | None = None, *,
+           intact: dict[str, tuple] | None = None) -> dict[str, int]:
     """Bewaar de nieuwste N *gecontroleerde* automatische back-ups. Niet-gecontroleerde
     (half, afgekapt of zonder metadata) tellen niet mee en verdwijnen na een uur; ze kunnen
-    zo nooit een goede back-up wegdrukken."""
+    zo nooit een goede back-up wegdrukken. ``intact``: vóór het startslot getest en met
+    kloppende sha256 (naam -> stempel); dan hier geen hersteltest en geen hash onder het slot.
+    Zonder ``intact`` test en hasht deze functie zelf (niet onder het startslot aanroepen)."""
     import time
 
     now = time.time() if now is None else now
@@ -255,7 +269,9 @@ def _prune(ctx: AppContext, now: float | None = None) -> dict[str, int]:
             continue
         meta = _meta(db)
         if _published(db, meta):
-            if _backup_ok(ctx, db, meta, wait=True):
+            if (intact.get(db.name) == _stamp(db, db.with_suffix(".json"))
+                    if intact is not None
+                    else _backup_ok(ctx, db, meta, wait=True) and _intact(db, meta)):
                 good.append(db)
             # Bij een onbesliste proef kunnen dit de laatste herstelbare bytes zijn.
             continue
@@ -348,12 +364,13 @@ def _check_state(ctx: AppContext) -> dict[str, Any]:
 
 
 def _save_checks(state: dict[str, Any]) -> None:
-    """Onder ``state["lock"]``. Alleen bestaande back-ups; klaarzetten verloopt en blijft weg."""
+    """Onder ``state["lock"]``. Alleen gelukte tests van bestaande back-ups: een mislukte
+    (misschien tijdelijke) fout krijgt na een herstart een nieuwe test; klaarzetten verloopt."""
     import os
 
     folder: Path = state["folder"]
     rows = {key: {"stamp": stamp, "ok": ok} for key, (stamp, ok) in state["done"].items()
-            if not key.startswith("klaargezet:")
+            if ok and not key.startswith("klaargezet:")
             and ((folder / key).exists() or preupdate.find(folder / preupdate.FOLDER, key))}
     tmp = folder / (CHECKS_FILE + ".part")
     try:
@@ -380,15 +397,20 @@ def _checked(ctx: AppContext, key: str, stamp: tuple, check: Any, *,
             state["todo"][key] = (stamp, check)
         if not state["busy"]:
             state["busy"] = True
-            threading.Thread(target=_run_checks, args=(state,), name="backup-hersteltest",
-                             daemon=True).start()
+            try:
+                threading.Thread(target=_run_checks, args=(state,), name="backup-hersteltest",
+                                 daemon=True).start()
+            except RuntimeError:  # geen draad te starten: later opnieuw, nooit vastlopen
+                state["busy"] = False
+                logging.getLogger(__name__).warning("hersteltest niet gestart")
+                return None
         while wait:
             state["cond"].wait()
             hit = state["done"].get(key)
             if hit is not None and hit[0] == stamp:
                 return hit[1]
-            if key not in state["todo"] and not state["busy"]:
-                return False  # vervangen door een nieuwere aanvraag die ook al klaar is
+            if not state["busy"]:
+                return False  # vervangen door een nieuwere aanvraag, of de werkdraad stopte
     return None
 
 
@@ -403,25 +425,33 @@ def forget_check(ctx: AppContext, key: str) -> None:
 def _run_checks(state: dict[str, Any]) -> None:
     """Eén hersteltest tegelijk (wachtrij), met de laagste CPU- en I/O-voorrang, zodat de
     achtergrondcontrole de schijf en de live database niet overbelast."""
-    _low_priority()
-    while True:
-        with state["lock"]:
-            if not state["todo"]:
-                state["busy"] = False
+    stopped = False
+    try:
+        _low_priority()
+        while True:
+            with state["lock"]:
+                if not state["todo"]:
+                    state["busy"], stopped = False, True  # in hetzelfde slot als de controle
+                    state["cond"].notify_all()
+                    return
+                key, (stamp, check) = state["todo"].popitem()
+                state["running"] = (key, stamp)
+            try:
+                ok = bool(check())
+            except Exception:  # noqa: BLE001 - een mislukte controle is 'niet bevestigd'
+                logging.getLogger(__name__).exception("hersteltest van %s mislukt", key)
+                ok = False
+            with state["lock"]:
+                state["done"][key] = (stamp, ok)
+                state["running"] = None
+                _save_checks(state)
                 state["cond"].notify_all()
-                return
-            key, (stamp, check) = state["todo"].popitem()
-            state["running"] = (key, stamp)
-        try:
-            ok = bool(check())
-        except Exception:  # noqa: BLE001 - een mislukte controle is 'niet bevestigd'
-            logging.getLogger(__name__).exception("hersteltest van %s mislukt", key)
-            ok = False
-        with state["lock"]:
-            state["done"][key] = (stamp, ok)
-            state["running"] = None
-            _save_checks(state)
-            state["cond"].notify_all()
+    finally:  # ook bij een onverwachte fout: wachtrij vrij, wachtenden wakker
+        if not stopped:
+            with state["lock"]:
+                state["busy"] = False
+                state["running"] = None
+                state["cond"].notify_all()
 
 
 def _backup_ok(ctx: AppContext, db: Path, meta: dict[str, Any] | None = None, *,
@@ -533,12 +563,14 @@ def backup_now(principal: Principal = Depends(require_operator),
 
 
 @router.post("/backups/{name}/hersteltest")
-def retest_backup(name: str, _: Principal = Depends(require_operator),
+def retest_backup(name: str, principal: Principal = Depends(require_operator),
                   ctx: AppContext = Depends(get_app_context)) -> dict[str, Any]:
     """Nieuwe hersteltest op verzoek; de lijst toont tot dan 'bezig'."""
     if _pre_update_path(ctx, name) is None:
         _backup_path(ctx, name)
     forget_check(ctx, name)
+    audit(ctx.db, actor=principal.actor, action="backup.retest", target_type="backup",
+          target_id=name)
     return {"ok": True, "message_nl": "Hersteltest aangevraagd; vernieuw de lijst straks"}
 
 

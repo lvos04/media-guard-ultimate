@@ -1,6 +1,6 @@
 """MG-138: houdt de kern /config/core exclusief vast (nachtronde of back-up), dan wachten de
-planner en de integratiebewaking netjes: één logregel met de houder, geen traceback per ronde,
-en de event loop blijft vrij (de engine meldt zich niet als onbereikbaar)."""
+planner, de integratiebewaking en de scanscheduler netjes: één logregel met de houder, geen
+traceback per ronde, en de event loop blijft vrij (de engine meldt zich niet als onbereikbaar)."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from test_planner import _planner_case
 from app import db as db_module
 from app.integraties import IntegrationMonitor
 from app.planner import LANE_BLOCK_REASON, Planner
+from app.scanscheduler import LibraryScanScheduler
 
 
 async def _loop_vrij(seconden: float) -> float:
@@ -39,6 +40,7 @@ async def test_planner_en_bewaking_wachten_netjes_op_een_bezet_mapslot(tmp_path,
                       machine_guard=lambda _lane: (False, "test: geen claims"))
     planner._wake = asyncio.Event()
     monitor = IntegrationMonitor(database, configured)
+    scans = LibraryScanScheduler(database)
     rondes = 0
     echte_tick = planner.tick
 
@@ -52,21 +54,23 @@ async def test_planner_en_bewaking_wachten_netjes_op_een_bezet_mapslot(tmp_path,
     fcntl.flock(houder, fcntl.LOCK_EX)
     try:
         taken = [asyncio.ensure_future(planner._loop_until_stopped(0.05)),
-                 asyncio.ensure_future(monitor.run_forever())]
+                 asyncio.ensure_future(monitor.run_forever()),
+                 asyncio.ensure_future(scans.run_forever(interval=0.05))]
         grootste = await _loop_vrij(2.0)
         assert grootste < 1.0, grootste
         assert rondes == 0  # de planner stelt zijn ronde uit
     finally:
         os.close(houder)
     await asyncio.sleep(0.3)  # slot vrij: de volgende ronde loopt weer
-    planner.stopping = monitor.stopping = True
+    planner.stopping = monitor.stopping = scans.stopping = True
     planner._wake.set()
     await asyncio.wait_for(taken[0], 30)
     taken[1].cancel()
+    await asyncio.wait_for(taken[2], 5)
     assert rondes >= 1
     assert not [r for r in caplog.records if r.exc_info], "geen traceback per ronde"
     uitgesteld = [r.getMessage() for r in caplog.records if "uitgesteld" in r.getMessage()]
-    assert len(uitgesteld) == 2, uitgesteld  # één regel per onderdeel per wachtperiode
+    assert len(uitgesteld) == 3, uitgesteld  # één regel per onderdeel per wachtperiode
     assert all(f"houder: {database.path.parent}: pid {os.getpid()} (exclusief" in m
                for m in uitgesteld)
     assert any("Planner-tick: mapslot weer vrij" in r.getMessage() for r in caplog.records)

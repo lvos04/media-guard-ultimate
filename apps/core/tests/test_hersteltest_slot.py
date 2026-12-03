@@ -20,6 +20,8 @@ import threading
 import time
 from contextlib import closing
 
+import pytest
+
 from mediaguard.db import utcnow
 from mediaguard.maintenance import api as maint
 from mediaguard.mediaserver import service as S
@@ -106,6 +108,8 @@ def test_nieuwe_hersteltest_op_verzoek(client, ctx, monkeypatch):
     assert r.status_code == 200, r.text
     assert _wacht_op(client, naam)["verification"] == "ok"
     assert [a["naam"] for a in aanroepen] == [naam]
+    assert ctx.db.fetch_dicts("SELECT target_id FROM audit_events WHERE action='backup.retest'"
+                              ) == [{"target_id": naam}]
     assert client.post("/api/v1/backups/onzin.db/hersteltest").status_code == 422
 
 
@@ -186,3 +190,88 @@ def test_lopende_hersteltest_wordt_niet_nog_eens_achteraan_gezet(client, ctx, mo
     assert _wacht_op(client, naam)["verification"] == "ok"
     time.sleep(0.3)
     assert aanroepen == [naam]
+
+
+def _auto(ctx, stamps: list[str]) -> list:
+    folder, out = ctx.settings.backup_dir, []
+    for stamp in stamps:
+        meta = maint.create_backup(ctx, kind="manual")
+        src = folder / meta["file"]
+        dest = folder / f"mediaguard-auto-{stamp}.db"
+        src.rename(dest)
+        meta["file"] = dest.name
+        dest.with_suffix(".json").write_text(json.dumps(meta))
+        src.with_suffix(".json").unlink()
+        out.append(dest)
+    return out
+
+
+def test_hersteltest_op_verzoek_vlak_voor_opruimen_geen_proef_onder_het_slot(ctx, monkeypatch):
+    """Review ronde 1: een aanvraag (forget_check) tussen de testronde en het opruimen liet
+    _prune de proef alsnog onder het exclusieve startslot draaien (fout C opnieuw)."""
+    oud = _auto(ctx, ["20261101T041500Z", "20261102T041500Z"])
+    aanroepen = _tel_controles(monkeypatch, ctx)
+    echte = maint._prune
+
+    def eerst_vergeten(c, *args, **kw):
+        for db in oud:
+            maint.forget_check(c, db.name)
+        return echte(c, *args, **kw)
+
+    monkeypatch.setattr(maint, "_prune", eerst_vergeten)
+    maint.create_backup(ctx, kind="auto")
+    time.sleep(0.5)  # een eventueel ingeplande test zou nu lopen
+    assert len(aanroepen) == 3 and all(a["mapslot_vrij"] for a in aanroepen), aanroepen
+    assert all(p.exists() for p in oud)
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_wachtrij_blijft_niet_bezet_als_de_werkdraad_stopt(ctx, monkeypatch):
+    db = ctx.settings.backup_dir / maint.create_backup(ctx, kind="manual")["file"]
+    echte = maint._save_checks
+
+    def stuk(state):
+        raise RuntimeError("geen OSError")
+
+    monkeypatch.setattr(maint, "_save_checks", stuk)
+    uit: list = []
+    t = threading.Thread(target=lambda: uit.append(maint._backup_ok(ctx, db, wait=True)),
+                         daemon=True)
+    t.start()
+    t.join(60)
+    assert not t.is_alive() and len(uit) == 1, "wachten zonder einde"
+    state = ctx.services[maint._CHECKS]
+    assert state["busy"] is False and state["running"] is None
+    monkeypatch.setattr(maint, "_save_checks", echte)
+
+    class GeenDraad(threading.Thread):
+        def start(self):
+            raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(maint.threading, "Thread", GeenDraad)
+    maint.forget_check(ctx, db.name)
+    assert maint._backup_ok(ctx, db, wait=True) is None
+    assert state["busy"] is False
+    monkeypatch.undo()
+    maint.forget_check(ctx, db.name)
+    assert maint._backup_ok(ctx, db, wait=True) is True
+
+
+def test_na_de_test_beschadigde_backup_drukt_geen_goede_weg(ctx):
+    """Review ronde 1: de bewaarde uitkomst geldt voor de bytes van toen. Beschadigt een back-up
+    daarna (zelfde grootte en wijzigtijd), dan telt hij niet als goed bij het opruimen."""
+    ctx.config.set("global", "", "backup.retention_count", 2, "t")
+    oudste, kapot = _auto(ctx, ["20261101T041500Z", "20261102T041500Z"])
+    for db in (oudste, kapot):
+        assert maint._backup_ok(ctx, db, wait=True) is True
+    st = kapot.stat()
+    with kapot.open("r+b") as fh:
+        fh.seek(st.st_size // 2)
+        byte = fh.read(1)
+        fh.seek(st.st_size // 2)
+        fh.write(bytes([byte[0] ^ 0xFF]))
+    os.utime(kapot, ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert maint._backup_ok(ctx, kapot) is True  # bewaarde uitkomst: nog steeds 'gelukt'
+    maint.create_backup(ctx, kind="auto")
+    assert oudste.exists(), "goede back-up gewist omdat een beschadigde meetelde"
+    assert kapot.exists()  # niet bevestigd: blijft staan (bestaande regel)
