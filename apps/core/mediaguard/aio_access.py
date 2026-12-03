@@ -12,7 +12,6 @@ import os
 import platform
 import stat
 import sys
-from contextlib import suppress
 from pathlib import Path
 
 # Linux UAPI (linux/landlock.h) op amd64 en arm64.
@@ -22,6 +21,8 @@ NO_NEW_PRIVS = 38
 READ_WRITE_FILE = (1 << 1) | (1 << 2) | (1 << 14)  # write_file, read_file, truncate
 MAKE_ENTRIES = 0x7F << 6  # De zeven opeenvolgende rechten MAKE_CHAR t/m MAKE_SYM.
 DIRECTORY_ACCESS = READ_WRITE_FILE | MAKE_ENTRIES | (1 << 4) | (1 << 5) | (1 << 13)
+# Gelijk aan mediaguard.aio.FORKS (test borgt dat); dit script laadt geen mediaguard-code.
+FORKS = ("sonarr-series", "sonarr-anime", "radarr-films", "radarr-animefilms")
 
 
 class PathRule(ctypes.Structure):
@@ -34,6 +35,18 @@ def _checked(result: int) -> int:
         err = ctypes.get_errno()
         raise OSError(err, os.strerror(err))
     return result
+
+
+def config_access(config: Path, service: str) -> list[Path]:
+    """Appdatamappen met lees- en schrijfrecht per dienst. Onbekende dienst: alleen de
+    gedeelde interne token, zodat een fork nooit bij secrets.key, app.db of een andere fork kan."""
+    if service in FORKS:
+        own = (service,)
+    elif service == "encode":
+        own = ("encode", "logs")
+    else:
+        own = ()
+    return [config / "secrets" / "internal", *(config / name for name in own)]
 
 
 def restrict(config: Path, work: Path, data: Path, service: str = "") -> None:
@@ -50,13 +63,10 @@ def restrict(config: Path, work: Path, data: Path, service: str = "") -> None:
         core = config / "core"
         private = (core.resolve(), (config / "secrets" / "core").resolve())
         # Andere top-level koppelingen blijven bruikbaar voor de media- en GPU-diensten.
-        # Geef nooit een voorouder van de privémap vrij. Binnen appdata zijn alleen de
-        # dienstmappen en de gedeelde interne token nodig. Forksleutels staan al in hun env.
+        # Geef nooit een voorouder van de privémap vrij. Binnen appdata alleen de eigen
+        # dienstmappen en de gedeelde interne token. Forksleutels staan al in hun env.
         paths = [*Path("/").iterdir(), work, data, Path(sys.prefix), Path.cwd(),
-                 config / "secrets" / "internal"]
-        # De webgebruiker kan al niet in een afgeschermde appdatamap.
-        with suppress(PermissionError):
-            paths.extend(p for p in config.iterdir() if p.name not in {"secrets", "core"})
+                 *config_access(config, service)]
         readable = []
         if service in {"encode", "hookguard"}:
             # Alleen de actieve SQLite-bestanden voor de schemavoorcontrole. De bewaker

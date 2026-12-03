@@ -276,6 +276,60 @@ for path in ("/config/core/mediaguard.db", "/config/secrets/internal/token"):
 """)
 
 
+ISOLATION_PROBE = """\
+import sys
+from pathlib import Path
+
+eigen, vreemd = Path(sys.argv[1]), sys.argv[2:]
+for pad in vreemd:
+    try:
+        Path(pad).open("rb").close()
+    except PermissionError:
+        continue
+    raise SystemExit(f"{eigen.name} kan {pad} openen")
+(eigen / "config.xml").open("rb").close()
+proef = eigen / ".afschermproef"
+proef.write_text("x")
+proef.unlink()
+"""
+
+# Buiten de afscherming: een ontbrekend doel (secrets.key ontstaat pas bij de eerste AI-sleutel)
+# tijdelijk aanmaken, anders geeft openen ENOENT en bewijst de proef niets.
+ISOLATION_RUN = """\
+import subprocess, sys
+from pathlib import Path
+
+fork, vreemd = sys.argv[1], sys.argv[2:]
+nieuw = [Path(p) for p in vreemd if not Path(p).exists()]
+for pad in nieuw:
+    pad.write_text("afschermproef")
+try:
+    proc = subprocess.run([sys.executable, "-I", "-m", "mediaguard.aio_access", "/config", "/work",
+                           "/data", fork, sys.executable, "-I", "-c", sys.stdin.read(),
+                           f"/config/{fork}", *vreemd], check=False)
+finally:
+    for pad in nieuw:
+        pad.unlink()
+sys.exit(proc.returncode)
+"""
+
+
+def verify_fork_isolation(name: str) -> list[str]:
+    """R2: een fork (zelfde afscherming als de bewaker hem geeft) opent alleen zijn eigen map."""
+    problems = []
+    forks = [s for s in SERVICES if s.startswith(("sonarr-", "radarr-"))]
+    for fork in forks:
+        other = next(f for f in forks if f != fork)
+        vreemd = ["/config/encode/secrets.key", "/config/encode/app.db",
+                  f"/config/{other}/config.xml", "/config/logs/core.log"]
+        out = subprocess.run(["docker", "exec", "-i", "--user", f"{APP_UID}:{APP_GID}", name,
+                              "/opt/venv/bin/python", "-I", "-c", ISOLATION_RUN, fork, *vreemd],
+                             input=ISOLATION_PROBE, capture_output=True, text=True, check=False)
+        if out.returncode:
+            problems.append(f"afscherming {fork}: {(out.stderr or out.stdout).strip()}")
+    return problems
+
+
 def service_snapshot(name: str) -> dict[str, Any]:
     output = docker("exec", "--user", f"{APP_UID}:{APP_GID}", name,
                     "cat", "/config/core/supervisor.json", check=False)
@@ -389,6 +443,7 @@ def run(args: argparse.Namespace, root_start: bool) -> tuple[list[str], str]:
                                       PROC_SNAPSHOT))
         problems += verify_process_tree(processes, snapshot["services"], root_start)
         problems += verify_healthcheck(container_id, root_start)
+        problems += verify_fork_isolation(container_id)
         if root_start:
             verify_web_isolation(container_id)
         if health.get("version") != args.version:
@@ -448,8 +503,8 @@ def main(argv: list[str] | None = None) -> int:
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     lines = [f"## AIO-rooktest {args.version}", ""]
     lines += [f"- ❌ {p}" for p in problems] or [
-        "- ✅ rootstart en vaste gebruiker: diensten, procesrechten, healthcheck, versie, "
-        "inloggen, migratie, nette stop en per tabel niets verloren"
+        "- ✅ rootstart en vaste gebruiker: diensten, procesrechten, healthcheck, afscherming "
+        "van de forks, versie, inloggen, migratie, nette stop en per tabel niets verloren"
     ]
     for label, (_errors, report) in zip(("Rootstart", "Vaste gebruiker"), results, strict=True):
         lines += ["", f"### {label}", "", report]
