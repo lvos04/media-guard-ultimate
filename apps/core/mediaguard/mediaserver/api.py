@@ -93,10 +93,14 @@ AUTH = {"emby": "X-Emby-Token", "jellyfin": "Authorization: MediaBrowser", "plex
 
 def _results(ctx: AppContext, server_id: int) -> dict[str, int]:
     row = ctx.db.fetch_one(
-        "SELECT SUM(done_at IS NULL) AS open, SUM(result='ok') AS ok, "
-        "SUM(result='transcode') AS transcode, SUM(result='failed') AS failed, "
-        "SUM(result='not_found') AS not_found, SUM(nl_subtitles='visible') AS nl_visible, "
-        "SUM(nl_subtitles='missing') AS nl_missing FROM mediaserver_server_results "
+        "SELECT SUM(CASE WHEN done_at IS NULL THEN 1 ELSE 0 END) AS open, "
+        "SUM(CASE WHEN result='ok' THEN 1 ELSE 0 END) AS ok, "
+        "SUM(CASE WHEN result='transcode' THEN 1 ELSE 0 END) AS transcode, "
+        "SUM(CASE WHEN result='failed' THEN 1 ELSE 0 END) AS failed, "
+        "SUM(CASE WHEN result='not_found' THEN 1 ELSE 0 END) AS not_found, "
+        "SUM(CASE WHEN nl_subtitles='visible' THEN 1 ELSE 0 END) AS nl_visible, "
+        "SUM(CASE WHEN nl_subtitles='missing' THEN 1 ELSE 0 END) AS nl_missing "
+        "FROM mediaserver_server_results "
         "WHERE server_id=?", (server_id,))
     keys = ("open", "ok", "transcode", "failed", "not_found", "nl_visible", "nl_missing")
     return {k: int(row[k] or 0) for k in keys} if row else dict.fromkeys(keys, 0)
@@ -158,8 +162,10 @@ def status(_: Principal = Depends(require_viewer),
            ctx: AppContext = Depends(get_app_context)) -> dict[str, Any]:
     top = _top(ctx)
     pending = ctx.db.fetch_one(
-        "SELECT SUM(done_at IS NULL) AS open, SUM(result='ok') AS ok, "
-        "SUM(result='transcode') AS transcode, SUM(result='failed') AS failed "
+        "SELECT SUM(CASE WHEN done_at IS NULL THEN 1 ELSE 0 END) AS open, "
+        "SUM(CASE WHEN result='ok' THEN 1 ELSE 0 END) AS ok, "
+        "SUM(CASE WHEN result='transcode' THEN 1 ELSE 0 END) AS transcode, "
+        "SUM(CASE WHEN result='failed' THEN 1 ELSE 0 END) AS failed "
         "FROM mediaserver_pending")
     actions = ctx.db.fetch_dicts(
         "SELECT ts, kind, path, ok, detail_nl, server_id FROM mediaserver_actions "
@@ -477,20 +483,25 @@ def subtitles_missing(limit: int = Query(100, ge=0, le=1000),
 
 
 # -- achtergrond -------------------------------------------------------------------------------
+async def _round(ctx: AppContext, n: int) -> None:
+    """Eén ronde; draait via ``taskwatch.off_loop`` buiten de event loop van de kern."""
+    try:
+        if not S.configured(ctx)["url"] and n % 360 == 0:  # elke 3 u zoeken zolang nodig
+            await S.discover(ctx)
+        await S.tick(ctx)
+        if n % 360 == 0:  # ondertitels elke 3 uur
+            await T.tick(ctx)
+        taskwatch.ok(ctx, "mediaserver")
+    except Exception as exc:  # noqa: BLE001 - achtergrondlus mag nooit stoppen
+        LOGGER.exception("mediaserver-ronde mislukt")
+        taskwatch.fail(ctx, "mediaserver", exc)
+
+
 async def _loop(ctx: AppContext) -> None:
     await asyncio.sleep(60)
     n = 0
     while True:
-        try:
-            if not S.configured(ctx)["url"] and n % 360 == 0:  # elke 3 u zoeken zolang nodig
-                await S.discover(ctx)
-            await S.tick(ctx)
-            if n % 360 == 0:  # ondertitels elke 3 uur
-                await T.tick(ctx)
-            taskwatch.ok(ctx, "mediaserver")
-        except Exception as exc:  # noqa: BLE001 - achtergrondlus mag nooit stoppen
-            LOGGER.exception("mediaserver-ronde mislukt")
-            taskwatch.fail(ctx, "mediaserver", exc)
+        await taskwatch.off_loop(_round, ctx, n)
         n += 1
         await asyncio.sleep(30)
 

@@ -196,18 +196,25 @@ def _due_backfill(ctx: AppContext) -> list[int]:
 async def _scheduler(ctx: AppContext) -> None:
     await asyncio.sleep(30)
     while True:
-        try:
-            _due_backfill(ctx)
-            _due_stuck(ctx)
-            _due_diagnose(ctx)
+        if await taskwatch.off_loop(_round, ctx):
             runner = ctx.services.get("jobs")
             if runner is not None:
-                runner.wake()
-            taskwatch.ok(ctx, "wanted_scheduler")
-        except Exception as exc:  # noqa: BLE001
-            LOGGER.exception("backfill-planner")
-            taskwatch.fail(ctx, "wanted_scheduler", exc)
+                runner.wake()  # op de loop: de wachtrij wekt een asyncio-event
         await asyncio.sleep(60)
+
+
+def _round(ctx: AppContext) -> bool:
+    """Eén planronde in een werkdraad (MG-140 §2.9); True als ze lukte."""
+    try:
+        _due_backfill(ctx)
+        _due_stuck(ctx)
+        _due_diagnose(ctx)
+        taskwatch.ok(ctx, "wanted_scheduler")
+        return True
+    except Exception as exc:  # noqa: BLE001
+        LOGGER.exception("backfill-planner")
+        taskwatch.fail(ctx, "wanted_scheduler", exc)
+        return False
 
 
 async def startup(ctx: AppContext) -> None:

@@ -136,7 +136,7 @@ def enqueue(
     return db.execute_insert(
         "INSERT INTO jobs(id,job_type,status,instance_id,target_type,target_id,priority,payload,"
         "max_attempts,idempotency_key,correlation_id,run_after,created_at,created_by,"
-        "evidence_app_version) VALUES (max((SELECT coalesce(max(id),0) FROM jobs),coalesce("
+        "evidence_app_version) VALUES (greatest((SELECT coalesce(max(id),0) FROM jobs),coalesce("
         "(SELECT CAST(value_json AS INTEGER) FROM system_state WHERE key='evidence:job_floor'),"
         "0))+1,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (

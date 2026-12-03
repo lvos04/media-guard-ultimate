@@ -144,7 +144,20 @@ def _on_event_loop() -> bool:
     return True
 
 
+def _greatest(*values: Any) -> Any:
+    """Zoals PostgreSQL GREATEST: NULL telt niet mee; alleen NULL geeft NULL."""
+    return max((v for v in values if v is not None), default=None)
+
+
+def _least(*values: Any) -> Any:
+    return min((v for v in values if v is not None), default=None)
+
+
 class Database:
+    DIALECT = "sqlite"
+    #: Subquery met de gehele getallen uit een JSON-lijst (één parameter), per motor.
+    JSON_INTS = "SELECT value FROM json_each(?)"
+
     def __init__(self, path: Path, *, synchronous: str = "NORMAL",
                  offline_guard: bool = False) -> None:
         """``synchronous``: NORMAL is in WAL-modus corruptievrij en ~40× sneller per schrijf-
@@ -171,6 +184,9 @@ class Database:
                                    check_same_thread=False)
             conn.row_factory = sqlite3.Row
             conn.create_function("mg_utc_measurement", 1, utc_measurement, deterministic=True)
+            # PostgreSQL-namen voor scalaire max/min, zodat één SQL-tekst op beide motoren werkt
+            conn.create_function("greatest", -1, _greatest, deterministic=True)
+            conn.create_function("least", -1, _least, deterministic=True)
             conn.execute(f"PRAGMA synchronous={self.synchronous}")
             conn.execute("PRAGMA foreign_keys=ON")
             conn.execute("PRAGMA temp_store=MEMORY")
@@ -534,6 +550,10 @@ class Database:
             cur = conn.execute(sql, params)
             return int(cur.lastrowid or 0)
 
+    def table_exists(self, name: str) -> bool:
+        return self.fetch_one("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                              (name,)) is not None
+
     def fetch_one(self, sql: str, params: Sequence[Any] = ()) -> sqlite3.Row | None:
         cur = self._connect().execute(sql, params)
         row: sqlite3.Row | None = cur.fetchone()
@@ -855,6 +875,9 @@ class PgDatabase:
       op een eigen verbinding (tussen processen).
     """
 
+    DIALECT = "postgres"
+    JSON_INTS = "SELECT value::bigint FROM jsonb_array_elements_text(?::jsonb)"
+
     def __init__(self, path: Path, *, dsn: str | None = None, synchronous: str = "NORMAL",
                  offline_guard: bool = False) -> None:
         self.path = path
@@ -1136,6 +1159,10 @@ class PgDatabase:
                 yield conn
         except PoolTimeout as exc:
             raise Busy(f"leespool vol: {exc}") from exc
+
+    def table_exists(self, name: str) -> bool:
+        return self.fetch_one("SELECT to_regclass(?) IS NOT NULL AS t",
+                              (f"{schema.PG_SCHEMA}.{name}",))["t"]  # type: ignore[index]
 
     def fetch_one(self, sql: str, params: Sequence[Any] | dict[str, Any] = ()) -> Row | None:
         with self._reader() as conn:

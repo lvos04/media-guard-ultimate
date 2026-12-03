@@ -52,24 +52,30 @@ async def _sweep_loop(ctx: AppContext) -> None:
     # Sonarr/Radarr starten na core (alles-in-één): niet meteen op een dichte poort tikken
     await asyncio.sleep(90)
     while True:
-        try:
-            await service.sweep(ctx)
-            last = ctx.state_get("anime_backlog_sweep", {}) or {}
-            if str(last.get("day")) != utcnow()[:10] and not emergency.active(ctx):
-                await service.backlog_sweep(ctx)
-                ctx.state_set("anime_backlog_sweep", {"day": utcnow()[:10]})
-            taskwatch.ok(ctx, "anime_routing")
-        except ArrUnavailable as exc:
-            LOGGER.warning("anime-routering: instantie niet bereikbaar (%s)", exc.message)
-            taskwatch.ok(ctx, "anime_routing")  # de taak leeft; de instantie meldt zichzelf
-        except Exception as exc:  # noqa: BLE001 - vangnet mag nooit stoppen
-            LOGGER.exception("anime-routering sweep mislukt")
-            taskwatch.fail(ctx, "anime_routing", exc)
-        try:
-            wait = _sweep_seconds(ctx)
-        except Exception:  # noqa: BLE001 - instelling onleesbaar: elk uur
-            wait = 3600.0
+        wait = await taskwatch.off_loop(_round, ctx)
         await asyncio.sleep(wait)
+
+
+async def _round(ctx: AppContext) -> float:
+    """Eén ronde via ``taskwatch.off_loop`` buiten de event loop (MG-140 §2.9); geeft de
+    wachttijd tot de volgende."""
+    try:
+        await service.sweep(ctx)
+        last = ctx.state_get("anime_backlog_sweep", {}) or {}
+        if str(last.get("day")) != utcnow()[:10] and not emergency.active(ctx):
+            await service.backlog_sweep(ctx)
+            ctx.state_set("anime_backlog_sweep", {"day": utcnow()[:10]})
+        taskwatch.ok(ctx, "anime_routing")
+    except ArrUnavailable as exc:
+        LOGGER.warning("anime-routering: instantie niet bereikbaar (%s)", exc.message)
+        taskwatch.ok(ctx, "anime_routing")  # de taak leeft; de instantie meldt zichzelf
+    except Exception as exc:  # noqa: BLE001 - vangnet mag nooit stoppen
+        LOGGER.exception("anime-routering sweep mislukt")
+        taskwatch.fail(ctx, "anime_routing", exc)
+    try:
+        return _sweep_seconds(ctx)
+    except Exception:  # noqa: BLE001 - instelling onleesbaar: elk uur
+        return 3600.0
 
 
 def _sweep_seconds(ctx: AppContext) -> float:

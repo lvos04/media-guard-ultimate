@@ -35,7 +35,7 @@ import pytest
 from test_encoding_support import FakeInstance, FakeRegistry
 from test_recovery import ORIGINAL, Env
 
-from mediaguard.db import utcnow
+from mediaguard.db import PgDatabase, utcnow
 from mediaguard.mediaserver import servers as M
 from mediaguard.mediaserver import service as S
 from mediaguard.mediaserver.clients import EmbyClient, MediaServerError, auth_headers, valid_key
@@ -334,13 +334,17 @@ def test_jellyfin_offline_een_melding_met_backoff_en_herstel(ctx, net, monkeypat
     tick(ctx, sessions=False)
     assert jf.updated == [JF_FILM]
     assert refresh_events(ctx) == [mislukt, ("mediaserver.refresh.requested", payload)]
-    page = client.get("/connector/v1/events")
-    assert page.status_code == 200
-    events = [e for e in page.json()["events"] if e["entity"]["id"] == "refresh"]
-    assert [(e["event_type"], UUID(e["correlation_id"]).int, e["payload"]) for e in events] == [
-        ("media.refresh.failed", txn, {"ernst": "hoog"}),
-        ("media.refresh.requested", txn, {"ernst": "info"}),
-    ]
+    # De connectorfeed (outbox/event_cursor) gaat pas in S3b naar PostgreSQL (MG-140 §7);
+    # tot dan controleert alleen de SQLite-run deze doorgifte.
+    if not isinstance(ctx.db, PgDatabase):
+        page = client.get("/connector/v1/events")
+        assert page.status_code == 200
+        events = [e for e in page.json()["events"] if e["entity"]["id"] == "refresh"]
+        assert [(e["event_type"], UUID(e["correlation_id"]).int, e["payload"])
+                for e in events] == [
+            ("media.refresh.failed", txn, {"ernst": "hoog"}),
+            ("media.refresh.requested", txn, {"ernst": "info"}),
+        ]
     tweede = _txn(ctx)
     jf.down = True
     tick(ctx, sessions=False)
@@ -974,7 +978,10 @@ def test_migratie_150_voegt_alleen_toe(ctx) -> None:  # type: ignore[no-untyped-
     statements = _alleen_toevoegen(MIGRATIE_150.read_text())
     assert [" ".join(s.split()[:2]).upper() for s in statements] == [
         "CREATE TABLE", "CREATE TABLE", "CREATE INDEX", "ALTER TABLE"]
-    cols = [r["name"] for r in ctx.db.fetch_all("PRAGMA table_info(mediaserver_actions)")]
+    sql = ("SELECT column_name AS name FROM information_schema.columns WHERE "
+           "table_schema='core' AND table_name='mediaserver_actions' ORDER BY ordinal_position"
+           if isinstance(ctx.db, PgDatabase) else "PRAGMA table_info(mediaserver_actions)")
+    cols = [r["name"] for r in ctx.db.fetch_all(sql)]
     assert cols[-1] == "server_id"
 
 

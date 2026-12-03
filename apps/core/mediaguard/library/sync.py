@@ -349,7 +349,7 @@ def _upsert_episode(conn: Any, instance_id: str, e: dict[str, Any], marker: str)
         "episode_file_id=excluded.episode_file_id, "
         "unverified_scene_numbering=excluded.unverified_scene_numbering, "
         "synced_at=excluded.synced_at WHERE (" + ",".join(f"lib_episodes.{c}" for c in EP_COLS)
-        + ") IS NOT (" + ",".join(f"excluded.{c}" for c in EP_COLS) + ")",
+        + ") IS DISTINCT FROM (" + ",".join(f"excluded.{c}" for c in EP_COLS) + ")",
         (instance_id, int(e["id"]), int(e.get("seriesId") or 0), int(e.get("seasonNumber", 0)),
          int(e.get("episodeNumber", 0)), _int(e.get("absoluteEpisodeNumber")),
          e.get("sceneSeasonNumber"), e.get("sceneEpisodeNumber"), e.get("title"),
@@ -371,7 +371,7 @@ def _upsert_file(conn: Any, instance_id: str, kind: str, f: dict[str, Any], owne
         "languages_json=excluded.languages_json, release_group=excluded.release_group, "
         "media_info_json=excluded.media_info_json, date_added=excluded.date_added, "
         "synced_at=excluded.synced_at WHERE (" + ",".join(f"lib_files.{c}" for c in FILE_COLS)
-        + ") IS NOT (" + ",".join(f"excluded.{c}" for c in FILE_COLS) + ")",
+        + ") IS DISTINCT FROM (" + ",".join(f"excluded.{c}" for c in FILE_COLS) + ")",
         (instance_id, kind, int(f["id"]), owner_id, f.get("path"), f.get("relativePath"),
          _int(f.get("size")), _quality_name(f), int(bool(f.get("qualityCutoffNotMet"))),
          dumps(_languages(f)), f.get("releaseGroup"), dumps(f.get("mediaInfo") or {}),
@@ -429,7 +429,7 @@ def _write_radarr(ctx: AppContext, instance_id: str, movies: list[dict[str, Any]
                      "AND synced_at!=? AND removed_at IS NULL", (now, instance_id, marker))
         conn.execute("CREATE TEMP TABLE IF NOT EXISTS _mg_ids(id INTEGER PRIMARY KEY)")
         conn.execute("DELETE FROM _mg_ids")
-        conn.executemany("INSERT OR IGNORE INTO _mg_ids(id) VALUES (?)",
+        conn.executemany("INSERT INTO _mg_ids(id) VALUES (?) ON CONFLICT DO NOTHING",
                          [(i,) for i in file_ids])
         conn.execute("DELETE FROM lib_files WHERE instance_id=? AND kind='movie' AND "
                      "provider_id NOT IN (SELECT id FROM _mg_ids)", (instance_id,))

@@ -128,6 +128,63 @@ def pg_dsn(pg_server: str) -> Iterator[str]:
             admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
 
 
+def _pg_mogelijk() -> bool:
+    if os.environ.get("MG_TEST_PG_DSN"):
+        return True
+    bindir = _pg_bin()
+    return bindir is not None and " 18." in subprocess.run(
+        [bindir / "postgres", "--version"], capture_output=True, text=True).stdout
+
+
+def _domeintest_op_pg(item: pytest.Item) -> bool:
+    """Tests van een omgezet domein (alles op de lijst behalve de facade zelf)."""
+    return any(fnmatch(item.path.name, g) for name, globs in pg_domeinen().items()
+               if name != "facade" for g in globs)
+
+
+@pytest.fixture(autouse=True)
+def domein_op_postgres(request: pytest.FixtureRequest,
+                       monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """MG-140 S3a: de app van een omgezet domein draait in de test op ``PgDatabase``.
+
+    Alleen in de tests: de kern zelf blijft ``Database`` (SQLite) tot de omzetting (S5/S9).
+    Zonder PostgreSQL 18 draaien deze tests op SQLite, behalve met MG_PG_VERPLICHT=1 (CI 3.14).
+    Per databasepad een eigen PG-database, zodat twee apps in één test elkaar niet raken."""
+    if PG_POORT_ACTIEF or not _domeintest_op_pg(request.node):
+        yield
+        return
+    if not _pg_mogelijk():
+        if os.environ.get("MG_PG_VERPLICHT") == "1":
+            pytest.fail("PostgreSQL verplicht (MG_PG_VERPLICHT=1) voor een omgezet domein")
+        yield
+        return
+    import psycopg
+    from psycopg.conninfo import conninfo_to_dict, make_conninfo
+
+    server = request.getfixturevalue("pg_server")
+    namen: dict[Path, str] = {}
+
+    def maak(path: Path, **kwargs):  # type: ignore[no-untyped-def]
+        path = Path(path).resolve()
+        if path not in namen:
+            namen[path] = f"t_{uuid.uuid4().hex[:12]}"
+            with psycopg.connect(server, autocommit=True) as admin:
+                admin.execute(f'CREATE DATABASE "{namen[path]}" TEMPLATE template0 ENCODING '
+                              "'UTF8' LOCALE_PROVIDER builtin BUILTIN_LOCALE 'C.UTF-8'")
+        dsn = make_conninfo(**{**conninfo_to_dict(server), "dbname": namen[path]})
+        return dbmod.PgDatabase(path, dsn=dsn, **kwargs)
+
+    from mediaguard import app as appmod
+
+    monkeypatch.setattr(appmod, "Database", maak)
+    try:
+        yield
+    finally:
+        with psycopg.connect(server, autocommit=True) as admin:
+            for naam in namen.values():
+                admin.execute(f'DROP DATABASE IF EXISTS "{naam}" WITH (FORCE)')
+
+
 @pytest.fixture(scope="module", autouse=True)
 def ruim_testverbindingen_op() -> Iterator[None]:
     yield

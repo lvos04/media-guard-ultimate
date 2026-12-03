@@ -352,7 +352,7 @@ def collect_handoffs(ctx: AppContext, servers: list[M.ServerConf] | None = None)
         noted = ctx.state_get(COMMITTED_KEY) or []
         rows = ctx.db.fetch_dicts(
             "SELECT id, kind, final_path, encoding_job_id FROM replacement_transactions t "
-            "WHERE (id>? OR id IN (SELECT value FROM json_each(?))) AND state='committed' "
+            f"WHERE (id>? OR id IN ({ctx.db.JSON_INTS})) AND state='committed' "
             "AND NOT EXISTS (SELECT 1 FROM mediaserver_pending p WHERE p.transaction_id=t.id) "
             "ORDER BY id LIMIT 200", (int(cursor), json.dumps([*waiting, *noted])))
         for r in rows:
@@ -364,24 +364,25 @@ def collect_handoffs(ctx: AppContext, servers: list[M.ServerConf] | None = None)
                 test_after = (now_utc() + timedelta(minutes=TEST_DELAY_MIN)).isoformat(
                     timespec="seconds")
             ctx.db.execute(
-                "INSERT OR IGNORE INTO mediaserver_pending(transaction_id,path,kind,"
-                "encoding_job_id,test_after,created_at) VALUES (?,?,?,?,?,?)",
+                "INSERT INTO mediaserver_pending(transaction_id,path,kind,"
+                "encoding_job_id,test_after,created_at) VALUES (?,?,?,?,?,?) "
+                "ON CONFLICT DO NOTHING",
                 (r["id"], r["final_path"], r["kind"], r["encoding_job_id"], test_after, utcnow()))
             for srv in servers:
                 ctx.db.execute(
-                    "INSERT OR IGNORE INTO mediaserver_server_results(transaction_id,server_id,"
-                    "test_after,created_at) VALUES (?,?,?,?)",
+                    "INSERT INTO mediaserver_server_results(transaction_id,server_id,"
+                    "test_after,created_at) VALUES (?,?,?,?) ON CONFLICT DO NOTHING",
                     (r["id"], srv.id, test_after, utcnow()))
         # pas uit de startlijst als de taken vastliggen (de LIMIT kan er een laten wachten)
         ctx.state_set("mediaserver_txn_open_at_start", [int(r["id"]) for r in ctx.db.fetch_all(
-            "SELECT id FROM replacement_transactions t WHERE id IN (SELECT value FROM "
-            "json_each(?)) AND (state NOT IN ('committed','rolled_back','aborted','conflict') OR "
+            f"SELECT id FROM replacement_transactions t WHERE id IN ({ctx.db.JSON_INTS}) "
+            "AND (state NOT IN ('committed','rolled_back','aborted','conflict') OR "
             "(state='committed' AND NOT EXISTS (SELECT 1 FROM mediaserver_pending p "
             "WHERE p.transaction_id=t.id)))", (json.dumps(waiting),))])
         if noted:
             ctx.state_set(COMMITTED_KEY, [int(r["id"]) for r in ctx.db.fetch_all(
-                "SELECT id FROM replacement_transactions t WHERE id IN (SELECT value FROM "
-                "json_each(?)) AND state='committed' AND NOT EXISTS (SELECT 1 FROM "
+                f"SELECT id FROM replacement_transactions t WHERE id IN ({ctx.db.JSON_INTS}) "
+                "AND state='committed' AND NOT EXISTS (SELECT 1 FROM "
                 "mediaserver_pending p WHERE p.transaction_id=t.id)", (json.dumps(noted),))])
         # nog niet afgeronde transacties niet overslaan: cursor tot vóór de eerste open
         open_row = ctx.db.fetch_one(
@@ -408,11 +409,11 @@ def ensure_legacy_rows(ctx: AppContext, servers: list[M.ServerConf]) -> None:
         "r.transaction_id=p.transaction_id)")]
     for srv in servers if ids else []:
         ctx.db.execute(
-            "INSERT OR IGNORE INTO mediaserver_server_results(transaction_id,server_id,"
+            "INSERT INTO mediaserver_server_results(transaction_id,server_id,"
             "refreshed_at,test_after,attempts,result,detail_nl,done_at,created_at) "
             "SELECT p.transaction_id, ?, p.refreshed_at, p.test_after, p.attempts, p.result, "
             "p.detail_nl, p.done_at, p.created_at FROM mediaserver_pending p "
-            "WHERE p.transaction_id IN (SELECT value FROM json_each(?))",
+            f"WHERE p.transaction_id IN ({ctx.db.JSON_INTS}) ON CONFLICT DO NOTHING",
             (srv.id, json.dumps(ids)))
 
 
@@ -423,7 +424,7 @@ def _warn_changed_paths(ctx: AppContext, sid: int, label: str) -> None:
         "SELECT r.transaction_id, t.library_path, p.path FROM mediaserver_server_results r "
         "JOIN mediaserver_pending p USING(transaction_id) "
         "LEFT JOIN replacement_transactions t ON t.id=r.transaction_id "
-        "WHERE r.server_id=? AND r.done_at IS NULL AND t.library_path IS NOT p.path "
+        "WHERE r.server_id=? AND r.done_at IS NULL AND t.library_path IS DISTINCT FROM p.path "
         # toegestane padwissel (provider-ID, kijkgegevens vastgelegd): gewoon verversen
         "AND NOT EXISTS (SELECT 1 FROM replacement_journal j WHERE "
         "j.transaction_id=r.transaction_id AND j.step='mediaserver_kijkgegevens' AND "
