@@ -70,6 +70,7 @@ PG_STATEMENT_TIMEOUT_MS = 500
 PG_BUDGET_S = 0.3
 PG_WARN_INTERVAL_S = 60.0
 _pg_warned_at = [-PG_WARN_INTERVAL_S]
+_pg_warn_lock = threading.Lock()
 DEFER_UPGRADE = {"decision": "defer", "reason_code": "EMERGENCY_STOP",
                  "message": "Noodstop actief: upgrade wacht, het huidige bestand blijft staan"}
 
@@ -187,11 +188,13 @@ def _db_active(db: Path | None) -> bool:
 def _pg_warn(reason: str) -> None:
     """Hooguit één waarschuwing per minuut, zonder DSN of foutdetails (die kunnen een
     wachtwoord bevatten)."""
-    now = time.monotonic()
-    if now - _pg_warned_at[0] >= PG_WARN_INTERVAL_S:
+    with _pg_warn_lock:
+        now = time.monotonic()
+        if now - _pg_warned_at[0] < PG_WARN_INTERVAL_S:
+            return
         _pg_warned_at[0] = now
-        logging.getLogger(__name__).warning(
-            "hookwacht: noodstop niet te lezen uit PostgreSQL (%s); de noodstop geldt", reason)
+    logging.getLogger(__name__).warning(
+        "hookwacht: noodstop niet te lezen uit PostgreSQL (%s); de noodstop geldt", reason)
 
 
 def _pg_active(dsn: str) -> bool:
@@ -317,8 +320,10 @@ class Guard:
             self.schema_recovery or emergency_active(self.flag, self.db, self.pg_dsn)
         )
 
-    def fallback(self, path: str, body: bytes = b"") -> tuple[int, bytes]:
-        if self.holds(path, body):
+    def fallback(self, path: str, body: bytes = b"",
+                 held: bool | None = None) -> tuple[int, bytes]:
+        """``held``: de al bepaalde uitkomst van :meth:`holds` (één PG-controle per aanvraag)."""
+        if self.holds(path, body) if held is None else held:
             return 200, json.dumps(REJECT if self.is_pre_grab(path) else DEFER_UPGRADE).encode()
         return 503, json.dumps({"detail": "MediaGuard core antwoordt niet; de fork past zijn "
                                           "eigen fail policy toe"}).encode()
@@ -367,12 +372,14 @@ def _handler(guard: Guard) -> type[BaseHTTPRequestHandler]:
             result = guard.forward("POST", self.path, headers, body)
             # een fout van core op een pre-grab (of upgrade-import) tijdens een noodstop: de
             # wachter weigert of stelt zelf uit
-            if result is not None and (guard.passthrough(self.path, result[0], body)
-                                       or not guard.holds(self.path, body)):
+            # holds() hooguit één keer per aanvraag: twee PG-controles passen niet in de marge
+            held = (None if result is None or guard.passthrough(self.path, result[0], body)
+                    else guard.holds(self.path, body))
+            if result is not None and not held:
                 status, data, ctype = result
                 self._send(status, data, ctype)
                 return
-            status, data = guard.fallback(self.path, body)
+            status, data = guard.fallback(self.path, body, held)
             self._send(status, data)
 
         def log_message(self, *_args: Any) -> None:

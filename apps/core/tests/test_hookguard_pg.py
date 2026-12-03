@@ -224,3 +224,40 @@ def test_zonder_libpq_start_de_wachter_en_blokkeert(
     server = hookguard.serve({"MG_HOOKGUARD_PORT": "0", "MG_HOOKGUARD_PG_DSN": hangende_pg})
     server.server_close()
     assert hookguard.emergency_active(None, None, hangende_pg)
+
+
+def test_late_401_van_core_geeft_een_reject_binnen_de_forktijd(hangende_pg: str) -> None:
+    """Core antwoordt net voor de wachter-time-out met 401: de noodstop wordt per aanvraag één
+    keer bekeken, zodat de fork (1500 ms) nog een reject krijgt en geen time-out."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class LateCore(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            time.sleep(0.95)
+            self.send_response(401)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, *_args: object) -> None:
+            return
+
+    core = ThreadingHTTPServer(("127.0.0.1", 0), LateCore)
+    threading.Thread(target=core.serve_forever, daemon=True).start()
+    server = hookguard.serve({
+        "MG_HOOKGUARD_PORT": "0", "MG_HOOKGUARD_PG_DSN": hangende_pg,
+        "MG_HOOKGUARD_CORE": f"127.0.0.1:{core.server_address[1]}",
+        "MG_HOOKGUARD_TIMEOUT_MS": "1000"})
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        fork = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=1.5)
+        fork.request("POST", PRE_GRAB, body=b"{}", headers={"Content-Type": "application/json"})
+        antwoord = fork.getresponse()
+        assert (antwoord.status, antwoord.read()) == (200, json.dumps(REJECT).encode())
+        fork.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        core.shutdown()
+        core.server_close()

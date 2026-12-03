@@ -261,7 +261,9 @@ def test_migration_and_snapshot_restore_preserve_every_existing_row(tmp_path, mo
 
 @pytest.mark.parametrize("payload", [
     '{"correlation_id": NaN}', '{"correlation_id": 7, "x": Infinity}',
-    '{"correlation_id": 7, "x": -Infinity}', "[" * 5000 + "]" * 5000, "{", None])
+    '{"correlation_id": 7, "x": -Infinity}', "[" * 5000 + "]" * 5000,
+    '{"correlation_id": 7, "a": ' + "[" * 100000 + "]" * 100000 + "}",  # RecursionError-pad
+    "{", None])
 def test_transactie_uit_refresh_payload_volgt_json_valid(payload):
     """MG-140 S3b: wat SQLite ``json_valid`` afwijst (NaN, te diep genest) geeft NULL, geen 500."""
     from mediaguard.connector.events import _refresh_transaction
