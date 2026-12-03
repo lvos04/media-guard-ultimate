@@ -24,24 +24,69 @@ CREATE FUNCTION core.mg_sqlite_integer(waarde text) RETURNS bigint
     RETURN LEAST(GREATEST(COALESCE(substring(waarde FROM '^\s*([+-]?[0-9]+)')::numeric, 0),
                           -9223372036854775808), 9223372036854775807)::bigint;
 
--- Vervangt de Python-functie mg_utc_measurement (read_observation.utc_measurement): een ISO-tijd zonder
--- offset geldt als UTC; uitkomst 'YYYY-MM-DDTHH:MM:SS.ffffff+00:00', of NULL bij iets anders dan ISO-tekst.
+-- Vervangt de Python-functie mg_utc_measurement (read_observation.utc_measurement, datetime.fromisoformat):
+-- een ISO-tijd zonder offset geldt als UTC; uitkomst 'YYYY-MM-DDTHH:MM:SS.ffffff+00:00', of NULL waar
+-- Python None geeft. Volgt fromisoformat: basis- en uitgebreide notatie, weekdatum, elk scheidingsteken,
+-- uur-, minuut- of secondenprecisie, breuk met punt of komma (afgekapt op 6 cijfers), één spatie voor
+-- de offset, offset tot onder 24 uur. Afwijkingen: '24:00:00' geeft NULL (Python 3.12 ook, 3.14 geeft de
+-- volgende dag) en een lege breuk vlak voor de offset ('10:00:00.Z') geeft NULL.
 CREATE FUNCTION core.mg_utc_measurement(waarde text) RETURNS text
-    LANGUAGE plpgsql STABLE STRICT PARALLEL SAFE
+    LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE
     AS $$
 DECLARE
-    moment timestamptz;
+    d text[];
+    o text[];
+    dag date;
+    week int; weekdag int;
+    uur int; minuut int; seconde int; micro bigint;
+    offset_us bigint := 0;
+    moment timestamp;
 BEGIN
-    IF waarde !~ '^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.\d{1,6})?)?(Z|[+-]\d{2}(:?\d{2})?)?)?$' THEN
+    d := regexp_match(waarde,
+        '^([0-9]{4})(?:-([0-9]{2})-([0-9]{2})|([0-9]{2})([0-9]{2})|-W([0-9]{2})(?:-([0-9]))?|W([0-9]{2})([0-9])?)'
+        '(?:.([0-9]{2})(?::([0-9]{2})(?::([0-9]{2})(?:[.,]([0-9]+))?)?|([0-9]{2})(?:([0-9]{2})(?:[.,]([0-9]+))?)?)?'
+        '(?: ?(Z|[+-][0-9]{2}(?::[0-9]{2}(?::[0-9]{2}(?:[.,][0-9]+)?)?)?|[+-][0-9]{2}(?:[0-9]{2}(?:[0-9]{2}(?:[.,][0-9]+)?)?)?))?)?$');
+    IF d IS NULL THEN
         RETURN NULL;
     END IF;
-    IF waarde ~ '(Z|[+-]\d{2}(:?\d{2})?)$' AND waarde ~ '[T ]' THEN
-        moment := waarde::timestamptz;
+    IF d[6] IS NOT NULL OR d[8] IS NOT NULL THEN
+        -- ISO-weekdatum: week 1 begint op de maandag van de week met 4 januari.
+        week := coalesce(d[6], d[8])::int;
+        weekdag := coalesce(d[7], d[9], '1')::int;
+        dag := make_date(d[1]::int, 1, 4);
+        IF week < 1 OR weekdag < 1 OR weekdag > 7
+           OR week > extract(week FROM make_date(d[1]::int, 12, 28)) THEN
+            RETURN NULL;
+        END IF;
+        dag := dag - (extract(isodow FROM dag)::int - 1) + (week - 1) * 7 + (weekdag - 1);
     ELSE
-        moment := waarde::timestamp AT TIME ZONE 'UTC';
+        dag := make_date(d[1]::int, coalesce(d[2], d[4])::int, coalesce(d[3], d[5])::int);
     END IF;
-    RETURN to_char(moment AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US') || '+00:00';
-EXCEPTION WHEN datetime_field_overflow OR invalid_datetime_format THEN
+    uur := coalesce(d[10], '0')::int;
+    minuut := coalesce(d[11], d[14], '0')::int;
+    seconde := coalesce(d[12], d[15], '0')::int;
+    micro := rpad(left(coalesce(d[13], d[16], ''), 6), 6, '0')::bigint;
+    IF uur > 23 OR minuut > 59 OR seconde > 59 THEN
+        RETURN NULL;
+    END IF;
+    IF d[17] IS NOT NULL AND d[17] <> 'Z' THEN
+        o := regexp_match(d[17], '^([+-])([0-9]{2}):?([0-9]{2})?:?([0-9]{2})?(?:[.,]([0-9]+))?$');
+        offset_us := ((o[2]::bigint * 60 + coalesce(o[3], '0')::bigint) * 60 + coalesce(o[4], '0')::bigint)
+                     * 1000000 + rpad(left(coalesce(o[5], ''), 6), 6, '0')::bigint;
+        IF offset_us >= 86400000000 THEN
+            RETURN NULL;
+        END IF;
+        IF o[1] = '-' THEN
+            offset_us := -offset_us;
+        END IF;
+    END IF;
+    moment := dag + make_time(uur, minuut, 0)
+              + ((seconde * 1000000 + micro - offset_us) * interval '1 microsecond');
+    IF moment < timestamp '0001-01-01' OR moment >= timestamp '10000-01-01' THEN
+        RETURN NULL;
+    END IF;
+    RETURN to_char(moment, 'YYYY-MM-DD"T"HH24:MI:SS.US') || '+00:00';
+EXCEPTION WHEN data_exception THEN
     RETURN NULL;
 END
 $$;
