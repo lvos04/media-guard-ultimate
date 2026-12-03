@@ -1,7 +1,11 @@
 # Changelog
 
-## 1.3.8 (in voorbereiding)
+## 1.3.8 (hotfix)
 
+Voor wie van 1.2.2, 1.3.6 of 1.3.7 komt. Het schema is gelijk aan dat van 1.3.7; er zijn geen
+nieuwe migraties en 1.3.8 schrijft niets nieuws in `system_state`. Er zijn geen nieuwe mappen of
+rechten nodig: de afscherming per dienst regelt de kernel binnen de container (Landlock ABI 3,
+dezelfde kernelvereiste als 1.3.7). Wijzigingen sinds 1.3.7:
 - **Afscherming per dienst:** Sonarr, Radarr en de andere meegeleverde diensten kunnen alleen nog hun
   eigen map onder `/config` lezen en schrijven, niet die van elkaar, de logs of de sleutels. Alleen de
   encoder leest de interne sleutel, en dan alleen lezend.
@@ -18,6 +22,25 @@
   op een bezet mapslot. Kern en encoder blijven zo bereikbaar tijdens het onderhoud.
 - **Intern (bouw):** fastapi is begrensd op lager dan 0.165.1, zodat de bouw en de controles dezelfde
   versie gebruiken; 0.165.1 veranderde de geëxporteerde API-beschrijving.
+
+Terugzetten naar 1.3.7 (of 1.3.6):
+- Vooraf: pauzeer de aanvoer, laat lopend werk (AV1-jobs, een hersteltest) afronden, stop alleen
+  MediaGuard en maak een recursieve snapshot. Zet daarna de Tag op de pin van 1.3.7 en start.
+- 1.3.7 en 1.3.6 lezen hetzelfde schema; er is niets om terug te draaien. Het nieuwe bestand
+  `hersteltests.json` in de back-upmap negeren zij; daar draaien de hersteltests na een herstart
+  opnieuw, zoals voorheen. De afscherming per dienst en de baanmeldingen vervallen.
+- Heeft 1.4.0 de gegevens al omgezet (`core/pg-status.json`), dan kan alleen terug naar 1.3.8 (zie
+  BIJWERKEN); 1.3.7 en 1.3.6 kennen die omzetting niet.
+- Naar 1.3.6: volg daarnaast „Terugzetten naar 1.3.6” bij 1.3.7 (eerst **Continu optimaliseren**
+  uit).
+
+NIET GEVALIDEERD: de echte NAS, de A310/Arc, echte Arr, Prowlarr en downloadclients, en een echte
+nachtronde.
+
+Voor de gebruiker:
+- Laat eerst 1.3.7 stabiel draaien. Werk pas daarna bij naar 1.3.8.
+- Het terugvalpunt is 1.3.7, en anders 1.3.6.
+Bijwerken: [updatedraaiboek](deploy/truenas/BIJWERKEN.md).
 
 ## 1.3.7 (hotfix)
 
