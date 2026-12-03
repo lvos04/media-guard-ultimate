@@ -22,10 +22,6 @@ def _config_paths(spec: aio.Spec, config: Path) -> list[Path]:
     return found
 
 
-def test_forknamen_gelijk_aan_de_bewaker():
-    assert tuple(FORK_NAMES) == aio_access.FORKS
-
-
 def test_allowlist_per_dienst(tmp_path):
     config = tmp_path / "config"
     toegang = {name: aio_access.config_access(config, name)

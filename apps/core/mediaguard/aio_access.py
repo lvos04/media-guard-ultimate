@@ -21,8 +21,6 @@ NO_NEW_PRIVS = 38
 READ_WRITE_FILE = (1 << 1) | (1 << 2) | (1 << 14)  # write_file, read_file, truncate
 MAKE_ENTRIES = 0x7F << 6  # De zeven opeenvolgende rechten MAKE_CHAR t/m MAKE_SYM.
 DIRECTORY_ACCESS = READ_WRITE_FILE | MAKE_ENTRIES | (1 << 4) | (1 << 5) | (1 << 13)
-# Gelijk aan mediaguard.aio.FORKS (test borgt dat); dit script laadt geen mediaguard-code.
-FORKS = ("sonarr-series", "sonarr-anime", "radarr-films", "radarr-animefilms")
 
 
 class PathRule(ctypes.Structure):
@@ -40,7 +38,10 @@ def _checked(result: int) -> int:
 def config_access(config: Path, service: str) -> list[Path]:
     """Appdatamappen met lees- en schrijfrecht per dienst. Onbekende dienst: alleen de
     gedeelde interne token, zodat een fork nooit bij secrets.key, app.db of een andere fork kan."""
-    if service in FORKS:
+    # In de functie: aio start dit bestand als script; een import bovenaan wordt een kringimport.
+    from mediaguard.aio import FORKS
+
+    if service in {instance for instance, _kind, _port in FORKS}:
         own = (service,)
     elif service == "encode":
         own = ("encode", "logs")
