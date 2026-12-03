@@ -1,9 +1,9 @@
 """MG-140 S2b: de PostgreSQL-basisschema's zijn gelijk aan het schema van alle SQLite-migraties.
 
 Vergelijkt tabellen, kolommen (volgorde, type volgens de kolomtypekaart, NOT NULL,
-standaardwaarde), primaire en unieke sleutels, indexen, vreemde sleutels, CHECK's, triggers en de
-startgegevens. Daarna een gedragstest per trigger: hetzelfde scenario op SQLite (uit de migraties)
-en op PostgreSQL geeft dezelfde uitkomst.
+standaardwaarde), primaire en unieke sleutels, indexen met de tekst van hun predicaat, vreemde
+sleutels, de tekst van elke CHECK, triggers en de startgegevens. Daarna een gedragstest per
+trigger: hetzelfde scenario op SQLite (uit de migraties) en op PostgreSQL geeft dezelfde uitkomst.
 
 PostgreSQL 18 komt uit ``MG_TEST_PG_DSN`` (een server waarop de test databases mag maken en
 weggooien) of uit een wegwerpcontainer ``postgres:18`` via docker. Zonder psycopg of zonder
@@ -12,6 +12,7 @@ PostgreSQL slaat de test over.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -55,6 +56,11 @@ VLUCHTIG = {
     ("encode", "functie", "gewijzigd_op"): lambda v: re.fullmatch(
         r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d", v
     ),
+}
+# CHECK's die bewust anders luiden (genormaliseerd): typeof/length van SQLite wordt octet_length.
+CHECK_VERTAALD = {
+    "typeof ( witness ) = 'blob' and length ( witness ) = 16": "octet_length ( witness ) = 16",
+    "length ( generation ) = 16": "octet_length ( generation ) = 16",
 }
 FK_ACTIE = {"a": "NO ACTION", "r": "RESTRICT", "c": "CASCADE", "n": "SET NULL", "d": "SET DEFAULT"}
 
@@ -105,6 +111,54 @@ def norm_default(value: str | None) -> str | None:
     if len(value) >= 2 and value[0] == value[-1] == "'":
         value = value[1:-1].replace("''", "'")
     return value
+
+
+def norm_expr(text: str | None) -> str | None:
+    """Een CHECK of indexpredicaat van SQLite of PostgreSQL in één vergelijkbare notatie."""
+    if text is None:
+        return None
+    text = re.sub(r"::(?:text|bigint|integer|numeric|double precision|bytea|boolean)\b", "", text)
+    text = re.sub(r"=\s*ANY\s*\(ARRAY\[(.*?)\]\)", r" IN (\1)", text)
+    text = re.sub(r"<>\s*ALL\s*\(ARRAY\[(.*?)\]\)", r" NOT IN (\1)", text)
+    # shortcut: haakjes voor groepering vallen weg (functie- en IN-haakjes blijven), dus een andere
+    # voorrang van AND/OR valt niet op; volstaat zolang geen CHECK AND en OR mengt zonder haakjes.
+    out: list[str] = []
+    stack: list[bool] = []
+    for n, part in enumerate(re.split(r"('(?:[^']|'')*')", text)):
+        if n % 2:
+            out.append(part)
+            continue
+        for word in re.findall(r"\w+|\S", part):
+            if word == "(":
+                prev = out[-1].lower() if out else ""
+                stack.append(bool(re.fullmatch(r"\w+", prev)) and prev not in ("and", "or", "not"))
+                if stack[-1]:
+                    out.append(word)
+            elif word == ")":
+                if stack.pop():
+                    out.append(word)
+            else:
+                out.append(word.lower())
+    return " ".join(out)
+
+
+def sqlite_checks(sql: str) -> list[str]:
+    """De tekst binnen elke CHECK (...) van een CREATE TABLE."""
+    sql = re.sub(r"--[^\n]*", "", sql)
+    found = []
+    for match in re.finditer(r"\bCHECK\s*\(", sql, re.I):
+        depth, pos = 1, match.end()
+        while depth:
+            char = sql[pos]
+            if char == "'":
+                pos = re.compile(r"'(?:[^']|'')*'").match(sql, pos).end() - 1
+            elif char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+            pos += 1
+        found.append(sql[match.end() : pos - 1])
+    return found
 
 
 # -- PostgreSQL ----------------------------------------------------------------------
@@ -166,22 +220,36 @@ def pg_server() -> Iterator[str]:
         subprocess.run(["docker", "rm", "-f", name], capture_output=True, check=False)
 
 
-@pytest.fixture
-def pg(pg_server: str) -> Iterator[Any]:
-    """Een nieuwe database met beide basisschema's, zoals een verse installatie."""
+@contextlib.contextmanager
+def new_database(pg_server: str, sql: dict[str, str]) -> Iterator[Any]:
+    """Een nieuwe database (UTF-8, locale C.UTF-8) met de gegeven basisschema's."""
     database = f"mg_s2b_{uuid.uuid4().hex[:12]}"
     with psycopg.connect(pg_server, autocommit=True) as admin:
-        admin.execute(f"CREATE DATABASE {database}")
+        admin.execute(
+            f"CREATE DATABASE {database} TEMPLATE template0 ENCODING 'UTF8' "
+            "LOCALE_PROVIDER builtin BUILTIN_LOCALE 'C.UTF-8' LOCALE 'C'"
+        )
     dsn = psycopg.conninfo.make_conninfo(pg_server, dbname=database)
     try:
         with psycopg.connect(dsn, autocommit=True) as conn:
-            for path in PG_FILES.values():
+            for text in sql.values():
                 with conn.transaction():
-                    conn.execute(path.read_text(encoding="utf-8"))
+                    conn.execute(text)
             yield conn
     finally:
         with psycopg.connect(pg_server, autocommit=True) as admin:
             admin.execute(f"DROP DATABASE IF EXISTS {database} WITH (FORCE)")
+
+
+def pg_sql() -> dict[str, str]:
+    return {schema: path.read_text(encoding="utf-8") for schema, path in PG_FILES.items()}
+
+
+@pytest.fixture
+def pg(pg_server: str) -> Iterator[Any]:
+    """Een nieuwe database met beide basisschema's, zoals een verse installatie."""
+    with new_database(pg_server, pg_sql()) as conn:
+        yield conn
 
 
 def pg_columns(conn: Any, schema: str) -> dict[str, list[tuple]]:
@@ -199,7 +267,7 @@ def pg_columns(conn: Any, schema: str) -> dict[str, list[tuple]]:
 
 
 PG_INDEXES = """
-SELECT c.relname, x.relname, i.indisunique, i.indpred IS NOT NULL,
+SELECT c.relname, x.relname, i.indisunique, pg_get_expr(i.indpred, i.indrelid),
        ARRAY(SELECT a.attname FROM unnest(i.indkey::int2[]) WITH ORDINALITY AS k(n, o)
              JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.n 
              ORDER BY k.o)::text[],
@@ -263,17 +331,18 @@ def test_tabellen_en_kolommen(pg: Any, schema: str) -> None:
     for table in sqlite_tables(lite):
         alias = rowid_alias(lite, table)
         want = []
-        for _, name, decl, notnull, default, pk in lite.execute(f"PRAGMA table_info('{table}')"):
+        for _, name, decl, notnull, default, _pk in lite.execute(f"PRAGMA table_info('{table}')"):
             rule = (
                 KAART["uitzonderingen"].get(f"{schema}.{table}.{name}")
                 or KAART["standaard"][decl.upper()]
             )
-            # PostgreSQL maakt elke kolom van een primaire sleutel NOT NULL.
+            # Alleen de kolommen uit kaart.pk_zonder_null mogen NOT NULL krijgen zonder SQLite.
+            pk_nn = f"{schema}.{table}.{name}" in KAART["pk_zonder_null"]["kolommen"]
             want.append(
                 (
                     name,
                     rule["pg"] if name != alias else "bigint",
-                    bool(notnull or pk),
+                    bool(notnull) or name == alias or pk_nn,
                     norm_default(default),
                     name == alias,
                 )
@@ -304,7 +373,7 @@ def test_primaire_en_unieke_sleutels(pg: Any, schema: str) -> None:
                 want.add((table, cols, bool(partial)))
     extra = extra_columns(schema)
     got = {
-        (table, tuple(cols), partial)
+        (table, tuple(cols), partial is not None)
         for table, _, unique, partial, cols, _, _ in pg.execute(PG_INDEXES, (schema,))
         if unique and table not in extra_tables(schema) and not set(cols) & extra.get(table, set())
     }
@@ -315,19 +384,20 @@ def test_primaire_en_unieke_sleutels(pg: Any, schema: str) -> None:
 def test_indexen(pg: Any, schema: str) -> None:
     lite = sqlite_schema(schema)
     want = set()
-    for name, table in lite.execute(
-        "SELECT name, tbl_name FROM sqlite_master WHERE type='index' AND sql IS NOT NULL"
+    for name, table, sql in lite.execute(
+        "SELECT name, tbl_name, sql FROM sqlite_master WHERE type='index' AND sql IS NOT NULL"
     ):
-        partial = {r[1]: r[4] for r in lite.execute(f"PRAGMA index_list('{table}')")}[name]
+        where = re.search(r"\bWHERE\b(.*)$", sql, re.I | re.S)
+        partial = norm_expr(where.group(1)) if where else None
         keys = [(r[2], bool(r[3])) for r in lite.execute(f"PRAGMA index_xinfo('{name}')") if r[5]]
         unique = {r[1]: r[2] for r in lite.execute(f"PRAGMA index_list('{table}')")}[name]
-        want.add((name, table, bool(unique), bool(partial), tuple(keys)))
+        want.add((name, table, bool(unique), partial, tuple(keys)))
     got = {
         (
             name,
             table,
             unique,
-            partial,
+            norm_expr(partial),
             tuple(zip(cols, [bool(o & 1) for o in options], strict=True)),
         )
         for table, name, unique, partial, cols, options, constraint in pg.execute(
@@ -371,25 +441,26 @@ def test_vreemde_sleutels(pg: Any, schema: str) -> None:
 @SCHEMAS
 def test_checks_per_tabel(pg: Any, schema: str) -> None:
     lite = sqlite_schema(schema)
-    want = {}
+    want = []
     for table, sql in lite.execute(
         "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
     ):
-        count = len(re.findall(r"\bCHECK\s*\(", re.sub(r"--[^\n]*", "", sql), re.I))
-        if count:
-            want[table] = count
-    got = dict(
-        pg.execute(
-            "SELECT c.relname, count(*) FROM pg_constraint k JOIN pg_class c ON c.oid = k.conrelid "
+        for check in sqlite_checks(sql):
+            text = norm_expr(check)
+            want.append((table, CHECK_VERTAALD.get(text, text)))
+    got = [
+        (table, norm_expr(definition.removeprefix("CHECK ")))
+        for table, definition in pg.execute(
+            "SELECT c.relname, pg_get_constraintdef(k.oid) FROM pg_constraint k "
+            "JOIN pg_class c ON c.oid = k.conrelid "
             "JOIN pg_namespace n ON n.oid = c.relnamespace "
-            "WHERE k.contype = 'c' AND n.nspname = %s "
-            "GROUP BY c.relname",
+            "WHERE k.contype = 'c' AND n.nspname = %s",
             (schema,),
-        ).fetchall()
-    )
-    for table in extra_tables(schema):
-        got.pop(table, None)
-    assert got == want
+        )
+        if table not in extra_tables(schema)
+    ]
+    assert sorted(got) == sorted(want)
+    assert len(want) == (57 if schema == "core" else 14)
 
 
 @SCHEMAS
@@ -445,11 +516,58 @@ def test_kolomtypekaart_klopt_met_het_schema(pg: Any) -> None:
         schema, table, column = key.split(".")
         kind = {c[0]: c[1] for c in columns[schema][table]}[column]
         assert rule["pg"].startswith(kind), key
+    pk_zonder_null, autoincrement = [], []
     for schema in ("core", "encode"):
         lite = sqlite_schema(schema)
-        for table in sqlite_tables(lite):
+        for table, sql in lite.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' "
+            "ORDER BY name"
+        ):
+            alias = rowid_alias(lite, table)
             for row in lite.execute(f"PRAGMA table_info('{table}')"):
                 assert row[2].upper() in KAART["standaard"], (schema, table, row[1])
+                if row[5] and not row[3] and row[1] != alias:
+                    pk_zonder_null.append(f"{schema}.{table}.{row[1]}")
+            if re.search(r"\bAUTOINCREMENT\b", sql, re.I):
+                autoincrement.append(f"{schema}.{table}.{alias}")
+    assert pk_zonder_null == KAART["pk_zonder_null"]["kolommen"]
+    assert len(pk_zonder_null) == 28
+    assert autoincrement == KAART["autoincrement"]["kolommen"]
+    assert autoincrement == ["core.api_keys.id", "core.outbox_events.id", "encode.vastloper.id"]
+
+
+# De drie mutaties van de tegenspreker (ronde 1): elk moet de schemaproef rood maken.
+MUTATIES = [
+    (
+        "core",
+        "'retry_scheduled','cancelled','paused')",
+        "'retry_scheduled','cancelled')",
+        "test_checks_per_tabel",
+    ),
+    (
+        "encode",
+        "per_library ON encode.scan_run (library_id) WHERE status='bezig'",
+        "per_library ON encode.scan_run (library_id) WHERE status='klaar'",
+        "test_indexen",
+    ),
+    (
+        "core",
+        "CHECK (octet_length(witness) = 16)",
+        "CHECK (octet_length(witness) >= 0)",
+        "test_checks_per_tabel",
+    ),
+]
+
+
+@pytest.mark.parametrize(("schema", "old", "new", "proef"), MUTATIES)
+def test_mutatie_maakt_de_proef_rood(
+    pg_server: str, schema: str, old: str, new: str, proef: str
+) -> None:
+    sql = pg_sql()
+    assert sql[schema].count(old) == 1
+    sql[schema] = sql[schema].replace(old, new)
+    with new_database(pg_server, sql) as conn, pytest.raises(AssertionError):
+        globals()[proef](conn, schema)
 
 
 # -- gedrag van functies en triggers ---------------------------------------------------------------
@@ -493,6 +611,86 @@ def test_mg_sqlite_integer_zoals_sqlite_cast(pg: Any) -> None:
         assert got == want, value
 
 
+# Testtabel: utc.py van de tegenspreker (ronde 1) plus de randen van datetime.fromisoformat.
+# Niet erin: '24:00:00' (Python 3.12 None, 3.14 de volgende dag; PostgreSQL NULL) en een lege
+# breuk vlak voor de offset ('10:00:00.Z', Python een tijd, PostgreSQL NULL).
+UTC_WAARDEN = [
+    "2026-12-03T10:00:00+18:00",
+    "2026-12-03T10:00:00-16:30",
+    "2026-12-03T10:00:00+23:59",
+    "2026-12-03T23:59:60",
+    "2026-12-03T10:00:00+14:00",
+    "2026-12-03T10:00:00+2400",
+    "2026-12-03T10:00:00.1234567",
+    "2026-12-03T10:00:00.1234565",
+    "2026-12-03T10:00:00.9999999",
+    "0001-01-01T00:00:00",
+    "0001-01-01T00:30:00+01:00",
+    "9999-12-31T23:59:59-01:00",
+    "9999-12-31T23:59:59+01:00",
+    "0001-01-01T00:30:00-01:00",
+    "2026-12-03T10:00:00 +01:00",
+    "2026-12-03T10:00:00  +01:00",
+    "2026-12-03 10:00",
+    "2026-12-03T10",
+    "2026-12-03T10:00:00z",
+    "2026-12-03T10:00:00+01",
+    "２026-12-03",
+    "2026-12-03T10:00:00.000+00:00",
+    "2026-12-03T10:00:00-00:00",
+    "2026-12-03T1:00:00",
+    "2026-12-03\n",
+    "2026-12-03T10:00:00\n",
+    "20261203",
+    "20261203T100000",
+    "2026-12-03t10:00",
+    "2026-12-03x10:00",
+    "2026-12-03T10:00:00,5",
+    "2026-W49-3",
+    "2026W493",
+    "2026-12-03T10:00:00+00:00:30",
+    "2026-12-03T10:00:00+01:00:30.5",
+    "2026-12-03T1000",
+    "2026-12-03T100000.5",
+    "2026-12-03T10:00:00.",
+    "2026-12-03T10:00:00+1",
+    "2026-12-03T10:00:00+01:0",
+    "2026-12-03T10:00:00 Z",
+    " 2026-12-03",
+    "2026-12-03 ",
+    "2026-12-03T10:00:00.5Z",
+    "2026-12-03T10:00:00.123+0530",
+    "2026-02-29",
+    "2024-02-29T10:00",
+    "2026-12-03T10:60",
+    "2026-12-03T10:00:00.1234567890123",
+    "2026-12-03T10:00:00+01:00Z",
+    "2026-12-03T10:00:00-23:59:59.999999",
+    "2026-12-03T10:00:00+24:00",
+    "2026-12-03T10:00:00.12+01:00:00.123456",
+    "2026-W53-1",
+    "2020-W53-1",
+    "2026-W00-1",
+    "2026-W49-8",
+    "2026-W49-3T10:00",
+    "0000-01-01",
+    "2026-13-01",
+    "9999-12-31T23:59:59.999999",
+    "2026-12-03T10:00:00+01:75",
+    "2026-12-03T10:00:00+0130",
+    "2026-12-03T10:00:00 ",
+    "2026-12-03T10:00:00-0000",
+    "2026-12-03T10:00Z",
+    "2026-12-03T10Z",
+    "2026-12-03T10:0000",
+    "2026-12-03T1000:00",
+    "2026-12-03T10:00:00+01:00:00.5",
+    "2026-12",
+    "2026-W49",
+    "2026-12-03T10:00:00+0100:30",
+]
+
+
 def test_mg_utc_measurement_zoals_python(pg: Any) -> None:
     for value in [
         "2026-12-03T10:00:00",
@@ -511,6 +709,7 @@ def test_mg_utc_measurement_zoals_python(pg: Any) -> None:
         "yesterday",
         "2026-02-30T00:00:00",
         None,
+        *UTC_WAARDEN,
     ]:
         got = pg.execute("SELECT core.mg_utc_measurement(%s)", (value,)).fetchone()[0]
         assert got == utc_measurement(value), value
