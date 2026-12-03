@@ -1,14 +1,21 @@
 # Changelog
 
-## 1.3.8 (hotfix)
+## 1.3.8 (in voorbereiding)
 
-- **Wacht op de omzetting naar 1.4.0:** heeft MediaGuard 1.4.0 de gegevens naar PostgreSQL
-  omgezet (bestand `core/pg-status.json` of `core/postgres/pg-status.json`), dan start 1.3.8
-  alleen-lezen met de melding „Deze gegevens zijn omgezet naar MediaGuard 1.4.0 …”, tot 1.4.0 een
-  passende export naar SQLite heeft gemaakt (Onderhoud → Terug naar 1.3.x voorbereiden). Elke twijfel
-  (één bestand, een beschadigd bestand, geen export, een export die niet bij de database hoort)
-  betekent alleen-lezen. 1.3.8 schrijft geen van deze bestanden, voert dan geen klaargezet herstel uit
-  en repareert niets. Geen schemawijziging. Zonder deze bestanden verandert er niets.
+- **Afscherming per dienst:** Sonarr, Radarr en de andere meegeleverde diensten kunnen alleen nog hun
+  eigen map onder `/config` lezen en schrijven, niet die van elkaar, de logs of de sleutels. Alleen de
+  encoder leest de interne sleutel, en dan alleen lezend.
+- **Wacht op de omzetting naar 1.4.0:** heeft MediaGuard 1.4.0 de gegevens naar PostgreSQL omgezet
+  (`core/pg-status.json`), dan start 1.3.8 alleen-lezen met een duidelijke melding, tot 1.4.0 een
+  passende export naar SQLite heeft gemaakt. Bij elke twijfel alleen-lezen; geen schemawijziging.
+- **AV1-wachtrij:** na Naar GPU/CPU ziet u hoeveel jobs gepland en overgeslagen zijn, met de reden per
+  job. Een al eerder mislukte poging verdwijnt uit Mislukt zodra hetzelfde bestand later wel klaar is,
+  en een dubbel verzoek („bewaakt dit bestand al”) geeft geen valse fout meer onder Problemen.
+- **Proefstuk-VMAF:** de meting van het proefstuk op de GPU en bij mp4-bronnen gaf onterecht zeer lage
+  scores (2–58). Die meting klopt nu; een onmogelijk lage score wordt genegeerd en de eindmeting beslist.
+- **Haperingen 's nachts:** de nachtelijke back-up test de back-ups niet meer onder het slot van de
+  kern, de uitkomst van een hersteltest blijft na een herstart bewaard, en de encoder wacht niet meer
+  op een bezet mapslot. Kern en encoder blijven zo bereikbaar tijdens het onderhoud.
 
 ## 1.3.7 (hotfix)
 
