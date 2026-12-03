@@ -546,7 +546,7 @@ def test_afgebroken_transactie_geeft_nooit_een_stille_succesmelding(pgdb: PgData
 
 
 def test_try_execute_wacht_nooit_als_postgres_weg_is(tmp_path: Path) -> None:
-    pytest.importorskip("psycopg")  # libpq nodig, geen server
+    pytest.importorskip("psycopg", exc_type=ImportError)  # libpq nodig, geen server
     weg = PgDatabase(tmp_path / "core" / "mediaguard.db",
                      dsn=f"host={tmp_path / 'geen-socket'} user=x dbname=x")
     try:

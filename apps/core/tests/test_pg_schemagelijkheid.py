@@ -30,7 +30,8 @@ import pytest
 from mediaguard.read_observation import utc_measurement
 
 psycopg = pytest.importorskip(
-    "psycopg", reason="psycopg ontbreekt: PostgreSQL-schemaproef overgeslagen"
+    "psycopg", reason="psycopg of libpq ontbreekt: PostgreSQL-schemaproef overgeslagen",
+    exc_type=ImportError,  # zonder libpq geeft psycopg ImportError, geen ModuleNotFoundError
 )
 
 MEDIAGUARD = Path(__file__).resolve().parents[1] / "mediaguard"
