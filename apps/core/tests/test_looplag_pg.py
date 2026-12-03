@@ -79,6 +79,59 @@ async def test_rondes_houden_de_loop_vrij_terwijl_een_ander_het_slot_houdt(ctx) 
     assert ctx.state_get(taskwatch.PREFIX + "library_scheduler")["last_ok_at"]
 
 
+async def test_async_ronde_wacht_op_een_lang_vastgehouden_slot_en_lukt(ctx) -> None:  # type: ignore[no-untyped-def]
+    """Ronde 2: de rondeloop telt niet als event loop van de kern; een async ronde wacht dus
+    op het slot (8 s) zoals een synchrone ronde, in plaats van na 2-5 s Busy te geven."""
+    ander = _tweede_proces(ctx)
+    vast, los = threading.Event(), threading.Event()
+
+    def houd_slot() -> None:
+        with ander.transaction() as conn:
+            conn.execute("UPDATE system_state SET updated_at=updated_at WHERE key='x'")
+            vast.set()
+            los.wait(30)
+
+    async def ronde() -> float:
+        start = time.monotonic()
+        ctx.db.execute("INSERT INTO system_state(key,value_json,updated_at) VALUES "
+                       "('s3a-ronde','1','nu') ON CONFLICT(key) DO NOTHING")
+        return time.monotonic() - start
+
+    houder = threading.Thread(target=houd_slot)
+    houder.start()
+    try:
+        assert vast.wait(10)
+        taak = asyncio.ensure_future(taskwatch.off_loop(ronde))
+        await asyncio.sleep(8.0)
+        los.set()
+        gewacht = await asyncio.wait_for(taak, 60)
+    finally:
+        los.set()
+        houder.join(30)
+        ander.close()
+    assert gewacht >= 7.5
+    assert ctx.db.fetch_one("SELECT value_json FROM system_state WHERE key='s3a-ronde'")
+
+
+async def test_off_loop_geeft_de_uitzondering_van_de_ronde_terug() -> None:
+    class Fout(Exception):
+        pass
+
+    async def async_ronde() -> None:
+        raise Fout("async")
+
+    def sync_ronde() -> None:
+        raise Fout("sync")
+
+    for ronde in (async_ronde, sync_ronde):
+        try:
+            await taskwatch.off_loop(ronde)
+        except Fout as exc:
+            assert str(exc) == ronde.__name__.split("_")[0]
+        else:
+            raise AssertionError("geen uitzondering")
+
+
 async def test_off_loop_annuleren_stopt_ook_de_ronde() -> None:
     gestart, gestopt = threading.Event(), threading.Event()
 
@@ -95,3 +148,32 @@ async def test_off_loop_annuleren_stopt_ook_de_ronde() -> None:
     with contextlib.suppress(asyncio.CancelledError):
         await taak
     assert await asyncio.to_thread(gestopt.wait, 5)
+
+
+async def test_publish_uit_een_rondedraad_levert_op_de_hoofdloop(ctx) -> None:  # type: ignore[no-untyped-def]
+    """Ronde 2: events.publish vanuit de rondeloop of een werkdraad zet het event via
+    call_soon_threadsafe op de loop van de abonnee (asyncio.Queue is niet draadveilig)."""
+    queue = ctx.events.subscribe()
+    hoofd, draden = threading.get_ident(), []
+    put = queue.put_nowait
+
+    def bewaakt(event):  # type: ignore[no-untyped-def]
+        draden.append(threading.get_ident())
+        put(event)
+
+    queue.put_nowait = bewaakt  # type: ignore[method-assign]
+
+    async def async_ronde() -> None:
+        ctx.events.publish("proef.ronde", {"n": 1}, persist=False)
+
+    def sync_ronde() -> None:
+        ctx.events.publish("proef.ronde", {"n": 2}, persist=False)
+
+    try:
+        await taskwatch.off_loop(async_ronde)
+        await taskwatch.off_loop(sync_ronde)
+        ontvangen = [await asyncio.wait_for(queue.get(), 5) for _ in range(2)]
+    finally:
+        ctx.events.unsubscribe(queue)
+    assert [e["payload"]["n"] for e in ontvangen] == [1, 2]
+    assert draden == [hoofd, hoofd]

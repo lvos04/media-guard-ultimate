@@ -232,3 +232,29 @@ def test_movie_name_evidence_rules():
                   movie_alt_titles=["Le Fabuleux Destin"]) == "probable"
     assert status("/m/Amelie {tmdb-999}.mkv", "Amélie", 2001,
                   series_ids_expected={"tmdb_id": 194}) == "uncertain"
+
+
+@pytest.mark.parametrize(("q", "titels"), [
+    ("Élite", {"Élite"}), ("ÉLITE", {"Élite"}), ("É", {"Élite"}), ("elite", set()),
+    ("Ä", {"Ändern"}),
+])
+def test_zoeken_met_niet_ascii_zoals_vroeger_op_beide_motoren(ctx, q, titels):
+    """MG-140 S3a ronde 2: lower() in SQL aan beide kanten; SQLite blijft exact het oude LIKE."""
+    from test_arr_fakes import seed_instances
+
+    from mediaguard.db import utcnow
+    from mediaguard.library.queries import list_items
+    from mediaguard.wanted.engine import list_wanted
+
+    seed_instances(ctx)
+    now = utcnow()
+    for n, (title, sort_title) in enumerate((("Élite", "zzz"), ("Ändern", "ändern")), 1):
+        ctx.db.execute("INSERT INTO lib_items(instance_id,kind,provider_id,title,sort_title,"
+                       "synced_at) "
+                       "VALUES ('sonarr-series','series',?,?,?,?)", (n, title, sort_title, now))
+        ctx.db.execute(
+            "INSERT INTO wanted_items(instance_id,kind,provider_id,item_provider_id,reason,"
+            "title,first_seen_at,updated_at) VALUES ('sonarr-series','movie',?,?,'missing',?,?,?)",
+            (n, n, title, now, now))
+    assert {i["title"] for i in list_items(ctx, q=q)["items"]} == titels
+    assert {i["title"] for i in list_wanted(ctx, q=q)["items"]} == titels

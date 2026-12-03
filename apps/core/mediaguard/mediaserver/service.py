@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from mediaguard.audit import audit
-from mediaguard.db import loads, utcnow
+from mediaguard.db import Busy, loads, utcnow
 from mediaguard.mediaserver import paths as P
 from mediaguard.mediaserver import servers as M
 from mediaguard.mediaserver.clients import (
@@ -942,6 +942,8 @@ async def tick(ctx: AppContext, *, sessions: bool = True) -> dict[str, Any]:
         except MediaServerError as exc:
             M.mark_contact(ctx, srv, False, str(exc))
             res["error"] = str(exc)
+        except Busy:
+            raise  # de database, niet de server: de ronde mislukt (taskwatch.fail)
         except Exception as exc:  # noqa: BLE001 - één server mag de rest nooit stoppen
             LOGGER.exception("mediaserver %s: ronde mislukt", srv.label)
             M.mark_contact(ctx, srv, False, type(exc).__name__)

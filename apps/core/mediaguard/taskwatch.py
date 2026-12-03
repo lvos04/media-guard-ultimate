@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from mediaguard import db
 from mediaguard.db import utcnow
 from mediaguard.secrets_store import redact
 
@@ -164,6 +165,11 @@ _rounds_loop: asyncio.AbstractEventLoop | None = None
 _rounds_guard = threading.Lock()
 
 
+def _run_rounds(loop: asyncio.AbstractEventLoop) -> None:
+    db.mark_off_loop()
+    loop.run_forever()
+
+
 def _rounds() -> asyncio.AbstractEventLoop:
     """Eén vaste event loop in een eigen draad voor async rondes (per proces). Vast, zodat
     gedeelde httpx-verbindingen per loop (``instances.registry._pooled``) hergebruikt worden."""
@@ -171,7 +177,7 @@ def _rounds() -> asyncio.AbstractEventLoop:
     with _rounds_guard:
         if _rounds_loop is None or _rounds_loop.is_closed():
             _rounds_loop = asyncio.new_event_loop()
-            threading.Thread(target=_rounds_loop.run_forever, name="mediaguard-rondes",
+            threading.Thread(target=_run_rounds, args=(_rounds_loop,), name="mediaguard-rondes",
                              daemon=True).start()
         return _rounds_loop
 
@@ -179,8 +185,9 @@ def _rounds() -> asyncio.AbstractEventLoop:
 async def off_loop(fn: Callable[..., Any], *args: Any) -> Any:
     """Rondewerk met databasetoegang buiten de event loop van de kern (MG-140 ontwerp §2.9):
     die wacht nooit op het schrijfslot of een commit. Synchroon werk gaat naar een werkdraad,
-    een coroutinefunctie naar de rondeloop; daar gelden de loopgrenzen van de facade (5 s,
-    daarna ``db.Busy``: de ronde mislukt, de lus gaat door). Annuleren stopt ook de ronde."""
+    een coroutinefunctie naar de rondeloop. Beide gebruiken de gewone wachttijden van de
+    facade (niet de korte loopgrenzen). Een uitzondering van de ronde komt hier terug.
+    Annuleren stopt een async ronde; een synchrone ronde loopt in haar draad door tot het eind."""
     if not inspect.iscoroutinefunction(fn):
         return await asyncio.to_thread(fn, *args)
     future = asyncio.run_coroutine_threadsafe(fn(*args), _rounds())
