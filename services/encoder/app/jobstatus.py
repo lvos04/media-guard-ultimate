@@ -35,8 +35,9 @@ DONE_SQL = sql_in(DONE_STATUSES)
 # opgelost en hoort niet meer onder "Mislukt". Gebruik OPGEVOLGD_JOIN direct na ``FROM job j``
 # en OPGEVOLGD_SQL als voorwaarde. Eén groepering i.p.v. een gecorreleerde EXISTS: zonder index
 # op job(bestand_id) werd dat kwadratisch traag.
+# klaar_op heeft twee formaten (migraties: spatie, code: 'T'): beide naar 'T' genormaliseerd.
 OPGEVOLGD_JOIN = (
-    " LEFT JOIN (SELECT bestand_id,MAX(COALESCE(klaar_op,'')) AS m FROM job "
+    " LEFT JOIN (SELECT bestand_id,MAX(COALESCE(replace(klaar_op,' ','T'),'')) AS m FROM job "
     f"WHERE status IN {DONE_SQL} GROUP BY bestand_id) d ON d.bestand_id=j.bestand_id "
 )
-OPGEVOLGD_SQL = "(d.m IS NOT NULL AND d.m>COALESCE(j.klaar_op,''))"
+OPGEVOLGD_SQL = "(d.m IS NOT NULL AND d.m>COALESCE(replace(j.klaar_op,' ','T'),''))"

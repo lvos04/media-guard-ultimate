@@ -98,3 +98,23 @@ def test_opgevolgd_telling_blijft_snel_bij_veel_jobs(
     _queue_counts(database)
     client.get("/api/jobs?status=mislukt", headers=HEADERS)
     assert time.monotonic() - start < 1.0
+
+
+def test_klaar_op_met_spatie_en_t_vergelijkt_op_tijd(
+    mg_client: tuple[TestClient, Database, Settings],
+) -> None:
+    """Migraties schrijven 'YYYY-MM-DD HH:MM:SS', de code isoformat met 'T': zelfde dag, ander
+    tijdstip moet op tijd vergeleken worden, niet op het scheidingsteken."""
+    client, database, configured = mg_client
+    oud = _job(client, configured, "spatie")
+    database.execute("UPDATE job SET status='mislukt',fout='x',"
+                     "klaar_op='2026-12-01T10:00:00+00:00' WHERE id=?", (oud,))
+    nieuw = _job(client, configured, "spatie", 2)
+    # 09:00 met spatie is eerder dan 10:00 met 'T': de mislukte job is dan niet opgevolgd
+    database.execute("UPDATE job SET status='gecommit',klaar_op='2026-12-01 09:00:00' WHERE id=?",
+                     (nieuw,))
+    assert oud in [j["id"] for j in
+                   client.get("/api/jobs?status=mislukt", headers=HEADERS).json()["items"]]
+    database.execute("UPDATE job SET klaar_op='2026-12-01 11:00:00' WHERE id=?", (nieuw,))
+    assert oud not in [j["id"] for j in
+                       client.get("/api/jobs?status=mislukt", headers=HEADERS).json()["items"]]
