@@ -272,6 +272,8 @@ jobs:
         env:
           PYTHON_REEKS: "3.14"
           MG_CI_PG: "1"
+          # zelfde gereedschap als encoder-unit (ACL-proef bij eerste gebruik, mkvmerge)
+          MG_CI_EXTRA_PAKKETTEN: acl mkvtoolnix
         run: |
           bash .forgejo/scripts/kern-op-volume bash -se <<'PROEVEN'
           python3 -m venv /werk/thuis/encoder-python

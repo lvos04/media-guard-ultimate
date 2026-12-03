@@ -32,8 +32,12 @@ if [[ -n "$pg" && "$reeks" != 3.14 ]]; then
   echo "MG_CI_PG vraagt de Ubuntu 26.04-runtime (Python 3.14)" >&2
   exit 2
 fi
-docker exec -i --env "PYTHON_REEKS=$reeks" --env "MG_CI_PG=$pg" "$client" bash -seu -o pipefail <<'INRICHTEN'
+# MG_CI_EXTRA_PAKKETTEN: extra apt-pakketten voor een job (bijv. acl mkvtoolnix voor de encodertests).
+docker exec -i --env "PYTHON_REEKS=$reeks" --env "MG_CI_PG=$pg" \
+  --env "MG_CI_EXTRA_PAKKETTEN=${MG_CI_EXTRA_PAKKETTEN:-}" "$client" bash -seu -o pipefail <<'INRICHTEN'
 pakketten=(ca-certificates ffmpeg mediainfo git jq)
+read -ra extra <<<"$MG_CI_EXTRA_PAKKETTEN"
+pakketten+=("${extra[@]}")
 if [[ "$PYTHON_REEKS" == 3.14 ]]; then pakketten+=(python3-venv); fi
 if [[ -n "$MG_CI_PG" ]]; then
   # geen standaardcluster: het harnas maakt per testsessie een eigen wegwerpcluster
