@@ -21,8 +21,9 @@ versie, met de standaard rootstart en als vaste app-gebruiker, en controleert:
    vergeleken met dezelfde regels als het upgradebewijs (``scripts/upgradebewijs.py``: elk
    verschil in een kolom van vóór is een fout, behalve de uitzonderingen met reden).
    Tijdvenster: de eerste start van een nieuwe versie ruimt niets op tot de eerstvolgende
-   nachtronde. Een start tussen 00:00 en 04:15 lokale tijd valt in de ronde van 04:15 op
-   dezelfde dag; laat de rooktest daarom niet over 04:15 heen lopen.
+   nachtronde; daarom komt de fixture altijd van een eerdere versie dan de release. Een start
+   tussen 00:00 en 04:15 lokale tijd valt in de ronde van 04:15 op dezelfde dag; laat de
+   rooktest daarom niet over 04:15 heen lopen.
 
 Alleen standaardbibliotheek; draait op de GitHub-runner als root (``sudo``) omdat de
 mappen eigendom van 568 moeten zijn, net als op TrueNAS.
@@ -102,14 +103,18 @@ def version_tuple(text: str) -> tuple[int, ...]:
 
 
 def pick_fixture(folder: Path, release: str) -> tuple[Path, dict[str, Any]]:
-    """Nieuwste fixture ``core-<versie>.json`` met een versie ≤ de release."""
+    """Nieuwste fixture ``core-<versie>.json`` van een versie vóór de release (strikt eerder).
+
+    Een fixture van dezelfde versie is geen upgrade maar een herstart: dan geldt het bewaren tot
+    de eerste nachtronde niet (``housekeeping._upgraded_after_slot``) en ruimt de nachtronde na
+    04:15 terecht oude outbox-rijen op, wat hier als verlies per tabel zou tellen."""
     best: tuple[tuple[int, ...], Path] | None = None
     for meta in folder.glob("core-*.json"):
         v = version_tuple(meta.stem.removeprefix("core-"))
-        if v <= version_tuple(release) and (best is None or v > best[0]):
+        if v < version_tuple(release) and (best is None or v > best[0]):
             best = (v, meta)
     if best is None:
-        raise SystemExit(f"geen fixture in {folder} voor versie {release}")
+        raise SystemExit(f"geen fixture in {folder} van een versie vóór {release}")
     meta_path = best[1]
     return meta_path.with_name(meta_path.stem + ".sql"), json.loads(meta_path.read_text("utf-8"))
 
