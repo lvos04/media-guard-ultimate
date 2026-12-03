@@ -1262,9 +1262,7 @@ class PgDatabase:
         with self._write_transaction() as conn:
             if conn.execute(f"SELECT to_regnamespace('{schema.PG_SCHEMA}')").fetchone()[0] is None:
                 conn.execute(f"CREATE SCHEMA {schema.PG_SCHEMA}")
-            conn.execute(f"CREATE TABLE IF NOT EXISTS {schema.PG_SCHEMA}.schema_migrations("
-                         "version text PRIMARY KEY, applied_at text NOT NULL)")
-            applied = schema.pg_applied_versions(conn)
+            applied = schema.pg_applied_versions(conn)  # het basisschema (S2b) maakt de tabel zelf
         # Onder het migratieslot: markeringen van gestopte processen weg, zoals bij SQLite.
         for old in stale_migrations(folder):
             with contextlib.suppress(OSError):
@@ -1286,10 +1284,11 @@ class PgDatabase:
             for file in pending:
                 info["to"] = file.stem
                 with self._write_transaction() as conn:
-                    if conn.execute("SELECT 1 FROM schema_migrations WHERE version = ?",
-                                    (file.stem,)).fetchone():
+                    if file.stem in schema.pg_applied_versions(conn):
                         continue
                     conn.execute_script(file.read_text(encoding="utf-8"))
+                    conn.execute(f"CREATE TABLE IF NOT EXISTS {schema.PG_SCHEMA}.schema_migrations("
+                                 "version text PRIMARY KEY, applied_at text NOT NULL)")
                     conn.execute("INSERT INTO schema_migrations(version, applied_at) "
                                  "VALUES (?, ?)", (file.stem, utcnow()))
         except schema.SchemaTooNew:

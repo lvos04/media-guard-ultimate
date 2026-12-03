@@ -40,20 +40,31 @@ if [[ -n "$MG_CI_PG" ]]; then
   mkdir -p /etc/postgresql-common
   echo 'create_main_cluster = false' > /etc/postgresql-common/createcluster.conf
   pakketten+=(postgresql-18 libpq5)
+  mkdir -p /werk/pg/sock && chmod 700 /werk/pg/sock
 fi
 apt-get update
 DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${pakketten[@]}"
 python3 -c 'import sqlite3, sys; assert f"{sys.version_info.major}.{sys.version_info.minor}" == sys.argv[1]; print(sys.version, sqlite3.sqlite_version)' "$PYTHON_REEKS"
 useradd --create-home --home-dir /werk/thuis mg-proef
 chown -R mg-proef /werk/bron /werk/proeven /proef/tijdelijk
+if [[ -n "$MG_CI_PG" ]]; then chown -R mg-proef /werk/pg; fi
 python3 -m venv /opt/ci-python
 /opt/ci-python/bin/pip install -e '/werk/bron/apps/core[test]'
 INRICHTEN
 # Het noexec-volume bevat zowel de testdatabases van pytest als de herstelkopieën.
 # De uitvoerbare Docker-simulators voor de releaseproeven krijgen een eigen map in /werk.
-pg_env=()
-if [[ -n "$pg" ]]; then pg_env=(--env MG_PG_BIN=/usr/lib/postgresql/18/bin --env MG_PG_VERPLICHT=1); fi
+# Met MG_CI_PG draait één PostgreSQL 18-cluster voor alle PG-proeven (S2a-facade en S2b-schemaproef) via
+# MG_TEST_PG_DSN; MG_PG_VERPLICHT=1 laat een ontbrekende server falen in plaats van overslaan.
+start=()
+if [[ -n "$pg" ]]; then
+  start=(bash -ceu '
+    b=/usr/lib/postgresql/18/bin
+    "$b/initdb" -D /werk/pg/data -U mg_test -A trust -E UTF8 --locale=C.UTF-8 --no-sync >/dev/null
+    "$b/pg_ctl" -D /werk/pg/data -w -l /werk/pg/log -o "-k /werk/pg/sock -c listen_addresses= -F -c max_connections=200" start >/dev/null
+    export MG_TEST_PG_DSN="host=/werk/pg/sock user=mg_test dbname=postgres" MG_PG_VERPLICHT=1
+    exec "$@"' kern-pg)
+fi
 docker exec -i --user mg-proef --env HOME=/werk/thuis --env TMPDIR=/proef/tijdelijk \
-  --env MG_CI_PROGRAMMAMAP=/werk/proeven "${pg_env[@]}" \
+  --env MG_CI_PROGRAMMAMAP=/werk/proeven \
   --env PATH=/opt/ci-python/bin:/usr/local/bin:/usr/bin:/bin \
-  --workdir /werk/bron/apps/core "$client" "$@"
+  --workdir /werk/bron/apps/core "$client" "${start[@]}" "$@"

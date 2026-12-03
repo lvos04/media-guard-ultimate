@@ -119,7 +119,8 @@ def pg_dsn(pg_server: str) -> Iterator[str]:
 
     name = f"t_{uuid.uuid4().hex[:12]}"
     with psycopg.connect(pg_server, autocommit=True) as admin:
-        admin.execute(f'CREATE DATABASE "{name}"')
+        admin.execute(f'CREATE DATABASE "{name}" TEMPLATE template0 ENCODING \'UTF8\' '
+                      "LOCALE_PROVIDER builtin BUILTIN_LOCALE 'C.UTF-8'")  # ontwerp §2.3
     try:
         yield make_conninfo(**{**conninfo_to_dict(pg_server), "dbname": name})
     finally:
