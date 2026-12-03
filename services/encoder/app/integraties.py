@@ -13,7 +13,7 @@ from typing import Any
 import httpx
 
 from app.config import Settings
-from app.db import Database
+from app.db import Database, FolderLockTimeout, folder_busy
 from app.geheimen import SecretError, SecretStore
 from app.mediaguard.holds import set_hold
 
@@ -263,7 +263,10 @@ class IntegrationMonitor:
     async def run_forever(self) -> None:
         while not self.stopping:
             try:
-                await self.tick()
+                if not folder_busy(self.database, "Integratiebewaking"):
+                    await self.tick()
+            except FolderLockTimeout as exc:
+                LOGGER.warning("Integratiebewaking uitgesteld: %s", exc)
             except Exception:
                 # Eén onverwachte fout (bijv. SQLite-lock) mag de bewaking niet
                 # permanent stoppen; anders blijft een Jellyfin-pauze eeuwig staan.
