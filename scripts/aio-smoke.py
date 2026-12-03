@@ -326,7 +326,9 @@ def verify_fork_isolation(name: str) -> list[str]:
                               "/opt/venv/bin/python", "-I", "-c", ISOLATION_RUN, fork, *vreemd],
                              input=ISOLATION_PROBE, capture_output=True, text=True, check=False)
         if out.returncode:
-            problems.append(f"afscherming {fork}: {(out.stderr or out.stdout).strip()}")
+            # laatste regel: de reden, niet een eventuele DeprecationWarning ervoor
+            reden = (out.stderr or out.stdout).strip().splitlines() or [f"exit {out.returncode}"]
+            problems.append(f"afscherming {fork}: {reden[-1]}")
     return problems
 
 
