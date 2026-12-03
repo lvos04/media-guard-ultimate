@@ -97,7 +97,7 @@ De CI-taak voor historische releases gebruikt de volledige Git-historie en draai
 | `opslagplaats` | 5 | A, D | `opslaggrens, wachtend` |
 | `oud-beheer` | 5, 6, 7 | A, B | `oude-keuze` |
 | `oud-beheer onderbreking` | 5, 6, 7 | A, B | `oude-keuze` |
-| `oude-client` | 2, 3, 6, 7 | B | `proeven oude-client` |
+| `oude-client` | 2, 3, 6, 7 | B | `proeven oude-client`, `proeven oude-client <klok>` (PROEF_KLOK) |
 | `oude-grensproef` | 4 | A, B | `test_reset_bij_openen_verliest_geen_rij_uit_nieuwere_momentopname` |
 | `oude-keuze` | 4 | A, B | `oude-keuze` |
 | `oude-keuze-onderbreking` | 4 | A, B | `oude-keuze` |
