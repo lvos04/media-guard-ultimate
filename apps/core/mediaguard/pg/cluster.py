@@ -52,6 +52,7 @@ SCHEMA_GEBRUIK = {"core": ("mg_encode", "mg_hookguard"), "encode": ("mg_core", "
 ZFS_SUPER_MAGIC = 0x2FC12FC2
 INITDB_TIMEOUT_S = 600
 #: libpq negeert keepalives op een Unix-socket; ze gelden alleen als er ooit een TCP-host komt.
+#: De harde tijdsgrens van ping() en ensure_roles() ligt daarom aan de clientkant (_binnen).
 KEEPALIVES = {"keepalives": "1", "keepalives_idle": "5", "keepalives_interval": "1",
               "keepalives_count": "3"}
 
@@ -136,6 +137,34 @@ def _quote(value: str) -> str:
     return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
 
 
+#: datamap -> draad van de lopende ping (hooguit één hangende draad per cluster)
+_PINGS: dict[Path, threading.Thread] = {}
+
+
+def _binnen(fn, timeout: float, *args, registreer: Path | None = None):
+    """``fn(*args)`` in een daemon-draad met een harde grens: psycopg wacht op een Unix-socket
+    zonder eigen time-out als de backend na de aanmelding zwijgt (bevroren of nagemaakt)."""
+    uitkomst: list = []
+
+    def draad() -> None:
+        try:
+            uitkomst.append((True, fn(*args)))
+        except BaseException as exc:  # noqa: BLE001 - doorgeven aan de aanroeper
+            uitkomst.append((False, exc))
+
+    worker = threading.Thread(target=draad, daemon=True, name="mediaguard-pg")
+    if registreer is not None:
+        _PINGS[registreer] = worker
+    worker.start()
+    worker.join(timeout)
+    if not uitkomst:
+        raise TimeoutError(f"PostgreSQL antwoordde niet binnen {timeout:.0f}s")
+    ok, waarde = uitkomst[0]
+    if not ok:
+        raise waarde
+    return waarde
+
+
 def _postgres_alive(pid: int) -> bool:
     try:
         return Path(f"/proc/{pid}/comm").read_text().strip() == "postgres"
@@ -179,9 +208,12 @@ class Cluster:
 
     def dsn(self, role: str, dbname: str = DATABASE, *, connect_timeout: int = 2) -> str:
         """Zonder wachtwoord: libpq leest het uit de passfile van de rol."""
+        # require_auth: wie het socketpad overneemt (een fork met schrijfrecht op /run), krijgt
+        # met cleartext/md5 of 'AuthenticationOk zonder wachtwoord' geen verbinding en geen
+        # wachtwoord; libpq stuurt alleen een SCRAM-bewijs, nooit het wachtwoord zelf.
         parts = {"host": str(self.socket_dir), "dbname": dbname, "user": role,
                  "passfile": str(self.secret(role)), "connect_timeout": str(connect_timeout),
-                 **KEEPALIVES}
+                 "require_auth": "scram-sha-256", **KEEPALIVES}
         return " ".join(f"{key}={_quote(value)}" for key, value in parts.items())
 
     # -- vóór elke start ----------------------------------------------------------------------
@@ -313,17 +345,23 @@ class Cluster:
 
     # -- na de start --------------------------------------------------------------------------
     def ping(self, timeout: float = 2.0) -> bool:
-        """``SELECT 1`` als mg_admin; elke fout of time-out is 'niet gezond'."""
+        """``SELECT 1`` als mg_admin binnen ``timeout`` (+1 s); elke fout of time-out is 'niet
+        gezond'. Hangt een vorige ping nog (bevroren backend), dan geen tweede draad erbij."""
+        vorige = _PINGS.get(self.data)
+        if vorige is not None and vorige.is_alive():
+            return False
         try:
-            import psycopg
-
-            with psycopg.connect(self.dsn(ADMIN, "postgres",
-                                          connect_timeout=max(1, round(timeout))),
-                                 autocommit=True,
-                                 options=f"-c statement_timeout={int(timeout * 1000)}") as conn:
-                return conn.execute("SELECT 1").fetchone() == (1,)
+            return _binnen(self._select1, timeout + 1, timeout, registreer=self.data)
         except Exception:  # noqa: BLE001 - weg, bezig met crashherstel of hangend: ongezond
             return False
+
+    def _select1(self, timeout: float) -> bool:
+        import psycopg
+
+        with psycopg.connect(self.dsn(ADMIN, "postgres", connect_timeout=max(1, round(timeout))),
+                             autocommit=True,
+                             options=f"-c statement_timeout={int(timeout * 1000)}") as conn:
+            return conn.execute("SELECT 1").fetchone() == (1,)
 
     def wait_ready(self, timeout: float, stop: threading.Event | None = None,
                    alive=lambda: True) -> bool:
@@ -334,7 +372,11 @@ class Cluster:
             time.sleep(0.5)
         return False
 
-    def ensure_roles(self) -> None:
+    def ensure_roles(self, timeout: float = 60.0) -> None:
+        """Als :meth:`_ensure_roles`, met een harde tijdsgrens (TimeoutError)."""
+        _binnen(self._ensure_roles, timeout)
+
+    def _ensure_roles(self) -> None:
         """Database, rollen (wachtwoord uit de passfile, als SCRAM-verificatie verstuurd),
         schema's met eigenaar en de leesrechten van §2.4. Idempotent, bij elke start."""
         import psycopg

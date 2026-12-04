@@ -16,6 +16,7 @@ Bestaande bestanden worden nooit overschreven (idempotent; herstart = zelfde sle
 
 from __future__ import annotations
 
+import contextlib
 import os
 import secrets
 import sys
@@ -90,12 +91,19 @@ def run(secrets_dir: Path, app_dirs: list[Path], data_dirs: list[Path]) -> list[
     from mediaguard.pg import cluster
 
     for role, (sub, name) in cluster.ROLLEN.items():
-        _ensure_dir(secrets_dir / sub, uid, gid, 0o700)
-        # libpq negeert een passfile met groeps- of wereldrechten: 0600
-        if _write_secret(secrets_dir / sub / name,
-                         cluster.passfile_line(role, secrets.token_hex(32)).strip(), uid, gid,
-                         0o600):
-            log.append(f"PostgreSQL-wachtwoord gegenereerd voor {role}")
+        try:
+            _ensure_dir(secrets_dir / sub, uid, gid, 0o700)
+            info = (secrets_dir / sub).stat()
+            if info.st_uid == uid and info.st_mode & 0o077:
+                with contextlib.suppress(OSError):  # map uit 1.3.x (0750); ACL mag weigeren
+                    os.chmod(secrets_dir / sub, 0o700)
+            # libpq negeert een passfile met groeps- of wereldrechten: 0600
+            if _write_secret(secrets_dir / sub / name,
+                             cluster.passfile_line(role, secrets.token_hex(32)).strip(), uid,
+                             gid, 0o600):
+                log.append(f"PostgreSQL-wachtwoord gegenereerd voor {role}")
+        except OSError as exc:  # de forksleutels hieronder mogen hier nooit op wachten
+            log.append(f"PostgreSQL-wachtwoord voor {role} niet aangemaakt: {exc}")
     for inst in INSTANCES:
         d = secrets_dir / inst
         _ensure_dir(d, uid, gid)

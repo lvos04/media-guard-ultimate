@@ -161,7 +161,8 @@ def test_hangende_postgres_herstart_met_sigint(tmp_path):
     assert proc.returncode == -signal.SIGINT
 
 
-def test_kern_wacht_op_database_zolang_postgres_ongezond_is(tmp_path):
+def test_kern_wacht_op_database_zolang_postgres_ongezond_is(tmp_path, monkeypatch):
+    monkeypatch.setattr(aio, "core_uses_pg", lambda: True)  # vanaf S5
     gezond = [False]
     env = {"PATH": os.environ["PATH"]}
     slaap = [sys.executable, "-c", "import time; time.sleep(60)"]
@@ -333,6 +334,16 @@ def test_verweesd_postmaster_pid_van_een_ander_proces_wordt_opgeruimd(cl, nep_in
 
 
 # -- integratie met echte PostgreSQL 18-binaries ----------------------------------------------
+def _psycopg():
+    try:
+        import psycopg
+    except ImportError:
+        if os.environ.get("MG_PG_VERPLICHT") == "1":
+            pytest.fail("PostgreSQL verplicht (MG_PG_VERPLICHT=1): psycopg ontbreekt")
+        pytest.skip("psycopg ontbreekt")
+    return psycopg
+
+
 def _bin() -> Path:
     for candidate in (os.environ.get("MG_PG_BIN"), "/usr/lib/postgresql/18/bin"):
         if candidate and (Path(candidate) / "initdb").is_file():
@@ -364,7 +375,7 @@ def _query(cluster: pgc.Cluster, role: str, sql: str, *params):
 
 
 def test_start_select1_rollen_en_nette_stop(echt):
-    pytest.importorskip("psycopg", exc_type=ImportError)
+    _psycopg()
     import psycopg
 
     spec = _spec(echt)
@@ -418,7 +429,7 @@ Cluster(Path(sys.argv[1]), bin=Path(sys.argv[2]), socket_dir=Path(sys.argv[3])).
 
 
 def test_harde_kill_tijdens_initdb_en_daarna_start_het_cluster(echt):
-    pytest.importorskip("psycopg", exc_type=ImportError)
+    _psycopg()
     proc = subprocess.Popen([sys.executable, "-c", INITDB_KILL, str(echt.config), str(echt.bin),
                              str(echt.socket_dir)], start_new_session=True)
     deadline = time.monotonic() + 30
@@ -441,7 +452,7 @@ def test_harde_kill_tijdens_initdb_en_daarna_start_het_cluster(echt):
 
 
 def test_harde_kill_van_de_postmaster_verliest_geen_bevestigde_commit(echt):
-    pytest.importorskip("psycopg", exc_type=ImportError)
+    _psycopg()
     spec = _spec(echt)
     sup = aio.Supervisor([spec], None, None, stop_budget=20)
     sup.start(spec)
@@ -465,7 +476,7 @@ def test_harde_kill_van_de_postmaster_verliest_geen_bevestigde_commit(echt):
 
 
 def test_bevroren_postgres_is_binnen_de_probetijd_ongezond(echt):
-    pytest.importorskip("psycopg", exc_type=ImportError)
+    _psycopg()
     spec = _spec(echt)
     sup = aio.Supervisor([spec], None, None, stop_budget=20)
     sup.start(spec)
@@ -481,3 +492,263 @@ def test_bevroren_postgres_is_binnen_de_probetijd_ongezond(echt):
     finally:
         os.killpg(spec.proc.pid, signal.SIGCONT)
         sup.stop()
+
+
+# -- ronde 2: nagemaakte server op het socketpad (require_auth, harde tijdsgrens) -------------
+def _msg(kind: bytes, body: bytes) -> bytes:
+    import struct
+
+    return kind + struct.pack("!I", len(body) + 4) + body
+
+
+def _nepserver(sock_dir: Path, gedrag: str) -> list[bytes]:
+    """Eén verbinding: vraagt een wachtwoord in leesbare tekst ('cleartext'), meldt meteen
+    'aangemeld' zonder wachtwoord ('ok'), of meldt 'aangemeld' en zwijgt daarna ('zwijg').
+    Geeft alles terug wat de client na het startpakket stuurde."""
+    import socket
+    import struct
+
+    sock_dir.mkdir(parents=True, exist_ok=True)
+    srv = socket.socket(socket.AF_UNIX)
+    srv.bind(str(sock_dir / ".s.PGSQL.5432"))
+    srv.listen(4)
+    ontvangen: list[bytes] = []
+
+    def serve() -> None:
+        conn, _ = srv.accept()
+        n = struct.unpack("!I", conn.recv(4))[0]
+        conn.recv(n - 4)  # startpakket
+        data = b""
+        try:
+            if gedrag == "cleartext":
+                conn.sendall(_msg(b"R", struct.pack("!I", 3)))
+            else:
+                conn.sendall(_msg(b"R", struct.pack("!I", 0)))
+                for key, value in ((b"server_version", b"18.0"), (b"client_encoding", b"UTF8"),
+                                   (b"standard_conforming_strings", b"on"),
+                                   (b"integer_datetimes", b"on"), (b"DateStyle", b"ISO, MDY")):
+                    conn.sendall(_msg(b"S", key + b"\0" + value + b"\0"))
+                conn.sendall(_msg(b"K", struct.pack("!II", 1, 2)) + _msg(b"Z", b"I"))
+            conn.settimeout(3)
+            while chunk := conn.recv(4096):
+                data += chunk
+                if gedrag == "zwijg" and b"SELECT" in data:
+                    time.sleep(30)  # bevroren backend: nooit een antwoord
+        except OSError:
+            pass
+        ontvangen.append(data)
+
+    threading.Thread(target=serve, daemon=True).start()
+    return ontvangen
+
+
+@pytest.mark.parametrize("gedrag", ["cleartext", "ok"])
+def test_nagemaakte_server_krijgt_geen_wachtwoord_en_geen_verbinding(tmp_path, gedrag):
+    psycopg = _psycopg()
+    sock = Path(tempfile.mkdtemp(prefix="mgnep-"))
+    try:
+        cluster = pgc.Cluster(tmp_path / "config", socket_dir=sock)
+        cluster.secret("mg_admin").parent.mkdir(parents=True)
+        cluster.secret("mg_admin").write_text(pgc.passfile_line("mg_admin", "geheimABC123"))
+        os.chmod(cluster.secret("mg_admin"), 0o600)
+        assert "require_auth='scram-sha-256'" in cluster.dsn("mg_hookguard")
+        ontvangen = _nepserver(sock, gedrag)
+        with pytest.raises(psycopg.OperationalError, match="authentication"):
+            psycopg.connect(cluster.dsn("mg_admin", "postgres")).close()
+        deadline = time.monotonic() + 5
+        while not ontvangen and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert ontvangen and b"geheimABC123" not in ontvangen[0]
+        assert not ontvangen[0].startswith(b"p")  # geen PasswordMessage, ook geen SCRAM
+        assert b"SELECT" not in ontvangen[0]
+    finally:
+        subprocess.run(["rm", "-rf", str(sock)], check=False)
+
+
+def test_zwijgende_backend_houdt_ping_en_rollen_binnen_de_tijdsgrens(tmp_path, monkeypatch):
+    _psycopg()
+    sock = Path(tempfile.mkdtemp(prefix="mgnep-"))
+    # zonder require_auth komt de client voorbij de aanmelding: zo is het wachten op het
+    # antwoord van een bevroren backend te testen
+    echte_dsn = pgc.Cluster.dsn
+    monkeypatch.setattr(pgc.Cluster, "dsn", lambda self, *a, **k: echte_dsn(self, *a, **k)
+                        .replace("require_auth='scram-sha-256' ", ""))
+    try:
+        cluster = pgc.Cluster(tmp_path / "config", socket_dir=sock)
+        cluster.secret("mg_admin").parent.mkdir(parents=True)
+        cluster.secret("mg_admin").write_text(pgc.passfile_line("mg_admin", "x1"))
+        os.chmod(cluster.secret("mg_admin"), 0o600)
+        _nepserver(sock, "zwijg")
+        begin = time.monotonic()
+        assert cluster.ping(1.0) is False
+        assert time.monotonic() - begin < 3
+        # de eerste ping hangt nog: geen tweede draad, meteen 'ongezond'
+        begin = time.monotonic()
+        assert cluster.ping(1.0) is False and time.monotonic() - begin < 0.5
+        monkeypatch.setattr(pgc.Cluster, "_ensure_roles", lambda self: time.sleep(30))
+        begin = time.monotonic()
+        with pytest.raises(TimeoutError):
+            cluster.ensure_roles(timeout=1.0)
+        assert time.monotonic() - begin < 3
+    finally:
+        subprocess.run(["rm", "-rf", str(sock)], check=False)
+
+
+# -- ronde 2: tot S5 houdt PostgreSQL de kern nooit tegen ---------------------------------------
+def _nep_bin(tmp_path: Path, initdb_code: int) -> Path:
+    bin_dir = tmp_path / "nepbin"
+    bin_dir.mkdir()
+    (bin_dir / "initdb").write_text(f"#!/bin/sh\necho proeffout >&2\nexit {initdb_code}\n")
+    (bin_dir / "postgres").write_text("#!/bin/sh\nexec sleep 60\n")
+    for name in ("initdb", "postgres"):
+        os.chmod(bin_dir / name, 0o755)
+    return bin_dir
+
+
+@pytest.fixture
+def zonder_landlock(monkeypatch):
+    """De proefbinaries en -paden liggen onder dezelfde tijdelijke map als de privéappdata;
+    Landlock zou ze weigeren. De regel 'postgres' zelf staat in test_aio_access.py."""
+    echt_build = aio.build_specs
+
+    def build(env):
+        specs = echt_build(env)
+        for spec in specs:
+            if spec.name == "postgres":
+                spec.restricted_roots = None
+        return specs
+
+    monkeypatch.setattr(aio, "build_specs", build)
+
+
+def _start_env(tmp_path: Path, bin_dir: Path, sock: Path) -> dict[str, str]:
+    return {**_env(tmp_path), "MG_PG_BIN": str(bin_dir), "MG_PG_SOCKET_DIR": str(sock)}
+
+
+def _kern_spec() -> aio.Spec:
+    return aio.Spec("core", [sys.executable, "-c", "import time; time.sleep(60)"],
+                    {"PATH": os.environ["PATH"]}, health="http://127.0.0.1:9/health", grace=0,
+                    stop_rank=9)
+
+
+@pytest.mark.parametrize("fout", ["rechten", "initdb"])
+def test_kern_start_en_is_gezond_terwijl_postgres_faalt(cl, tmp_path, fout, zonder_landlock):
+    env = _start_env(tmp_path, _nep_bin(tmp_path, 1), cl.socket_dir)
+    if fout == "rechten":
+        cl.secret("mg_encode").unlink()
+    early = aio.Supervisor([], None, None)
+    begin = time.monotonic()
+    pg = aio.start_postgres(env, early)
+    assert time.monotonic() - begin < 5  # geen wachtlus vóór de kern
+    assert pg is not None and pg.proc is None and pg.next_start > time.monotonic() + 20
+    assert pg.start_error.startswith("wacht op rechtenherstel: " if fout == "rechten"
+                                     else "initdb mislukt")
+    pogingen = []
+    eerst = pg.before_start
+
+    def tel():
+        pogingen.append(time.monotonic())
+        return eerst()
+
+    pg.before_start = tel
+    core = _kern_spec()
+    sup = aio.Supervisor([pg, core], None, None, shutdown=threading.Event())
+    lus = threading.Thread(target=sup.run, daemon=True)
+    lus.start()
+    try:
+        deadline = time.monotonic() + 5
+        while core.proc is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert core.proc is not None and core.proc.poll() is None
+        assert pogingen == []  # run() start postgres niet opnieuw vóór de kern
+        assert sup.snapshot()["healthy"]  # PostgreSQL telt tot S5 niet mee
+        pg.next_start = time.monotonic()  # de 30 s zijn om: de bewaker probeert het opnieuw
+        while pg.next_start < time.monotonic() + 20 and time.monotonic() < deadline + 5:
+            time.sleep(0.05)
+        assert len(pogingen) == 1 and pg.proc is None and pg.next_start > time.monotonic() + 20
+    finally:
+        sup.shutdown.set()
+        lus.join(15)
+
+
+def test_stop_tijdens_het_wachten_op_postgres(cl, tmp_path, zonder_landlock):
+    env = _start_env(tmp_path, _nep_bin(tmp_path, 0), cl.socket_dir)
+    # initdb 'lukt' (nep): zonder PG_VERSION maakt prepare het cluster, de nep-postgres
+    # antwoordt nooit
+    cl.base.mkdir(parents=True, mode=0o700)
+    cl.data.mkdir(mode=0o700)
+    (cl.data / "PG_VERSION").write_text("18\n")
+    early = aio.Supervisor([], None, None, stop_budget=5)
+    threading.Timer(1.0, early.shutdown.set).start()
+    begin = time.monotonic()
+    pg = aio.start_postgres(env, early)
+    assert time.monotonic() - begin < 5 and pg is not None and pg.proc is not None
+    early.stop()
+    assert pg.proc.poll() is not None
+
+
+def test_ongezonde_postgres_zet_vastloperdetectie_en_gezondheid_niet_uit(tmp_path, monkeypatch):
+    env = {"PATH": os.environ["PATH"]}
+    pg = aio.Spec("postgres", [sys.executable, "-c", "import time; time.sleep(60)"], env,
+                  check=lambda _t: False, grace=0, max_fails=6)
+    core = _kern_spec()
+    sup = aio.Supervisor([pg, core], None, None, max_fails=1)
+    for spec in sup.specs:
+        sup.start(spec)
+    try:
+        assert sup.snapshot()["healthy"]
+        # een hangende kern wordt herstart, ook al is PostgreSQL ongezond (kern op SQLite)
+        assert sup.check_health() == ["core"] and not core.waiting_db
+        monkeypatch.setattr(aio, "core_uses_pg", lambda: True)  # vanaf S5 telt PG wel mee
+        sup.start(core)
+        assert not sup.snapshot()["healthy"]
+    finally:
+        sup.stop(budget=2)
+
+
+def test_core_uses_pg_volgt_de_database_van_de_kern(monkeypatch):
+    from mediaguard import db
+
+    assert aio.core_uses_pg() is False
+    monkeypatch.setattr(db, "Database", db.PgDatabase)
+    assert aio.core_uses_pg() is True
+
+
+def test_overdracht_van_de_vroege_postgres_aan_de_bewaker(echt, tmp_path, zonder_landlock):
+    _psycopg()
+    env = {**_env(tmp_path), "MG_PG_BIN": str(echt.bin), "MG_PG_SOCKET_DIR": str(echt.socket_dir)}
+    early = aio.Supervisor([], None, None, stop_budget=20)
+    pg = aio.start_postgres(env, early)
+    try:
+        assert pg is not None and pg.proc is not None, pg and pg.start_error
+        assert _query(echt, "mg_hookguard", "SELECT 1") == [(1,)]  # rollen gezet
+        specs = aio.specs_with_postgres(env, pg)
+        assert specs[0] is pg and sum(s.name == "postgres" for s in specs) == 1
+        assert all(s.name != "postgres" for s in aio.specs_with_postgres(env, None))
+        pid = pg.proc.pid
+        sup = aio.Supervisor([pg], None, None, shutdown=threading.Event(), stop_budget=20)
+        lus = threading.Thread(target=sup.run, daemon=True)
+        lus.start()
+        time.sleep(1.5)
+        assert pg.proc is not None and pg.proc.pid == pid  # geen tweede exemplaar
+        sup.shutdown.set()
+        lus.join(30)
+        assert pg.proc is None or pg.proc.poll() is not None
+    finally:
+        early.stop()
+
+
+def test_bootstrap_verscherpt_oude_geheimenmap_en_slaat_forksleutels_nooit_over(
+        tmp_path, monkeypatch):
+    monkeypatch.setenv("MG_UID", str(os.getuid()))
+    monkeypatch.setenv("MG_GID", str(os.getgid()))
+    secrets = tmp_path / "secrets"
+    (secrets / "hookguard").mkdir(parents=True, mode=0o750)  # map uit 1.3.x
+    os.chmod(secrets / "hookguard", 0o750)
+    (secrets / "encode").write_text("geen map")  # passfile kan hier niet komen
+    log = bootstrap.run(secrets, [], [])
+    assert stat.S_IMODE((secrets / "hookguard").stat().st_mode) == 0o700
+    assert any("PostgreSQL-wachtwoord voor mg_encode niet aangemaakt" in r for r in log)
+    for inst in bootstrap.INSTANCES:
+        assert (secrets / inst / "apikey").read_text().strip()
+        assert (secrets / inst / "hookkey").read_text().strip()

@@ -45,7 +45,8 @@ ENCODER_PORT = 38000
 HOOKGUARD_PORT = 38102
 # PostgreSQL draait ook in herstelmodus (ontwerp MG-140 §2.3)
 RECOVERY_SERVICES = frozenset({"postgres", "core", "web", "hookguard"})
-# Diensten waarvan een gemiste levenscontrole niet telt zolang PostgreSQL ongezond is (§2.3)
+# Diensten waarvan een gemiste levenscontrole niet telt zolang PostgreSQL ongezond is (§2.3);
+# alleen als de kern op PostgreSQL draait (core_uses_pg, vanaf S5)
 DB_DEPENDENT = frozenset({"core", "recovery", "encode"})
 # Marge tussen de time-out van de fork en die van de hookwacht: genoeg voor het tijdbudget van
 # de PostgreSQL-controle (hookguard.PG_BUDGET_S = 0,3 s) plus reserve, en voor de drie
@@ -415,12 +416,18 @@ def hookguard_timeout_ms(hook_timeout: int) -> int:
 def hookguard_reads_pg(hook_timeout: int) -> bool:
     """De hookwacht leest de noodstop pas uit PostgreSQL als de kern daar schrijft (vanaf S5)
     en als de PG-controle binnen de marge tot de fork-time-out past."""
-    from mediaguard import db
     from mediaguard.hookguard import PG_BUDGET_S
 
     margin = hook_timeout - hookguard_timeout_ms(hook_timeout)
-    return (db.Database is getattr(db, "PgDatabase", None)
-            and margin >= PG_BUDGET_S * 1000 + HOOK_PG_RESERVE_MS)
+    return core_uses_pg() and margin >= PG_BUDGET_S * 1000 + HOOK_PG_RESERVE_MS
+
+
+def core_uses_pg() -> bool:
+    """Draait de kern op PostgreSQL (vanaf S5)? Tot dan houdt PostgreSQL niets tegen: geen
+    wachten op de database, geen invloed op de gezondheid van de container."""
+    from mediaguard import db
+
+    return db.Database is getattr(db, "PgDatabase", None)
 
 
 def prepare(env: dict[str, str]) -> list[str]:
@@ -889,7 +896,7 @@ class Supervisor:
         restarted: list[str] = []
         for spec in self.specs:
             proc = spec.proc
-            if spec.name in DB_DEPENDENT and not self._db_healthy():
+            if spec.name in DB_DEPENDENT and core_uses_pg() and not self._db_healthy():
                 if not spec.waiting_db:
                     self.log(f"{spec.name}: wacht op database (PostgreSQL is niet gezond); "
                              "een gemiste levenscontrole telt niet als vastloper")
@@ -1043,7 +1050,7 @@ class Supervisor:
                 if spec.restart_times else None,
                 "loop_nl": spec.loop_nl if restarts_24h(spec) >= LOOP_THRESHOLD else "",
                 "migrating": spec.migrating}
-        essential = ("postgres", "core", "web")
+        essential = ("postgres", "core", "web") if core_uses_pg() else ("core", "web")
         healthy = not self.schema_recovery and all(
             services[n]["state"] in ("running", "migrating", "starting")
             for n in essential if n in services
@@ -1110,8 +1117,8 @@ class Supervisor:
                 self.log(f"nog niet alles van Sonarr/Radarr is op; {spec.name} start toch")
             if self.shutdown.is_set():
                 break
-            if spec.proc is not None and spec.proc.poll() is None:
-                continue  # al vooraf gestart (PostgreSQL, vóór de kern)
+            if spec.started_at or spec.next_start:
+                continue  # al vooraf gestart of ingepland (PostgreSQL): de lus hieronder
             self.start(spec)
             if spec.check is not None and spec.ready_wait and spec.proc is not None:
                 if not self.wait_check(spec, spec.ready_wait):
@@ -1431,10 +1438,12 @@ def _run_services(env: dict[str, str], config: Path, stop: threading.Event,
         if fallback is not None:
             fallback.body = problem_page([problem])
 
-    early = Supervisor([], None, None, shutdown=stop, stop_budget=stop_budget(env))
+    early = Supervisor([], None, None, shutdown=stop, stop_budget=stop_budget(env),
+                       log_path=None if env.get(schema.AIO_RECOVERY_ENV)
+                       else config / "logs" / "supervisor.log")
     try:
-        pg = start_postgres(env, early, show)
-        if pg is None and stop.is_set():
+        pg = start_postgres(env, early)
+        if stop.is_set():
             if fallback is not None:
                 fallback.close()
             return 0
@@ -1446,43 +1455,55 @@ def _run_services(env: dict[str, str], config: Path, stop: threading.Event,
     return code
 
 
-def start_postgres(env: dict[str, str], early: Supervisor, show) -> Spec | None:
+def start_postgres(env: dict[str, str], early: Supervisor) -> Spec | None:
     """Start PostgreSQL vóór de kern (ontwerp MG-140 §2.3) en zet rollen en rechten gelijk.
-    Bij een fout: probleempagina en elke 30 s opnieuw. ``None``: geen PostgreSQL in dit image
-    of gestopt tijdens het wachten."""
+    ``None``: geen PostgreSQL in dit image. Anders de dienst, ook als de start mislukte.
+
+    shortcut: de kern draait tot S5 op SQLite, dus een PostgreSQL-fout (rechten, passfile,
+    initdb, start, rollen) wordt gemeld en de kern start toch; de bewaker probeert PostgreSQL
+    als gewone dienst opnieuw. Vanaf S5 is elke PostgreSQL-fout een harde fout (wacht met
+    probleempagina), net als ontbrekende binaries."""
     from mediaguard.pg.cluster import Cluster
 
     cluster = Cluster.from_env(env)
     if not cluster.available():
-        # shortcut: de kern draait tot S5 op SQLite, en het upgradebewijs start de kern van
-        # deze commit op de vorige runtime zonder PostgreSQL; vanaf S5 is dit een harde fout.
+        # shortcut: het upgradebewijs start de kern van deze commit op de vorige runtime zonder
+        # PostgreSQL; vanaf S5 is dit een harde fout.
         print(f"[mediaguard] PostgreSQL ontbreekt in dit image ({cluster.bin}); niet gestart",
               flush=True)
         return None
     pg = next(spec for spec in build_specs(env) if spec.name == "postgres")
     early.specs = [pg]
-    while not early.shutdown.is_set():
-        early.start(pg)
-        problem = pg.start_error
-        if pg.proc is not None:
-            if early.wait_check(pg, pg.ready_wait):
-                try:
-                    cluster.ensure_roles()
-                    return pg
-                except Exception as exc:  # noqa: BLE001 - probleempagina, opnieuw proberen
-                    problem = f"rollen en rechten in PostgreSQL zetten mislukte: {exc}"
-            elif not early.shutdown.is_set():
-                last = (list(pg.recent) or ["geen uitvoer"])[-1].strip()[:300]
-                problem = f"PostgreSQL start niet (laatste melding: {last})"
-            Supervisor._terminate(pg.proc, grace=10.0, sig=pg.stop_signal)
-            pg.proc = None
+    early.start(pg)
+    problem = pg.start_error
+    if pg.proc is not None:
+        if early.wait_check(pg, pg.ready_wait):
+            try:
+                cluster.ensure_roles()
+                return pg
+            except Exception as exc:  # noqa: BLE001 - melden; PostgreSQL zelf is gezond
+                # shortcut: rollen alleen bij de start van de AIO; vanaf S5 na elke herstart
+                early.log(f"LET OP: rollen en rechten in PostgreSQL zetten mislukte: {exc}; "
+                          "nieuwe poging bij de volgende start")
+                return pg
         if early.shutdown.is_set():
-            break
-        show(problem)
-        print(f"[mediaguard] LET OP: {problem}; nieuwe poging over 30s", flush=True)
-        if early.shutdown.wait(30):
-            break
-    return None
+            return pg
+        last = (list(pg.recent) or ["geen uitvoer"])[-1].strip()[:300]
+        problem = f"PostgreSQL start niet (laatste melding: {last})"
+        if pg.proc.poll() is None:
+            Supervisor._terminate(pg.proc, grace=10.0, sig=pg.stop_signal)
+        pg.proc = None
+        pg.next_start = time.monotonic() + 30
+    early.log(f"LET OP: {problem}; de kern start toch (gebruikt PostgreSQL nog niet), "
+              "nieuwe poging over 30s")
+    return pg
+
+
+def specs_with_postgres(env: dict[str, str], pg: Spec | None) -> list[Spec]:
+    """De diensten, met de vooraf gestarte PostgreSQL-dienst zelf (geen tweede exemplaar), of
+    zonder postgres als het image geen PostgreSQL heeft."""
+    return [pg if spec.name == "postgres" else spec for spec in build_specs(env)
+            if spec.name != "postgres" or pg is not None]
 
 
 def _run_after_postgres(env: dict[str, str], config: Path, stop: threading.Event,
@@ -1512,9 +1533,7 @@ def _run_after_postgres(env: dict[str, str], config: Path, stop: threading.Event
     if not recovering:
         with contextlib.suppress(OSError):
             logs_dir.mkdir(parents=True, exist_ok=True, mode=0o750)  # niet voor de web-gebruiker
-    # PostgreSQL draait al (vooraf gestart): dezelfde dienst overnemen, of weglaten zonder image
-    specs = [pg if spec.name == "postgres" else spec for spec in build_specs(env)
-             if spec.name != "postgres" or pg is not None]
+    specs = specs_with_postgres(env, pg)
     sup = Supervisor(
         specs, None, None,
         state_path=None if recovering else config / "core" / "supervisor.json",
