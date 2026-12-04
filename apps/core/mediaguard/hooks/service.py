@@ -285,10 +285,12 @@ def released_before_airing(ctx: AppContext, instance_id: str, episodes: list[dic
 
     Bv. een oude 'Black Clover S02E06' (2018, nu S01E57) voor het nieuwe tweede seizoen
     (2026) na de samenvoeging bij TVDB. Alleen een oordeel als (1) de release meer dan
-    ``margin`` ouder is dan de uitzending van élke gevraagde aflevering én (2) de serie een
-    andere aflevering heeft met hetzelfde nummer uit de releasenaam die vóór de publicatie al
-    was uitgezonden. Specials (seizoen 0), onbekende leeftijd of datum: geen oordeel (een
-    foute TVDB-datum mag een goede release niet blijvend weigeren)."""
+    ``margin`` ouder is dan de uitzending van élke gevraagde aflevering én (2) de hernummering
+    aantoonbaar is: een eerder seizoen liep na de publicatie nog (het doelseizoen bestond dus
+    nog niet), of scene-/absolute nummering legt het nummer bij een andere aflevering die
+    toen al was uitgezonden. Een gelijk afleveringsnummer in een ander seizoen telt niet.
+    Specials (seizoen 0), onbekende leeftijd of datum: geen oordeel (een foute TVDB-datum
+    mag een goede release niet blijvend weigeren)."""
     ids = [int(e["id"]) for e in episodes or [] if str(e.get("id") or "").isdigit()]
     if published is None or not ids or any(
             str(e.get("season_number")) == "0" for e in episodes or []):
@@ -309,6 +311,7 @@ def released_before_airing(ctx: AppContext, instance_id: str, episodes: list[dic
     if not numbers and not absolutes:
         return None
     series = sorted({int(r["series_provider_id"]) for r in rows})
+    season = min(int(r["season_number"]) for r in rows)
     others = ctx.db.fetch_all(
         "SELECT season_number, episode_number, absolute_episode_number, scene_season_number, "
         "scene_episode_number, air_date_utc FROM lib_episodes WHERE instance_id=? AND "
@@ -317,19 +320,23 @@ def released_before_airing(ctx: AppContext, instance_id: str, episodes: list[dic
         "ORDER BY air_date_utc", (instance_id, *series, *ids))
     for o in others:
         air = _utc(o["air_date_utc"])
-        if air is None or air > published + margin:
+        if air is None:
             continue
-        same = (o["episode_number"] in numbers or o["absolute_episode_number"] in absolutes
+        label = f"S{int(o['season_number']):02d}E{int(o['episode_number']):02d}"
+        if int(o["season_number"]) < season and air > published + margin:
+            why = f"{label} uit een eerder seizoen kwam pas op {air:%Y-%m-%d}"
+        elif air <= published + margin and (
+                o["absolute_episode_number"] in absolutes
                 or (o["scene_episode_number"] in numbers
-                    and o["scene_season_number"] == parsed.season))
-        if same:
-            target = ", ".join(f"S{int(r['season_number']):02d}E{int(r['episode_number']):02d}"
-                               for r in rows)
-            return (f"Release is van {published:%Y-%m-%d}, {target} wordt pas op "
-                    f"{first_air:%Y-%m-%d} uitgezonden en is dus ouder dan de uitzending; "
-                    f"S{int(o['season_number']):02d}E{int(o['episode_number']):02d} met "
-                    f"hetzelfde nummer was er al op {air:%Y-%m-%d}: andere aflevering "
-                    "(oudere nummering). Sonarr zoekt een andere release.")
+                    and o["scene_season_number"] == parsed.season)):
+            why = f"{label} met hetzelfde nummer was er al op {air:%Y-%m-%d}"
+        else:
+            continue
+        target = ", ".join(f"S{int(r['season_number']):02d}E{int(r['episode_number']):02d}"
+                           for r in rows)
+        return (f"Release is van {published:%Y-%m-%d}, {target} wordt pas op "
+                f"{first_air:%Y-%m-%d} uitgezonden en is dus ouder dan de uitzending; "
+                f"{why}: andere aflevering (oudere nummering). Sonarr zoekt een andere release.")
     return None
 
 
@@ -490,7 +497,8 @@ def _pre_import(ctx: AppContext, instance_id: str, body: dict[str, Any]) -> dict
         episodes = body.get("episodes") or []
         too_old = released_before_airing(
             ctx, instance_id, episodes, _grab_published(ctx, instance_id, title), str(title or ""),
-            _margin(ctx, chain))
+            _margin(ctx, chain)) if ctx.config.value("hooks.pregrab_identity_check", chain) \
+            else None
         if too_old:  # al gegrabd (vóór deze controle, of pre-grab niet bereikt)
             return done("reject", "IDENTITY_MISMATCH", too_old)
         result = identity.evaluate(

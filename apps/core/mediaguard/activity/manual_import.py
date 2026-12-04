@@ -94,9 +94,14 @@ def _fits_number(ids: list[int], number: int | None,
 
 
 def _explained(ids: list[int], number: int | None, stem: str,
-               by_id: dict[int, dict[str, Any]]) -> bool:
+               by_id: dict[int, dict[str, Any]], published: Any = None,
+               margin: Any = None) -> bool:
     """Verklaart Sonarr's scene-mapping (XEM) of een seizoensmarkering in de naam ('S2 - 06',
-    'Season 2 - 06') waarom het nummer bij deze aflevering hoort? Dan is er geen twijfel."""
+    'Season 2 - 06') waarom het nummer bij deze aflevering hoort? Dan is er geen twijfel.
+    Een seizoensmarkering telt alleen als de release aantoonbaar niet ouder is dan de
+    uitzending (oude releases dragen de oude seizoensindeling, bv. 'S2' = nu S01E57)."""
+    from mediaguard.hooks.service import _utc
+
     eps = [by_id.get(i) for i in ids]
     if number is None or not eps or any(e is None for e in eps):
         return False
@@ -104,9 +109,22 @@ def _explained(ids: list[int], number: int | None, stem: str,
         return True
     m = _SEASON_MARK.search(stem)
     season = int(m.group(1) or m.group(2)) if m else None
-    return season is not None and all(
+    airs = [_utc(e.get("airDateUtc")) for e in eps if e is not None]
+    fresh = (published is not None and margin is not None and all(airs)
+             and published >= min(a for a in airs if a) - margin)
+    return fresh and season is not None and all(
         e.get("seasonNumber") == season and e.get("episodeNumber") == number
         for e in eps if e is not None)
+
+
+def _published(ctx: AppContext, instance_id: str, download_id: str) -> Any:
+    """Publicatiemoment dat pre-grab voor deze download vastlegde (None = onbekend)."""
+    from mediaguard.hooks.service import _grab_published
+
+    row = ctx.db.fetch_one(
+        "SELECT release_title FROM release_provenance WHERE instance_id=? AND download_id=? "
+        "AND event_type='Grab' ORDER BY id DESC LIMIT 1", (instance_id, download_id))
+    return _grab_published(ctx, instance_id, row["release_title"]) if row else None
 
 
 def _ep_label(ep: dict[str, Any] | None, eid: int) -> str:
@@ -138,16 +156,20 @@ def _file_payload(item: dict[str, Any], download_id: str) -> dict[str, Any]:
 
 
 async def _sonarr_files(ctx: AppContext, client: Any, videos: list[dict[str, Any]],
-                        download_id: str, series_id: Any, allowed: set[int]
-                        ) -> tuple[list[dict[str, Any]], list[str]]:
+                        download_id: str, series_id: Any, allowed: set[int],
+                        instance_id: str) -> tuple[list[dict[str, Any]], list[str]]:
     """Per videobestand de afleveringen bepalen. (te importeren, overgeslagen-redenen)."""
     from mediaguard.delivery import ai
+    from mediaguard.hooks.service import _margin
+    from mediaguard.policy.profiles import build_chain
 
     sid = series_id or next(((v.get("series") or {}).get("id") for v in videos
                              if (v.get("series") or {}).get("id")), None)
     if not sid:
         return [], ["serie onbekend"]
     sid = int(sid)
+    published = _published(ctx, instance_id, download_id)
+    margin = _margin(ctx, build_chain(instance_id=instance_id, series_id=sid))
     eps_cache: list[dict[str, Any]] | None = None
     files: list[dict[str, Any]] = []
     skipped: list[str] = []
@@ -179,7 +201,7 @@ async def _sonarr_files(ctx: AppContext, client: Any, videos: list[dict[str, Any
         # het nummer in de naam sluit een kandidaat uit vóór de grab-filter, anders verdwijnt
         # de tegenspraak ('Black Clover - 57' gegrabd als S02E06 = #176)
         viable = [c for c in cands if fit[tuple(c)] is not False]
-        sure = [c for c in viable if _explained(c, absn, stem, by_id)]
+        sure = [c for c in viable if _explained(c, absn, stem, by_id, published, margin)]
         if len(viable) > 1 and len(sure) == 1:
             viable = sure
         # twijfel: meer kandidaten passen, of Sonarr's parse viel af en een andere bleef over
@@ -375,7 +397,7 @@ async def try_import(ctx: AppContext, instance_id: str, download_id: str, *,
         else:
             allowed = {int(e) for e in episode_ids or []}
             files, skipped = await _sonarr_files(ctx, client, videos, download_id, series_id,
-                                                 allowed)
+                                                 allowed, instance_id)
             if not files:
                 return {"imported": False, "count": 0,
                         "reason_nl": "; ".join(skipped)[:400] or "niets te importeren",

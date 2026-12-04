@@ -174,18 +174,62 @@ async def test_black_clover_absolute_number_of_other_season_not_imported(ctx, mo
     assert calls == []  # deterministisch duidelijk: geen AI
 
 
+def _grabbed(ctx, download_id, title, published):
+    """Grab + pre-grab-beslissing met vastgelegde publicatiedatum (zoals de hook dat doet)."""
+    import json
+
+    ctx.db.execute(
+        "INSERT INTO release_provenance(instance_id,event_type,download_id,release_title,"
+        "idempotency_key,received_at) VALUES ('sonarr-anime','Grab',?,?,?,?)",
+        (download_id, title, f"k-{download_id}", utcnow()))
+    ctx.db.execute(
+        "INSERT INTO hook_decisions(ts,instance_id,hook,release_title,decision,details_json) "
+        "VALUES (?,'sonarr-anime','pre_grab',?,'accept',?)",
+        (utcnow(), title, json.dumps({"published": published.isoformat(timespec="seconds")})))
+
+
+def _aired(eps, when):
+    stamp = when.isoformat(timespec="seconds").replace("+00:00", "Z")
+    return [{**e, "airDateUtc": stamp} if e["id"] == 2006 else e for e in eps]
+
+
 @pytest.mark.asyncio
 async def test_black_clover_season_relative_number_imported_without_ai(ctx, monkeypatch):
+    # 'S2 - 06' telt pas als zeker als de release aantoonbaar na de uitzending verscheen
+    from datetime import UTC, datetime, timedelta
+
     from mediaguard.ai import service as ai
 
     calls = _ai(monkeypatch, ai.CallOutcome(ok=True, data={"choice": "overslaan",
                                                            "confidence": 1, "reason_nl": "x"}))
-    fake = _bc("/dl/[Grp] Black Clover S2 - 06 (1080p).mkv")
+    now = datetime.now(UTC)
+    title = "[Grp] Black Clover S2 - 06 (1080p)"
+    _grabbed(ctx, "bc2", title, now - timedelta(days=1))
+    fake = Fake(_bc(f"/dl/{title}.mkv").items, _aired(BC_EPS, now - timedelta(days=2)))
     _patch(monkeypatch, fake)
     res = await mi.try_import(ctx, "sonarr-anime", "bc2", series_id=40, episode_ids=[2006],
                               actor="t")
     assert res["imported"] and fake.posts[0]["files"][0]["episodeIds"] == [2006]
     assert calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("published_days", [None, 8 * 365])
+async def test_season_mark_without_fresh_date_goes_to_ai(ctx, monkeypatch, published_days):
+    # oude fansubnaam 'S2 - 06' (2018-indeling: nu S01E57) zonder of met oude datum: twijfel,
+    # nooit deterministisch het nieuwe S02E06 (proef D van de review)
+    from datetime import UTC, datetime, timedelta
+
+    calls = _ai(monkeypatch, None)  # AI geeft geen antwoord → overslaan
+    now = datetime.now(UTC)
+    title = "[Grp] Black Clover S2 - 06 (1080p)"
+    if published_days is not None:
+        _grabbed(ctx, "d1", title, now - timedelta(days=published_days))
+    fake = Fake(_bc(f"/dl/{title}.mkv").items, _aired(BC_EPS, now - timedelta(days=2)))
+    _patch(monkeypatch, fake)
+    res = await mi.try_import(ctx, "sonarr-anime", "d1", series_id=40, episode_ids=[2006],
+                              actor="t")
+    assert len(calls) == 1 and not res["imported"] and fake.posts == []
 
 
 @pytest.mark.asyncio
