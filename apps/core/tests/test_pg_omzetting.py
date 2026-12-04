@@ -85,9 +85,11 @@ def _reset(cl: pgc.Cluster) -> None:
             conn.execute(f'DROP DATABASE "{naam}" WITH (FORCE)')
     cl.ensure_roles()
     config = cl.config
-    for sub in ("encode", "core/backups", "core/postgres/export-controle"):
+    for sub in ("encode", "core/backups", "core/postgres/export-controle", "core/postgres/export"):
         shutil.rmtree(config / sub, ignore_errors=True)
     for path in [*config.joinpath("core").glob("mediaguard.db*"),
+                 *config.joinpath("core").glob("pg-export-*.json"),
+                 config / "core" / "postgres" / "export-bezig.json",
                  *status.bestanden(config), config / "core" / status.KEUZE_BESTAND]:
         with contextlib.suppress(FileNotFoundError):
             path.unlink()
@@ -260,6 +262,9 @@ def test_outbox_reeks_volgt_sqlite_sequence_na_gewiste_hoogste_rij(omg):
 
 # -- live SQLite ongewijzigd over tien starts ----------------------------------------------------
 def test_live_sqlite_ongewijzigd_over_tien_starts(omg, monkeypatch):
+    """Tien starts van 1.4.0 na het token, met de echte voorbereiding: ``aio.prepare_start``
+    (met ``aio.prepare``: bootstrap en event_keys, niet nagebootst), daarna de toestandsmachine en
+    de schemacontrole van de kern. De live SQLite blijft bytegelijk (review S5 r2)."""
     cl, config, werk = omg
     maak_kern(config, "1.3.7")
     maak_av1(config)
@@ -268,16 +273,22 @@ def test_live_sqlite_ongewijzigd_over_tien_starts(omg, monkeypatch):
     env = {"MG_AIO_CONFIG": str(config), "MG_AIO_WORK": str(werk),
            "MG_AIO_DATA": str(werk / "data"), "MG_PG_BIN": str(cl.bin),
            "MG_PG_SOCKET_DIR": str(cl.socket_dir)}
-    monkeypatch.setattr(aio, "prepare", lambda _env: [])
+    for naam in ("MG_BOOTSTRAP_SECRETS", "MG_BOOTSTRAP_APPDATA", "MG_BOOTSTRAP_WORK",
+                 "MG_BOOTSTRAP_DATA"):
+        monkeypatch.delenv(naam, raising=False)
+    echt_prepare, voorbereid = aio.prepare, []
+    monkeypatch.setattr(aio, "prepare", lambda e: voorbereid.append(1) or echt_prepare(e))
     from mediaguard.db import Database
 
     for _ in range(10):
         start_env = dict(env)
-        assert aio.prepare_start(start_env, config, None) == []
+        meldingen = aio.prepare_start(start_env, config, None)
+        assert all("niet gekoppeld" in m for m in meldingen), meldingen  # geen echte mounts
         assert not start_env.get(schema.AIO_RECOVERY_ENV)
         assert status.beslis(config, cl).soort == "pg"
         db = Database(config / "core" / "mediaguard.db")
         assert db.check_schema() is True  # alleen-lezen, zonder de SQLite te openen
+    assert len(voorbereid) == 10  # de echte aio.prepare liep elke start
     assert bron_afdruk(config) == voor
     assert not (config / "core" / "mediaguard.db-shm").exists()
 
@@ -675,6 +686,38 @@ def test_tokenbestand_van_een_andere_database_geeft_probleem(omg):
     assert json.loads(hoofd.read_bytes()) == vreemd
 
 
+def test_vreemd_tokenbestand_keuze_herstellen_wordt_uitgevoerd(omg):
+    """Review S5 r2: de aangeboden keuze 'tokenbestanden-herstellen' werd nooit uitgevoerd."""
+    cl, config, werk = omg
+    maak_kern(config, "1.3.7")
+    zet_om(cl, config, werk)
+    hoofd, kopie = status.bestanden(config)
+    goed = kopie.read_bytes()
+    status.schrijf_bestand(hoofd, {**json.loads(goed), "database_id": status.nieuw_database_id()})
+    assert status.beslis(config, cl).soort == "probleem"
+    assert _kies(config, "tokenbestanden-herstellen") == 0
+    besluit = status.beslis(config, cl, status.lees_keuze(config))
+    assert besluit.soort == "pg" and "SQLite ongewijzigd" in besluit.log[0]
+    assert hoofd.read_bytes() == kopie.read_bytes() == goed
+    assert status.lees_keuze(config) is None
+
+
+def test_vreemd_tokenbestand_keuze_herstellen_met_gewijzigde_sqlite_geeft_conflict(omg):
+    cl, config, werk = omg
+    maak_kern(config, "1.3.7")
+    zet_om(cl, config, werk)
+    hoofd = status.bestanden(config)[0]
+    vreemd = {**json.loads(hoofd.read_bytes()), "database_id": status.nieuw_database_id()}
+    status.schrijf_bestand(hoofd, vreemd)
+    assert status.beslis(config, cl).soort == "probleem"
+    assert _kies(config, "tokenbestanden-herstellen") == 0
+    keuze = status.lees_keuze(config)
+    schrijf_state(config, "tussendoor", "1")
+    keuze["sqlite"] = status.sqlite_identiteit(config)  # dezelfde keuze, nu gewijzigde SQLite
+    assert status.beslis(config, cl, keuze).soort == "conflict"
+    assert json.loads(hoofd.read_bytes()) == vreemd  # niets herschreven
+
+
 def test_tokenbestanden_zonder_voltooide_database_geven_probleem(omg):
     cl, config, werk = omg
     maak_kern(config, "1.3.7")
@@ -1035,8 +1078,10 @@ def test_fase_mislukte_omzetting_toont_reden_en_wist_niets(omg, monkeypatch):
 # -- integratie: aio.omzetten echt (ronde 2) ----------------------------------------------------
 def test_aio_omzetten_echt_en_tien_starts_met_gelijke_bron(cluster, tmp_path, monkeypatch):
     """stop → omzettingsconfiguratie → subproces → normale configuratie, met een eigen echt
-    PostgreSQL 18 (niet het modulecluster); daarna 10 starts met de echte voorbereiding
-    (``prepare``, niet nagebootst) en telkens een gelijke afdruk van de live SQLite."""
+    PostgreSQL 18 (niet het modulecluster); daarna 10 herstarts van PostgreSQL (met de echte
+    ``Cluster.prepare``) en de toestandsmachine, telkens met een gelijke afdruk van de live
+    SQLite. De echte ``aio.prepare_start`` met ``aio.prepare`` en de schemacontrole staan in
+    ``test_live_sqlite_ongewijzigd_over_tien_starts``."""
     import threading
 
     echt_build = aio.build_specs

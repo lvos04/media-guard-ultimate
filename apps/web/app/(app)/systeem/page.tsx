@@ -4,7 +4,7 @@ import { OffsiteCard } from "@/components/notify/offsite-card";
 import { UpdateCard } from "@/components/mg/update-card";
 import { QuarantineOrphans } from "@/components/mg/quarantine-orphans";
 import { BackgroundTasks } from "@/components/mg/background-tasks";
-import { DatabaseBackup, Download, KeyRound, HardDrive, HeartPulse, ListChecks, Stethoscope } from "lucide-react";
+import { DatabaseBackup, Download, KeyRound, HardDrive, HeartPulse, ListChecks, Stethoscope, Undo2 } from "lucide-react";
 
 import { DangerDialog } from "@/components/mg/domain";
 import { Button, Card, PageHeader, StatusChip } from "@/components/mg/primitives";
@@ -83,6 +83,7 @@ export default function SystemPage() {
           </ResourceView>
         </Card>
         <BundleCard />
+        <PgExportCard />
         <UpdateCard />
         <OffsiteCard />
         <QuarantineOrphans />
@@ -200,6 +201,40 @@ function BundleCard() {
           </div>
         )}
       </ResourceView>
+    </Card>
+  );
+}
+
+
+interface PgExportStatus { beschikbaar: boolean; verzoek: boolean; uitkomst?: { status: string; melding?: string; op: string } | null }
+
+/** Terug naar 1.3.x (MG-140 §4.3): alleen het verzoek; de bewaker stopt de diensten, exporteert naar SQLite en start niet opnieuw. */
+function PgExportCard() {
+  const { t, dateTime } = useI18n();
+  const { can } = useSession();
+  const { run, pending } = useAction();
+  const st = useResource<PgExportStatus>("/backups/terug-naar-1-3", undefined, 15_000);
+  const [open, setOpen] = useState(false);
+  if (st.data && !st.data.beschikbaar) return null;
+  return (
+    <Card className="span-6" title={t("system.pgExport.title")} icon={Undo2} flush>
+      <ResourceView resource={st} endpoint="GET /api/v1/backups/terug-naar-1-3" compact>
+        {(s) => (
+          <div className="list">
+            <div className="list-row"><div className="list-main">
+              <div className="list-title">{s.verzoek ? t("system.pgExport.requested") : t("system.pgExport.ready")}</div>
+              <div className="list-sub">{t("system.pgExport.explain")}</div>
+              {s.uitkomst ? <div className="list-sub" role={s.uitkomst.status === "mislukt" ? "alert" : undefined}>{t("system.pgExport.last", { when: dateTime(s.uitkomst.op), status: s.uitkomst.status })}{s.uitkomst.melding ? ` · ${s.uitkomst.melding}` : null}</div> : null}
+            </div></div>
+            <div className="list-row">
+              <Button size="sm" variant="danger" disabled={!can("admin") || s.verzoek} onClick={() => setOpen(true)}>{t("system.pgExport.action")}</Button>
+            </div>
+          </div>
+        )}
+      </ResourceView>
+      <DangerDialog open={open} onClose={() => setOpen(false)} icon={Undo2} pending={pending === "pg-export"} title={t("system.pgExport.confirmTitle")}
+        description={t("system.pgExport.confirmBody")} confirmWord="1.3.8" confirmLabel={t("system.pgExport.action")}
+        onConfirm={async () => { const r = await run("pg-export", "post", "/backups/terug-naar-1-3", { confirm: "1.3.8" }, t("system.pgExport.done")); if (r !== undefined) { setOpen(false); void st.reload(); } }} />
     </Card>
   );
 }

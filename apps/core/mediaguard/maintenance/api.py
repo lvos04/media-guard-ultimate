@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import logging
+import os
 import platform
 import shutil
 import sqlite3
@@ -671,6 +672,42 @@ def rollback_cancel(principal: Principal = Depends(require_admin),
         audit(ctx.db, actor=principal.actor, action="backup.rollback_cancel",
               target_type="backup", target_id=(info or {}).get("set"))
     return {"cancelled": done}
+
+
+class PgExportBody(BaseModel):
+    confirm: str = Field(description="Typ 1.3.8 ter bevestiging")
+
+
+@router.get("/backups/terug-naar-1-3")
+def pg_export_status(principal: Principal = Depends(require_viewer),
+                     ctx: AppContext = Depends(get_app_context)) -> dict[str, Any]:
+    """Terug naar 1.3.x (MG-140 §4.3): kan het (kern op PostgreSQL), staat er een verzoek en
+    wat was de laatste uitkomst?"""
+    from mediaguard.pg import export
+
+    core = ctx.settings.data_dir
+    uitkomst = export.lees_uitkomst(core)
+    if uitkomst and principal.role != "admin":  # de melding kan paden bevatten
+        uitkomst = {k: v for k, v in uitkomst.items() if k != "melding"}
+    return {"beschikbaar": bool(os.environ.get("MG_PG_DSN")),
+            "verzoek": (core / export.VERZOEK[1]).exists(), "uitkomst": uitkomst}
+
+
+@router.post("/backups/terug-naar-1-3")
+def pg_export_request(body: PgExportBody, principal: Principal = Depends(require_admin),
+                      ctx: AppContext = Depends(get_app_context)) -> dict[str, Any]:
+    """Alleen het verzoek: de bewaker stopt daarna alle diensten behalve PostgreSQL,
+    exporteert naar SQLite (1.3.8-schema) en start de diensten niet opnieuw."""
+    from mediaguard.pg import export
+
+    if not os.environ.get("MG_PG_DSN"):
+        raise HTTPException(409, "MediaGuard draait niet op PostgreSQL; niets terug te zetten")
+    if body.confirm.strip() != "1.3.8":
+        raise HTTPException(400, "Typ 1.3.8 ter bevestiging")
+    audit(ctx.db, actor=principal.actor, action="pg.export_request", target_type="database",
+          target_id="1.3.8")
+    export.schrijf_verzoek(ctx.settings.data_dir, principal.actor)
+    return {"aangevraagd": True}
 
 
 @router.get("/backups/{name}/download")

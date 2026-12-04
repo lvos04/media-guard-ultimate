@@ -3906,6 +3906,20 @@
         "title": "PathPreviewBody",
         "type": "object"
       },
+      "PgExportBody": {
+        "properties": {
+          "confirm": {
+            "description": "Typ 1.3.8 ter bevestiging",
+            "title": "Confirm",
+            "type": "string"
+          }
+        },
+        "required": [
+          "confirm"
+        ],
+        "title": "PgExportBody",
+        "type": "object"
+      },
       "PolicyBody": {
         "properties": {
           "notify_new_login": {
@@ -9306,6 +9320,72 @@
           }
         },
         "summary": "Bundle Download",
+        "tags": [
+          "maintenance"
+        ]
+      }
+    },
+    "/api/v1/backups/terug-naar-1-3": {
+      "get": {
+        "description": "Terug naar 1.3.x (MG-140 §4.3): kan het (kern op PostgreSQL), staat er een verzoek en\nwat was de laatste uitkomst?",
+        "operationId": "pg_export_status_api_v1_backups_terug_naar_1_3_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Pg Export Status Api V1 Backups Terug Naar 1 3 Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Pg Export Status",
+        "tags": [
+          "maintenance"
+        ]
+      },
+      "post": {
+        "description": "Alleen het verzoek: de bewaker stopt daarna alle diensten behalve PostgreSQL,\nexporteert naar SQLite (1.3.8-schema) en start de diensten niet opnieuw.",
+        "operationId": "pg_export_request_api_v1_backups_terug_naar_1_3_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PgExportBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Pg Export Request Api V1 Backups Terug Naar 1 3 Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Pg Export Request",
         "tags": [
           "maintenance"
         ]

@@ -97,3 +97,34 @@ def test_encoder_migrations_in_manifest_match_repo():
     files = sorted(int(p.name.split("_")[0])
                    for p in (root / "services/encoder/app/migrations").glob("*.sql"))
     assert manifest["schema_versions"]["encoder"] == files
+
+
+def test_terug_naar_1_3_alleen_op_pg_met_bevestiging_als_beheerder(client, ctx, monkeypatch,
+                                                                   viewer_client):
+    """MG-140 S6: de knop schrijft alleen het verzoekbestand; de bewaker doet de rest."""
+    import json
+
+    from mediaguard.pg import export
+
+    pad = ctx.settings.data_dir.joinpath(export.VERZOEK[1])
+    monkeypatch.delenv("MG_PG_DSN", raising=False)
+    assert client.get("/api/v1/backups/terug-naar-1-3").json()["beschikbaar"] is False
+    assert client.post("/api/v1/backups/terug-naar-1-3",
+                       json={"confirm": "1.3.8"}).status_code == 409
+    monkeypatch.setenv("MG_PG_DSN", "host=/nergens")
+    assert client.post("/api/v1/backups/terug-naar-1-3",
+                       json={"confirm": "1.3.7"}).status_code == 400
+    assert viewer_client.post("/api/v1/backups/terug-naar-1-3",
+                              json={"confirm": "1.3.8"}).status_code == 403
+    assert not pad.exists()
+    r = client.post("/api/v1/backups/terug-naar-1-3", json={"confirm": "1.3.8"})
+    assert r.status_code == 200 and r.json() == {"aangevraagd": True}
+    assert json.loads(pad.read_text())["door"] == "user:admin"
+    staat = viewer_client.get("/api/v1/backups/terug-naar-1-3").json()
+    assert staat["beschikbaar"] and staat["verzoek"] and staat["uitkomst"] is None
+    ctx.settings.data_dir.joinpath(export.UITKOMST[1]).write_text(json.dumps(
+        {"status": "mislukt", "melding": "fout in /een/pad", "op": "nu"}))
+    staat = viewer_client.get("/api/v1/backups/terug-naar-1-3").json()
+    assert staat["uitkomst"]["status"] == "mislukt" and "melding" not in staat["uitkomst"]
+    staat = client.get("/api/v1/backups/terug-naar-1-3").json()
+    assert staat["uitkomst"]["melding"] == "fout in /een/pad"  # alleen voor beheerders
