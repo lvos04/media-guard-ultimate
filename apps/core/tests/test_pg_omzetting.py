@@ -849,6 +849,18 @@ def test_bronset_niet_opnieuw_bij_hervatten(omg):
     assert _bronsets(config) == eerste
 
 
+def test_nieuwe_bron_in_dezelfde_seconde_krijgt_een_eigen_set(omg, monkeypatch):
+    cl, config, werk = omg
+    maak_kern(config, "1.3.7")
+    monkeypatch.setattr(status, "tijdlabel", lambda: "20261204-000000")
+    eerste = omzetting.bronset(config, werk, status.sqlite_identiteit(config))
+    inhoud = {p: p.read_bytes() for p in eerste.rglob("*") if p.is_file()}
+    schrijf_state(config, "anders", "1")
+    tweede = omzetting.bronset(config, werk, status.sqlite_identiteit(config))
+    assert tweede != eerste and tweede.name == "20261204-000000-2"
+    assert {p: p.read_bytes() for p in eerste.rglob("*") if p.is_file()} == inhoud
+
+
 def test_ruimtetekort_voor_de_bronset_geen_omzetting_niets_gewist(omg):
     cl, config, werk = omg
     maak_kern(config, "1.3.7")

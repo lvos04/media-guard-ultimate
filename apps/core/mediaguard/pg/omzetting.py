@@ -137,9 +137,13 @@ def bronset(config: Path, werk: Path, ident: dict) -> Path:
         return bestaand
     basis = config.joinpath(*BRONSET_MAP)
     basis.mkdir(parents=True, exist_ok=True, mode=0o700)
-    doel = basis / status.tijdlabel()
+    label, n = status.tijdlabel(), 1
+    doel = basis / label
+    while os.path.lexists(doel) or os.path.lexists(basis / f".{doel.name}.tmp"):
+        n += 1  # een andere bron in dezelfde seconde: nooit een bestaande set overschrijven
+        doel = basis / f"{label}-{n}"
     tmp = basis / f".{doel.name}.tmp"
-    tmp.mkdir(mode=0o700)  # bestaat al (zelfde seconde): fout, niets overschrijven
+    tmp.mkdir(mode=0o700)
     try:
         for map_, naam in (("core", "mediaguard.db"), ("encode", "app.db")):
             for staart in ("", "-wal", "-shm"):
