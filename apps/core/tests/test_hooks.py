@@ -363,3 +363,36 @@ def test_import_voltooid_zonder_episodefile_op_beide_motoren(client, ctx, hooks)
     assert dup["status"] == "duplicate" and dup["event_id"] == first["event_id"]
     samenvatting["downloadId"] = "HASH2"  # zonder eerdere import per bestand: bewaren
     assert client.post(url, json=samenvatting, headers=h).json()["status"] == "stored"
+
+
+def _air(ctx, episode_id, when):
+    ctx.db.execute("INSERT INTO lib_episodes(instance_id,provider_id,series_provider_id,"
+                   "season_number,episode_number,absolute_episode_number,air_date_utc,"
+                   "synced_at) VALUES ('sonarr-anime',?,12,2,6,176,?,?)",
+                   (episode_id, when, "2026-12-01T00:00:00Z"))
+
+
+def test_pre_grab_rejects_release_older_than_airing(client, ctx, hooks):
+    # MG-AFL: Black Clover S02E06 is sinds de hernummering het nieuwe seizoen (2026, #176);
+    # een oude release 'Black Clover S02E06' (2018, nu S01E57) kan dat niet zijn
+    from datetime import UTC, datetime, timedelta
+
+    air = datetime.now(UTC) - timedelta(days=3)
+    _air(ctx, 2006, air.isoformat(timespec="seconds").replace("+00:00", "Z"))
+    eps = [{"id": 2006, "season_number": 2, "episode_number": 6,
+            "absolute_episode_number": 176}]
+    old = grab("Black.Clover.S02E06.1080p.WEB.H264-GRP", episodes=eps,
+               age_hours=8 * 365 * 24)
+    r = post(client, "/api/v1/hooks/pre-grab", old).json()
+    assert r["decision"] == "reject" and r["reason_code"] == "IDENTITY_MISMATCH"
+    assert "uitgezonden" in r["message"]
+    # na de uitzending verschenen, of een dag te vroeg gelekt: gewoon toegestaan
+    for age in (2 * 24, 4 * 24, 0):
+        new = grab("[Grp] Black Clover S2 - 06 (1080p)", episodes=eps, age_hours=age)
+        assert post(client, "/api/v1/hooks/pre-grab", new).json()["decision"] == "accept"
+    # onbekende uitzenddatum: geen oordeel
+    other = [{"id": 2007, "season_number": 2, "episode_number": 7,
+              "absolute_episode_number": 177}]
+    assert post(client, "/api/v1/hooks/pre-grab",
+                grab("[Grp] Black Clover S2 - 07", episodes=other,
+                     age_hours=8 * 365 * 24)).json()["decision"] == "accept"

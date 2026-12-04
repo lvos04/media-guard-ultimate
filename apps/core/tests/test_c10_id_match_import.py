@@ -129,3 +129,95 @@ async def test_episode_outside_grab_not_imported(ctx, monkeypatch):
     res = await mi.try_import(ctx, "sonarr-series", "abc", series_id=3, episode_ids=[105],
                               actor="t")
     assert not res["imported"]
+
+
+# -- MG-AFL: Black Clover, TVDB-seizoen 1 = afl. 1-170, seizoen 2 (2026) = #171-… ------------
+# Oude S02E06 heet nu S01E57; het nieuwe S02E06 is absoluut #176.
+BC_EPS = [{"id": 1000 + n, "seasonNumber": 1, "episodeNumber": n, "absoluteEpisodeNumber": n}
+          for n in (6, 57)] + [{"id": 2006, "seasonNumber": 2, "episodeNumber": 6,
+                                "absoluteEpisodeNumber": 176}]
+
+
+def _bc(path, parsed=(2006,)):
+    return Fake([{"path": path, "series": {"id": 40}, "episodes": [{"id": i} for i in parsed],
+                  "rejections": BENIGN}], BC_EPS)
+
+
+def _ai(monkeypatch, outcome):
+    """Nep-provider: AI staat aan en geeft ``outcome`` terug; telt de aanroepen."""
+    from mediaguard import automation
+    from mediaguard.ai import service as ai
+
+    calls = []
+
+    async def fake_call(_ctx, **kw):
+        calls.append(kw)
+        return outcome
+    monkeypatch.setattr(automation, "ai_ready", lambda _ctx: ("anthropic", "nepmodel"))
+    monkeypatch.setattr(ai, "call_structured", fake_call)
+    return calls
+
+
+@pytest.mark.asyncio
+async def test_black_clover_absolute_number_of_other_season_not_imported(ctx, monkeypatch):
+    # ID-match: Sonarr koppelt de download aan S02E06 (#176), maar het bestand is #57
+    from mediaguard.ai import service as ai
+
+    calls = _ai(monkeypatch, ai.CallOutcome(ok=True, data={"choice": "2006", "confidence": 1,
+                                                           "reason_nl": "x"}))
+    fake = _bc("/dl/[Grp] Black Clover - 57 (1080p).mkv")
+    _patch(monkeypatch, fake)
+    res = await mi.try_import(ctx, "sonarr-anime", "bc", series_id=40, episode_ids=[2006],
+                              actor="t")
+    assert not res["imported"] and fake.posts == []
+    assert "S01E57" in res["reason_nl"] and "verkeerde aflevering" in res["reason_nl"]
+    assert calls == []  # deterministisch duidelijk: geen AI
+
+
+@pytest.mark.asyncio
+async def test_black_clover_season_relative_number_imported_without_ai(ctx, monkeypatch):
+    from mediaguard.ai import service as ai
+
+    calls = _ai(monkeypatch, ai.CallOutcome(ok=True, data={"choice": "overslaan",
+                                                           "confidence": 1, "reason_nl": "x"}))
+    fake = _bc("/dl/[Grp] Black Clover S2 - 06 (1080p).mkv")
+    _patch(monkeypatch, fake)
+    res = await mi.try_import(ctx, "sonarr-anime", "bc2", series_id=40, episode_ids=[2006],
+                              actor="t")
+    assert res["imported"] and fake.posts[0]["files"][0]["episodeIds"] == [2006]
+    assert calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("data,imported", [
+    ({"choice": "2006", "confidence": 0.9, "reason_nl": "seizoen 2"}, True),
+    ({"choice": "2006", "confidence": 0.3, "reason_nl": "geen idee"}, False),
+    ({"choice": "1057", "confidence": 1.0, "reason_nl": "verzonnen"}, False),
+    (None, False),
+])
+async def test_ambiguous_number_decided_by_ai(ctx, monkeypatch, data, imported):
+    # '- 06' zonder seizoen in de grab: S01E06 (#6) of S02E06 (per seizoen) passen allebei
+    from mediaguard.ai import service as ai
+
+    outcome = ai.CallOutcome(ok=True, data=data) if data else \
+        ai.CallOutcome(ok=False, error_kind="budget_exceeded")
+    calls = _ai(monkeypatch, outcome)
+    fake = _bc("/dl/[Grp] Black Clover - 06 (1080p).mkv")
+    _patch(monkeypatch, fake)
+    res = await mi.try_import(ctx, "sonarr-anime", f"bc-{imported}-{bool(data)}",
+                              series_id=40, actor="t")
+    assert len(calls) == 1
+    assert res["imported"] is imported
+    if imported:
+        assert fake.posts[0]["files"][0]["episodeIds"] == [2006]
+    else:
+        assert fake.posts == [] and res["reason_nl"]
+
+
+def test_fits_number():
+    by_id = {e["id"]: e for e in BC_EPS}
+    assert mi._fits_number([2006], 6, by_id) is True      # per seizoen
+    assert mi._fits_number([2006], 176, by_id) is True    # absoluut
+    assert mi._fits_number([2006], 57, by_id) is False
+    assert mi._fits_number([9999], 6, by_id) is None      # onbekende aflevering
+    assert mi._fits_number([2006], None, by_id) is None

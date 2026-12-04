@@ -74,6 +74,35 @@ def absolute_number(path: str) -> int | None:
     return None
 
 
+def _fits_number(ids: list[int], number: int | None,
+                 by_id: dict[int, dict[str, Any]]) -> bool | None:
+    """Past het nummer uit de bestandsnaam bij deze afleveringen: absoluut (#57) of per
+    seizoen geteld ('S2 - 06' = S02E06)? None = geen nummer of aflevering onbekend."""
+    eps = [by_id.get(i) for i in ids]
+    if number is None or not eps or any(e is None for e in eps):
+        return None
+    return any(number in (e.get("absoluteEpisodeNumber"), e.get("episodeNumber"))
+               for e in eps if e is not None)
+
+
+def _ep_label(ep: dict[str, Any] | None, eid: int) -> str:
+    if not ep:
+        return f"aflevering-id {eid}"
+    label = f"S{int(ep.get('seasonNumber') or 0):02d}E{int(ep.get('episodeNumber') or 0):02d}"
+    return label + (f" (#{ep['absoluteEpisodeNumber']})" if ep.get("absoluteEpisodeNumber")
+                    else "")
+
+
+def _no_candidate_reason(parsed: list[int], by_abs: list[int], number: int | None,
+                         by_id: dict[int, dict[str, Any]]) -> str:
+    if number is not None and parsed and by_abs and parsed != by_abs:
+        named = ", ".join(_ep_label(by_id.get(i), i) for i in by_abs)
+        meant = ", ".join(_ep_label(by_id.get(i), i) for i in parsed)
+        return (f"bestandsnaam noemt nummer {number} ({named}), de download is gegrabd voor "
+                f"{meant}: verkeerde aflevering, niet geïmporteerd")
+    return "aflevering niet eenduidig te bepalen"
+
+
 async def _episodes(client: Any, series_id: int) -> list[dict[str, Any]]:
     return await client.get("episode", seriesId=series_id) or []
 
@@ -117,28 +146,41 @@ async def _sonarr_files(ctx: AppContext, client: Any, videos: list[dict[str, Any
                 eps_cache = await _episodes(client, sid)
             by_abs = [int(e["id"]) for e in eps_cache
                       if e.get("absoluteEpisodeNumber") == absn]
+        by_id = {int(e["id"]): e for e in eps_cache or [] if e.get("id")}
+        fit = {tuple(c): _fits_number(c, absn, by_id) for c in (parsed, by_abs) if c}
+        # het nummer in de bestandsnaam sluit een kandidaat uit vóór de grab-filter, anders
+        # verdwijnt de tegenspraak ('Black Clover - 57' gegrabd als S02E06 = #176)
         candidates: list[list[int]] = []
         for c in (parsed, by_abs):
-            if c and c not in candidates and (not allowed or set(c) <= allowed):
+            if c and c not in candidates and fit[tuple(c)] is not False \
+                    and (not allowed or set(c) <= allowed):
                 candidates.append(c)
         if len(candidates) == 1:
             chosen = candidates[0]
         elif not candidates:
-            skipped.append(f"{name}: aflevering niet eenduidig te bepalen")
+            skipped.append(f"{name}: " + _no_candidate_reason(parsed, by_abs, absn, by_id))
             continue
         else:
             labels = [",".join(map(str, c)) for c in candidates]
             dec = await ai.decide(
                 ctx, "manual_import",
-                f"Bij welke aflevering(en) hoort '{name}'? (Sonarr-parse of absoluut nummer)",
+                f"Bij welke aflevering(en) hoort '{name}'? Het nummer {absn} in de naam kan "
+                "absoluut of per seizoen geteld zijn.",
                 labels + ["overslaan"],
-                {"bestand": name, "sonarr": parsed, "absoluut": absn, "toegestaan":
-                 sorted(allowed)}, fallback="overslaan",
-                fallback_reason_nl="Sonarr-parse en absoluut nummer spreken elkaar tegen")
+                {"bestand": name, "nummer_in_naam": absn, "toegestaan": sorted(allowed),
+                 "kandidaten": {lab: [_ep_label(by_id.get(i), i) for i in c]
+                                for lab, c in zip(labels, candidates, strict=True)}},
+                fallback="overslaan",
+                fallback_reason_nl="Sonarr-parse en absoluut nummer spreken elkaar tegen; "
+                                   "niet geïmporteerd, MediaGuard probeert het later opnieuw")
             if dec.choice == "overslaan":
                 skipped.append(f"{name}: {dec.reason_nl}")
                 continue
             chosen = candidates[labels.index(dec.choice)]
+            if fit[tuple(chosen)] is not True:  # AI-keuze moet bij het nummer in de naam passen
+                skipped.append(f"{name}: AI-keuze past niet bij nummer {absn} in de naam; "
+                               "niet geïmporteerd")
+                continue
         if used & set(chosen):
             skipped.append(f"{name}: aflevering komt dubbel voor in de download")
             continue
