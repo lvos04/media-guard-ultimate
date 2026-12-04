@@ -264,6 +264,7 @@ def test_fout_na_omwisselen_is_nooit_ongewijzigd_en_houdt_diensten_tegen(live, t
     monkeypatch.setattr(status, "schrijf_bestand", vol)
     regels = preupdate.apply_staged_pg(config, live, tmp_path, ENCODER_MIGRATIES)
     assert "afronden volgt" in regels[0] and "ongewijzigd" not in regels[0], regels
+    assert regels[0].count(" maar ") == 1, regels  # S7c: geen dubbel "maar"
     assert not _heeft(live, "na.de.dump.enospc")  # de stand is die van de back-up
     assert not (config / "core" / preupdate.PG_STAGE).exists()
     assert config.joinpath(*bundle.HERSTEL_JOURNAAL).exists()
@@ -548,3 +549,54 @@ def test_update_dump_hergebruikt_en_opgeruimd(live, extra_migraties, monkeypatch
     over = sorted(p.name for p in folder.glob("mediaguard-update-*.dump"))
     assert over == sorted([eerste.name, *namen[-preupdate.KEEP_UPDATE_DUMPS:]])  # ongeldige blijft
     assert len(list(folder.glob("mediaguard-update-*.json"))) == len(over)
+
+
+def _dump_heeft(dump: Path, key: str) -> bool:
+    res = subprocess.run([str(restore_trial.pg_bin() / "pg_restore"), "--data-only", "-n", "core",
+                          "-t", "system_state", "-f", "-", str(dump)],
+                         capture_output=True, text=True, check=True)
+    return key in res.stdout
+
+
+def test_update_dump_alleen_hergebruikt_bij_onveranderde_live_stand(live, extra_migraties):
+    """S7c: een bestaande update-dump wordt alleen hergebruikt als live sinds die dump niet is
+    veranderd; een mislukte (teruggerolde) migratie telt niet als verandering."""
+    config = live.config
+    folder = config / "core" / "backups"
+    for oud in folder.glob("mediaguard-update-*"):
+        oud.unlink()
+    (extra_migraties / "900_s7c_kapot.sql").write_text("SELECT * FROM core.bestaat_niet;\n")
+    eerste = preupdate.dump_voor_migraties(config, live)
+    assert eerste is not None
+    appdb = PgDatabase(config / "core" / "mediaguard.db", dsn=live.dsn("mg_core"))
+    try:
+        with pytest.raises(Exception, match="bestaat_niet"):
+            appdb.initialize()
+    finally:
+        appdb.close()
+    assert preupdate.dump_voor_migraties(config, live) == eerste  # niets veranderd: hergebruik
+
+    _zet(live, "s7c.na.eerste.dump")  # nieuwe voortgang na de eerste dump
+    tweede = preupdate.dump_voor_migraties(config, live)
+    assert tweede not in (None, eerste)
+    assert _dump_heeft(tweede, "s7c.na.eerste.dump") and not _dump_heeft(eerste,
+                                                                         "s7c.na.eerste.dump")
+    assert eerste.is_file()  # de vorige geldige blijft (pruneregel)
+    _q(live, "UPDATE core.system_state SET value_json = '2' WHERE key = 's7c.na.eerste.dump'")
+    derde = preupdate.dump_voor_migraties(config, live)  # gewijzigde rij, zelfde tellingen
+    assert derde not in (None, tweede)
+    assert preupdate.dump_voor_migraties(config, live) == derde
+
+    meta_file = derde.with_suffix(".json")  # dump zonder afdruk van de stand: nieuwe dump
+    meta = json.loads(meta_file.read_text())
+    meta.pop("stand", None)
+    meta_file.write_text(json.dumps(meta))
+    assert preupdate.dump_voor_migraties(config, live) not in (None, derde)
+
+    (extra_migraties / "900_s7c_kapot.sql").unlink()
+    _q(live, "DELETE FROM core.system_state WHERE key = 's7c.na.eerste.dump'")
+    appdb = PgDatabase(config / "core" / "mediaguard.db", dsn=live.dsn("mg_core"))
+    try:
+        appdb.initialize()
+    finally:
+        appdb.close()

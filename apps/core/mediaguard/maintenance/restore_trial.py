@@ -202,15 +202,19 @@ def _sessie(conn) -> None:  # type: ignore[no-untyped-def]
         conn.execute("SELECT set_config(%s, %s, false)", (key, value))
 
 
+def _tabellen(conn) -> list[str]:  # type: ignore[no-untyped-def]
+    """De tabellen van core en encode, al gequote door format(%I)."""
+    return [r[0] for r in conn.execute(
+        "SELECT format('%I.%I', n.nspname, c.relname) FROM pg_class c "
+        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE c.relkind = 'r' AND n.nspname IN ('core', 'encode') ORDER BY 1")]
+
+
 def _afdruk(conn) -> dict[str, dict[str, object]]:  # type: ignore[no-untyped-def]
     """Per tabel van core en encode: rijen en een proefhash over de eerste rijen (tekstvorm,
     sortering "C"). Binnen de transactie van de aanroeper (dezelfde momentopname)."""
     uit: dict[str, dict[str, object]] = {}
-    tabellen = [r[0] for r in conn.execute(
-        "SELECT format('%I.%I', n.nspname, c.relname) FROM pg_class c "
-        "JOIN pg_namespace n ON n.oid = c.relnamespace "
-        "WHERE c.relkind = 'r' AND n.nspname IN ('core', 'encode') ORDER BY 1")]
-    for tabel in tabellen:  # namen uit pg_class, al gequote door format(%I)
+    for tabel in _tabellen(conn):  # namen uit pg_class, al gequote door format(%I)
         rijen = conn.execute(f"SELECT count(*) FROM {tabel}").fetchone()[0]  # noqa: S608
         proef = conn.execute(
             "SELECT md5(coalesce(string_agg(r, E'\\n' ORDER BY r COLLATE \"C\"), '')) FROM "

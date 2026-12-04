@@ -2826,7 +2826,7 @@ def apply_staged_pg(config: Path, cluster: Any, werk: Path, migrations: Path,
         LOGGER.warning("uitkomst van het terugzetten niet geschreven: %s", exc)
     if result.get("afronden"):
         return [f"{name} is teruggezet (omgewisseld; de vorige database is bewaard als "
-                f"{result['previous']}), maar {result['afronden']}"]
+                f"{result['previous']}); {result['afronden']}"]
     if result["ok"]:
         return [f"{name} is teruggezet; de vorige database is bewaard als {result['previous']}"]
     return [f"terugzetten van {name} mislukt: {result['error']}; de database is ongewijzigd"]
@@ -2930,9 +2930,14 @@ def dump_voor_migraties(config: Path, cluster: Any) -> Path | None:
     folder = config / "core" / "backups"
     folder.mkdir(parents=True, exist_ok=True)
     geldig = _update_dumps(folder)
-    # dezelfde openstaande migraties als de nieuwste dump (een migratie die steeds faalt): niet
-    # per herstart een nieuwe volledige dump, die dekt dezelfde stap
-    if geldig and geldig[-1][1].get("migraties") == open_:
+    # vóór de dump gelezen: een schrijfactie tussen afdruk en dump zit in de dump en geeft
+    # de volgende keer een andere afdruk (dan een nieuwe dump), nooit andersom
+    stand = _live_stand(cluster)
+    # dezelfde openstaande migraties als de nieuwste dump (een migratie die steeds faalt) en
+    # live sindsdien onveranderd: niet per herstart een nieuwe volledige dump. Ontbreekt de
+    # afdruk in de meta (oudere dump), dan een nieuwe dump.
+    if (geldig and geldig[-1][1].get("migraties") == open_
+            and geldig[-1][1].get("stand") == stand):
         _prune_update_dumps(geldig, keep=geldig[-1][0])
         return geldig[-1][0]
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
@@ -2948,7 +2953,7 @@ def dump_voor_migraties(config: Path, cluster: Any) -> Path | None:
         os.replace(part, target)
         meta = {"file": target.name, "kind": "update", "created_at": _now(),
                 "sha256": _sha256(target), "size": target.stat().st_size, "integrity_ok": True,
-                **made, "migraties": open_, "hersteltest": None}
+                **made, "migraties": open_, "stand": stand, "hersteltest": None}
         _publish(target.with_suffix(".json"), json.dumps(meta, indent=2))
     except BaseException:
         part.unlink(missing_ok=True)
@@ -2957,6 +2962,26 @@ def dump_voor_migraties(config: Path, cluster: Any) -> Path | None:
         raise
     _prune_update_dumps([*geldig, (target, meta)], keep=target)
     return target
+
+
+def _live_stand(cluster: Any) -> dict[str, list[int]]:
+    """Afdruk van de live stand: per tabel van core en encode het aantal rijen en de som van
+    ``xmin``. Elke ingevoegde of gewijzigde rij krijgt een nieuwere xid dan alle bestaande
+    rijen, dus elke schrijfactie verandert de afdruk; een teruggerolde (mislukte) migratie
+    laat niets zichtbaars achter. ``restore_trial._afdruk`` alleen is te grof: die hasht maar
+    de eerste rijen, een gewijzigde voortgangsrij verderop valt dan niet op.
+    shortcut: xmin is 32 bits; na een xid-wraparound kan een som in theorie gelijk blijven,
+    upgraden naar een volledige rijhash als dat ooit een reële kans wordt."""
+    from mediaguard.pg import status
+
+    uit: dict[str, list[int]] = {}
+    with status.verbind(cluster) as conn:
+        for tabel in restore_trial._tabellen(conn):
+            rijen, som = conn.execute(
+                f"SELECT count(*), coalesce(sum(xmin::text::bigint), 0) FROM {tabel}"  # noqa: S608
+            ).fetchone()
+            uit[tabel] = [int(rijen), int(som)]
+    return uit
 
 
 KEEP_UPDATE_DUMPS = 3
