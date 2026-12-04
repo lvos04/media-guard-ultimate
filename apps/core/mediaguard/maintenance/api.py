@@ -839,7 +839,8 @@ def rollback_cancel(principal: Principal = Depends(require_admin),
         raise HTTPException(409, str(exc)) from exc
     if done:
         audit(ctx.db, actor=principal.actor, action="backup.rollback_cancel",
-              target_type="backup", target_id=(info or {}).get("set"))
+              target_type="backup",
+              target_id=(info or {}).get("set") or (info or {}).get("file"))
     return {"cancelled": done}
 
 

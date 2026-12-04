@@ -2812,10 +2812,21 @@ def apply_staged_pg(config: Path, cluster: Any, werk: Path, migrations: Path,
         else:
             vorige = _herstel_db(config, cluster, werk, path, migrations)
         result.update(ok=True, previous=vorige or None)
+    except bundle.NaOmwisselen as exc:  # nooit "ongewijzigd": de stand is al die van de back-up
+        result.update(ok=True, previous=exc.oud or None, afronden=str(exc)[:500])
     except Exception as exc:  # noqa: BLE001 - elke fout: verzoek weg, reden als uitkomst
         result["error"] = str(exc)[:500] or type(exc).__name__
-    _write_result(core, result, None)
+    # Eerst het verzoek weg: na een omwisseling mag het nooit blijven staan (anders zet de
+    # volgende start dezelfde back-up opnieuw terug over de nieuwe voortgang). De uitkomst
+    # is alleen de melding in de app: best effort.
     _forget(core / PG_STAGE)
+    try:
+        _write_result(core, result, None)
+    except (OSError, SetError) as exc:
+        LOGGER.warning("uitkomst van het terugzetten niet geschreven: %s", exc)
+    if result.get("afronden"):
+        return [f"{name} is teruggezet (omgewisseld; de vorige database is bewaard als "
+                f"{result['previous']}), maar {result['afronden']}"]
     if result["ok"]:
         return [f"{name} is teruggezet; de vorige database is bewaard als {result['previous']}"]
     return [f"terugzetten van {name} mislukt: {result['error']}; de database is ongewijzigd"]
@@ -2918,6 +2929,12 @@ def dump_voor_migraties(config: Path, cluster: Any) -> Path | None:
         return None
     folder = config / "core" / "backups"
     folder.mkdir(parents=True, exist_ok=True)
+    geldig = _update_dumps(folder)
+    # dezelfde openstaande migraties als de nieuwste dump (een migratie die steeds faalt): niet
+    # per herstart een nieuwe volledige dump, die dekt dezelfde stap
+    if geldig and geldig[-1][1].get("migraties") == open_:
+        _prune_update_dumps(geldig, keep=geldig[-1][0])
+        return geldig[-1][0]
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     target = folder / f"mediaguard-update-{stamp}.dump"
     n = 1
@@ -2938,7 +2955,37 @@ def dump_voor_migraties(config: Path, cluster: Any) -> Path | None:
         if not target.with_suffix(".json").exists():
             target.unlink(missing_ok=True)
         raise
+    _prune_update_dumps([*geldig, (target, meta)], keep=target)
     return target
+
+
+KEEP_UPDATE_DUMPS = 3
+
+
+def _update_dumps(folder: Path) -> list[tuple[Path, dict[str, Any]]]:
+    """Volledig gepubliceerde update-dumps met een kloppende sha256, oudste eerst."""
+    uit = []
+    for meta_file in folder.glob("mediaguard-update-*.json"):
+        dump = meta_file.with_suffix(".dump")
+        try:
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            if (isinstance(meta, dict) and meta.get("file") == dump.name and dump.is_file()
+                    and not dump.is_symlink() and meta.get("sha256") == _sha256(dump)):
+                uit.append((dump, meta))
+        except (OSError, ValueError):
+            continue
+    return sorted(uit, key=lambda dm: (str(dm[1].get("created_at") or ""), dm[0].stat().st_mtime))
+
+
+def _prune_update_dumps(geldig: list[tuple[Path, dict[str, Any]]], *, keep: Path) -> None:
+    """Bewaar de nieuwste :data:`KEEP_UPDATE_DUMPS` geldige update-dumps (en altijd ``keep``);
+    ongeldige of halve bestanden blijven staan (geen gok over wat ze zijn)."""
+    for dump, _meta in geldig[:-KEEP_UPDATE_DUMPS]:
+        if dump == keep:
+            continue
+        with contextlib.suppress(OSError):
+            dump.with_suffix(".json").unlink()
+            dump.unlink()
 
 
 def _pg_main(cmd: str, config: Path, work: Path, migrations: Path) -> int:

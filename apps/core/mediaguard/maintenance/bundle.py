@@ -638,11 +638,24 @@ def herstel_database(cl: Any, target: Path, vul: Callable[[str], None],
         raise BundleError(f"Herstel in PostgreSQL mislukt: {type(exc).__name__}: "
                           f"{str(exc)[:300]}") from exc
     na_stap("omgewisseld")
-    if leeg:  # net door ensure_roles gemaakt: niets te bewaren
-        with status.verbind(cl, "postgres") as conn:
-            conn.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(oud)))
-    herstel_afronden(cl, target)
+    try:
+        if leeg:  # net door ensure_roles gemaakt: niets te bewaren
+            with status.verbind(cl, "postgres") as conn:
+                conn.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(oud)))
+        herstel_afronden(cl, target)
+    except Exception as exc:  # het journaal blijft: de volgende start of poging rondt af
+        raise NaOmwisselen("" if leeg else oud, exc) from exc
     return "" if leeg else oud
+
+
+class NaOmwisselen(BundleError):
+    """De database is al omgewisseld; alleen het afronden (rechten, token) faalde. Het
+    journaal blijft staan: :func:`herstel_afronden` maakt het later af."""
+
+    def __init__(self, oud: str, exc: BaseException) -> None:
+        super().__init__(f"de database is omgewisseld, maar het afronden (rechten en token) "
+                         f"mislukte: {type(exc).__name__}: {str(exc)[:300]}; afronden volgt")
+        self.oud = oud
 
 
 def herstel_afronden(cl: Any, target: Path) -> list[str]:

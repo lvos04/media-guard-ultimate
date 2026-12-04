@@ -1853,8 +1853,10 @@ def voor_diensten_pg(env: dict[str, str], config: Path, stop: threading.Event, s
     code, reden = _pg_subproces(env, stop, PG_BEWAKER_MODULE, ["pg-terugzetten", *args])
     if code is None:
         return False
-    if code:  # de database is ongewijzigd (pas na de controle wordt er omgewisseld)
-        print(f"[mediaguard] LET OP: terugzetten niet uitgevoerd: {reden}", flush=True)
+    if code:
+        print(f"[mediaguard] LET OP: terugzetten gaf een fout: {reden}", flush=True)
+    if not _na_terugzetten_pg(env, config, stop, show):
+        return False
     while True:
         code, reden = _pg_subproces(env, stop, PG_BEWAKER_MODULE,
                                     ["pg-dump-voor-migraties", *args])
@@ -1865,6 +1867,35 @@ def voor_diensten_pg(env: dict[str, str], config: Path, stop: threading.Event, s
         tekst = (f"De back-up vóór de databasemigratie is mislukt: {reden[:300]}. De migratie "
                  "en de diensten starten niet; de gegevens zijn ongewijzigd. MediaGuard "
                  "probeert het elke 30 s opnieuw (maak zo nodig ruimte vrij in /config).")
+        show(tekst)
+        print(f"[mediaguard] LET OP: {tekst}", flush=True)
+        if stop.wait(30):
+            return False
+
+
+def _na_terugzetten_pg(env: dict[str, str], config: Path, stop: threading.Event,
+                       show) -> bool:
+    """Na het terugzetten, vóór de diensten: een onderbroken afronding (rechten, token) afmaken
+    en opnieuw beslissen. Alleen bij "pg" starten de diensten; anders de probleempagina en elke
+    30 s opnieuw (nooit diensten met een verkeerd token of zonder rechten). ``False``: gestopt."""
+    from mediaguard.maintenance.bundle import herstel_afronden
+    from mediaguard.pg import status
+    from mediaguard.pg.cluster import Cluster
+
+    cluster = Cluster.from_env({**env, "MG_AIO_CONFIG": str(config)})
+    while True:
+        try:
+            for line in herstel_afronden(cluster, config):
+                print(f"[mediaguard] {line}", flush=True)
+            besluit = status.beslis(config, cluster, status.lees_keuze(config))
+            if besluit.soort == "pg":
+                return True
+            tekst = f"Na het terugzetten: {besluit.reden}"
+        except Exception as exc:  # noqa: BLE001 - het journaal blijft; opnieuw proberen
+            tekst = (f"Het terugzetten is omgewisseld, maar het afronden (rechten en token) "
+                     f"mislukt: {type(exc).__name__}: {str(exc)[:300]}. De diensten starten "
+                     "niet; MediaGuard probeert het elke 30 s opnieuw (maak zo nodig ruimte "
+                     "vrij in /config).")
         show(tekst)
         print(f"[mediaguard] LET OP: {tekst}", flush=True)
         if stop.wait(30):

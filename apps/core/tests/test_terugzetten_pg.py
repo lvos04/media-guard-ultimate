@@ -14,12 +14,14 @@ met MG_PG_VERPLICHT=1 (CI).
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import os
 import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -223,6 +225,62 @@ def test_kill_na_omwisselen_met_gewijzigde_sqlite_wordt_probleem_nooit_omzetten(
     assert status.beslis(config, live).soort == "pg"
 
 
+def _bewaker_env(cl, werk: Path) -> dict[str, str]:  # type: ignore[no-untyped-def]
+    return {"MG_AIO_WORK": str(werk), "MG_AIO_CONFIG": str(cl.config),
+            "MG_PG_BIN": str(cl.bin), "MG_PG_SOCKET_DIR": str(cl.socket_dir)}
+
+
+def test_falende_uitkomst_laat_het_verzoek_nooit_staan(live, tmp_path, monkeypatch):
+    """R2 (blokkerend): na een omwisseling mag het verzoek nooit blijven staan, ook niet als
+    het schrijven van de uitkomst faalt; anders zet de volgende start dezelfde back-up opnieuw
+    terug over de nieuwe voortgang."""
+    config = live.config
+    preupdate.stage_pg(config / "core", _dump(live, config), actor="test")
+
+    def vol(*_a, **_k):  # type: ignore[no-untyped-def]
+        raise OSError(errno.ENOSPC, "No space left on device")
+    monkeypatch.setattr(preupdate, "_write_result", vol)
+    regels = preupdate.apply_staged_pg(config, live, tmp_path, ENCODER_MIGRATIES)
+    assert "is teruggezet" in regels[0], regels
+    assert not (config / "core" / preupdate.PG_STAGE).exists()
+    _zet(live, "voortgang.na.terugzetten")
+    assert preupdate.apply_staged_pg(config, live, tmp_path, ENCODER_MIGRATIES) == []
+    assert _heeft(live, "voortgang.na.terugzetten")
+
+
+def test_fout_na_omwisselen_is_nooit_ongewijzigd_en_houdt_diensten_tegen(live, tmp_path,
+                                                                        monkeypatch):
+    """R2: ENOSPC bij het token na het omwisselen: eerlijke melding, verzoek weg, journaal
+    blijft; de bewaker start geen diensten tot afronden + beslis 'pg' geven."""
+    from mediaguard import aio
+
+    config = live.config
+    preupdate.stage_pg(config / "core", _dump(live, config), actor="test")
+    _zet(live, "na.de.dump.enospc")
+    echt = status.schrijf_bestand
+
+    def vol(*_a, **_k):  # type: ignore[no-untyped-def]
+        raise OSError(errno.ENOSPC, "No space left on device")
+    monkeypatch.setattr(status, "schrijf_bestand", vol)
+    regels = preupdate.apply_staged_pg(config, live, tmp_path, ENCODER_MIGRATIES)
+    assert "afronden volgt" in regels[0] and "ongewijzigd" not in regels[0], regels
+    assert not _heeft(live, "na.de.dump.enospc")  # de stand is die van de back-up
+    assert not (config / "core" / preupdate.PG_STAGE).exists()
+    assert config.joinpath(*bundle.HERSTEL_JOURNAAL).exists()
+    assert status.beslis(config, live).soort != "pg"
+
+    getoond: list[str] = []
+    stop = threading.Event()
+    monkeypatch.setattr(stop, "wait", lambda _t: True)
+    env = _bewaker_env(live, tmp_path)
+    assert aio._na_terugzetten_pg(env, config, stop, getoond.append) is False
+    assert getoond and "diensten starten niet" in getoond[0]
+    monkeypatch.setattr(status, "schrijf_bestand", echt)
+    assert aio._na_terugzetten_pg(env, config, threading.Event(), getoond.append) is True
+    assert status.beslis(config, live).soort == "pg"
+    assert not config.joinpath(*bundle.HERSTEL_JOURNAAL).exists()
+
+
 # -- oude .db via de omzetter ---------------------------------------------------------------------
 def _db_backup(config: Path) -> Path:
     """De 1.3-database van de fixture als gewone back-up van vóór 1.4.0."""
@@ -373,11 +431,10 @@ def test_mislukte_dump_houdt_migratie_en_diensten_tegen(live, extra_migraties, m
         aanroepen.append(args)
         return (1, "PgFout: te weinig ruimte") if args[0] == "pg-dump-voor-migraties" \
             else (0, "")
-    import threading
     stop = threading.Event()
     monkeypatch.setattr(aio, "_pg_subproces", subproces)
     monkeypatch.setattr(stop, "wait", lambda _t: len(aanroepen) >= 4)
-    env = {"MG_AIO_WORK": str(tmp_path)}
+    env = _bewaker_env(live, tmp_path)
     assert aio.voor_diensten_pg(env, live.config, stop, getoond.append) is False
     assert [a[0] for a in aanroepen] == ["pg-terugzetten", "pg-dump-voor-migraties",
                                          "pg-dump-voor-migraties", "pg-dump-voor-migraties"]
@@ -458,3 +515,36 @@ def test_app_zet_een_dump_klaar_voor_de_volgende_start(pg_ctx, client, monkeypat
     assert client.get("/api/v1/backups/terugzetten").json()["pending"]["file"] == naam
     assert client.post("/api/v1/backups/terugzetten/annuleren").json() == {"cancelled": True}
     assert preupdate.pending_pg(ctx.settings.data_dir) is None
+    rij = ctx.db.fetch_one("SELECT target_id FROM audit_events WHERE action = "
+                           "'backup.rollback_cancel' ORDER BY ts DESC LIMIT 1")
+    assert rij["target_id"] == naam
+
+
+def test_update_dump_hergebruikt_en_opgeruimd(live, extra_migraties, monkeypatch):
+    """R2: een migratie die steeds faalt maakt niet per herstart een nieuwe volledige dump;
+    oude update-dumps worden opgeruimd (de nieuwste geldige blijft altijd)."""
+    gemaakt: list[Path] = []
+
+    def snel(_dsn, doel):  # type: ignore[no-untyped-def]
+        doel.write_bytes(f"dump {len(gemaakt)}".encode())
+        gemaakt.append(doel)
+        return {"formaat": "pg_dump"}
+    monkeypatch.setattr(restore_trial, "maak_dump", snel)
+    folder = live.config / "core" / "backups"
+    for oud in folder.glob("mediaguard-update-*"):
+        oud.unlink()
+    (extra_migraties / "900_s7b_proef.sql").write_text("SELECT 1;\n")
+    eerste = preupdate.dump_voor_migraties(live.config, live)
+    assert preupdate.dump_voor_migraties(live.config, live) == eerste and len(gemaakt) == 1
+    with eerste.open("ab") as handle:  # sha256 klopt niet meer: niet hergebruiken
+        handle.write(b"x")
+    tweede = preupdate.dump_voor_migraties(live.config, live)
+    assert tweede != eerste and len(gemaakt) == 2
+    namen = [tweede.name]
+    for n in range(901, 905):  # elke keer een andere migratielijst: een nieuwe dump
+        time.sleep(1.05)
+        (extra_migraties / f"{n}_s7b_proef.sql").write_text("SELECT 1;\n")
+        namen.append(preupdate.dump_voor_migraties(live.config, live).name)
+    over = sorted(p.name for p in folder.glob("mediaguard-update-*.dump"))
+    assert over == sorted([eerste.name, *namen[-preupdate.KEEP_UPDATE_DUMPS:]])  # ongeldige blijft
+    assert len(list(folder.glob("mediaguard-update-*.json"))) == len(over)
