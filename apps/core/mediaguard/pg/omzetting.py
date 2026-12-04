@@ -3,7 +3,10 @@
 Draait als subproces van de bewaker (``python -m mediaguard.pg.omzetting``, uid 568, ``nice``/
 ``ionice``), met PostgreSQL in de omzettingsconfiguratie en de diensten gestopt. Stappen:
 
-1. ruimtecontrole (werkdataset ≥ 1,2 × bron, appdata ≥ 3 × bron + max_wal_size + 1 GB);
+1. ruimtecontrole (werkdataset ≥ 1,2 × bron, appdata ≥ 3 × bron + max_wal_size + 1 GB, plus
+   1 × bron voor de bronset als die er nog niet is);
+1b. bronset (§3.1): een ruwe, bytegelijke kopie van de SQLite-bestanden onder
+   ``core/backups/voor-omzetting/<tijd>/``, één per bronidentiteit;
 2. werkkopie onder ``/work/mediaguard-omzetting/`` via ``sqlite_recovery.checked_database``
    (nooit op de bron) en ``integrity_check``;
 3. SQLite-migraties op de kopie (``legacy_sqlite``);
@@ -26,6 +29,7 @@ import json
 import os
 import shutil
 import sqlite3
+import stat
 import sys
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -91,11 +95,12 @@ def bron_grootte(config: Path) -> int:
     return totaal
 
 
-def ruimtecontrole(config: Path, werk: Path, *, vrij: Callable[[Path], int] | None = None) -> None:
+def ruimtecontrole(config: Path, werk: Path, *, vrij: Callable[[Path], int] | None = None,
+                   bronset_nodig: bool = False) -> None:
     vrij = vrij or (lambda p: shutil.disk_usage(p).free)
     bron = bron_grootte(config)
     nodig_werk = int(1.2 * bron)
-    nodig_app = 3 * bron + MAX_WAL + GB
+    nodig_app = 3 * bron + MAX_WAL + GB + (bron if bronset_nodig else 0)
     tekort = []
     if (v := vrij(werk)) < nodig_werk:
         tekort.append(f"werkdataset ({werk}): {v // 2**20} MB vrij, {nodig_werk // 2**20} MB "
@@ -105,6 +110,69 @@ def ruimtecontrole(config: Path, werk: Path, *, vrij: Callable[[Path], int] | No
     if tekort:
         raise OmzetFout("te weinig vrije ruimte voor de omzetting naar PostgreSQL: "
                         + "; ".join(tekort) + ". Er is niets gewijzigd.")
+
+
+BRONSET_MAP = ("core", "backups", "voor-omzetting")
+
+
+def bestaande_bronset(config: Path, ident: dict) -> Path | None:
+    for path in sorted(config.joinpath(*BRONSET_MAP).glob("*/bron.json")):
+        if path.parent.name.startswith("."):
+            continue  # onvoltooide tijdelijke map
+        with contextlib.suppress(OSError, ValueError):
+            if json.loads(path.read_text(encoding="utf-8")) == ident:
+                return path.parent
+    return None
+
+
+def bronset(config: Path, werk: Path, ident: dict) -> Path:
+    """§3.1 (vervangt ``_preupdate("upgrade")`` vóór de eerste omzetting): een ruwe kopie van
+    de SQLite-bestanden (hoofdbestand, -wal, -shm) zoals de werkkopie ze leest: alleen lezen,
+    nooit de live database openen, geen migratie, geen markering of manifest dat 1.3.8 leest.
+    De controle (integrity_check) loopt op een tweede kopie, zodat de set bytegelijk blijft.
+    Eén set per bronidentiteit; er wordt nooit een set gewist. Eigenaar: die van de kernmap."""
+    from mediaguard.maintenance.sqlite_recovery import checked_database, database_files
+
+    if (bestaand := bestaande_bronset(config, ident)) is not None:
+        return bestaand
+    basis = config.joinpath(*BRONSET_MAP)
+    basis.mkdir(parents=True, exist_ok=True, mode=0o700)
+    doel = basis / status.tijdlabel()
+    tmp = basis / f".{doel.name}.tmp"
+    tmp.mkdir(mode=0o700)  # bestaat al (zelfde seconde): fout, niets overschrijven
+    try:
+        for map_, naam in (("core", "mediaguard.db"), ("encode", "app.db")):
+            for staart in ("", "-wal", "-shm"):
+                bron = config / map_ / (naam + staart)
+                if not os.path.lexists(bron):
+                    continue
+                if not stat.S_ISREG(bron.lstat().st_mode):
+                    raise OmzetFout(f"{bron.name} is geen regulier bestand; geen bronset gemaakt")
+                (tmp / map_).mkdir(mode=0o700, exist_ok=True)
+                shutil.copyfile(bron, tmp / map_ / bron.name)
+                os.chmod(tmp / map_ / bron.name, 0o600)
+        if status.sqlite_identiteit(config) != ident:
+            raise OmzetFout("de SQLite-bron veranderde tijdens het maken van de bronset; geen "
+                            "omzetting")
+        werk.mkdir(parents=True, exist_ok=True)
+        for map_, naam in (("core", "mediaguard.db"), ("encode", "app.db")):
+            if (hoofd := tmp / map_ / naam).exists():
+                with checked_database(werk, database_files(hoofd)):
+                    pass  # zelfde controle als de werkkopie, op een kopie van de set
+        (tmp / "bron.json").write_text(json.dumps(ident), encoding="utf-8")
+        os.chmod(tmp / "bron.json", 0o600)
+        if os.geteuid() == 0:  # pragma: no cover - vereist root
+            st = os.stat(config / "core")
+            for path in (tmp, *tmp.rglob("*")):
+                os.chown(path, st.st_uid, st.st_gid)
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)  # alleen de eigen, onvoltooide kopieën
+        raise
+    for path in (tmp, *(p for p in tmp.iterdir() if p.is_dir())):
+        status._fsync_map(path)
+    os.rename(tmp, doel)
+    status._fsync_map(basis)
+    return doel
 
 
 def werkkopie(config: Path, werk: Path, encoder_migraties: Path,
@@ -405,7 +473,9 @@ def _omzetten(config: Path, werk: Path, encoder_migraties: Path, cluster,  # typ
         if any(v[2] != ident for v in stand.values()):
             raise OmzetFout("de half omgezette database hoort bij een andere bron; de bewaker "
                             "ruimt haar eerst op")
-        ruimtecontrole(config, werk, vrij=vrij)
+        ruimtecontrole(config, werk, vrij=vrij,
+                       bronset_nodig=bestaande_bronset(config, ident) is None)
+        log(f"bronset: {bronset(config, werk, ident)}")
         paden = werkkopie(config, werk, encoder_migraties, ident)
         log("werkkopie klaar")
         if meta is None:

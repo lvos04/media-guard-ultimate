@@ -794,6 +794,73 @@ def test_te_weinig_ruimte_stopt_voor_er_iets_gebeurt(omg):
     assert _meta(cl) is None  # niets aangemaakt
 
 
+def _bronsets(config: Path) -> list[Path]:
+    return sorted(p for p in config.joinpath(*omzetting.BRONSET_MAP).glob("*") if p.is_dir())
+
+
+def test_bronset_voor_de_omzetting_bytegelijk_en_bron_ongewijzigd(omg, monkeypatch):
+    """§3.1 (ronde 2b): ruwe kopie vóór de eerste omzetting, in plaats van _preupdate."""
+    cl, config, werk = omg
+    maak_kern(config, "1.3.7")
+    maak_av1(config)
+    # zoals na een harde stop van 1.3.x: -wal en -shm blijven liggen
+    script = ("import os, sqlite3, sys; c = sqlite3.connect(sys.argv[1]); "
+              "c.execute('PRAGMA wal_autocheckpoint=0'); "
+              "c.execute(\"INSERT INTO system_state VALUES ('na-stop', '1', 'nu')\"); "
+              "c.commit(); os._exit(0)")
+    subprocess.run([sys.executable, "-c", script, str(config / "core" / "mediaguard.db")],
+                   check=True)
+    assert (config / "core" / "mediaguard.db-wal").stat().st_size > 0
+    assert (config / "core" / "mediaguard.db-shm").exists()
+    ident = status.sqlite_identiteit(config)
+    bronbytes = {p.relative_to(config): p.read_bytes()
+                 for map_ in ("core", "encode") for p in (config / map_).glob("*.db*")}
+    voor = bron_afdruk(config)
+    echte, gezien = omzetting.werkkopie, []
+
+    def werkkopie(*args, **kw):
+        gezien.append(_bronsets(config))
+        return echte(*args, **kw)
+
+    monkeypatch.setattr(omzetting, "werkkopie", werkkopie)
+    zet_om(cl, config, werk)
+    assert len(gezien) == 1 and len(gezien[0]) == 1  # de set stond er vóór de werkkopie
+    (bronset,) = _bronsets(config)
+    assert not bronset.name.startswith(".")
+    kopie = {p.relative_to(bronset): p.read_bytes() for p in bronset.rglob("*.db*")}
+    assert kopie == bronbytes  # bytegelijk, ook -wal/-shm
+    assert json.loads((bronset / "bron.json").read_text()) == ident
+    assert all(p.stat().st_mode & 0o777 == (0o700 if p.is_dir() else 0o600)
+               for p in (bronset, *bronset.rglob("*")))
+    assert bron_afdruk(config) == voor  # inhoud, grootte, mtime en inode van de live SQLite
+    assert _q(cl, "SELECT value_json FROM core.system_state WHERE key = 'na-stop'") == [("1",)]
+
+
+def test_bronset_niet_opnieuw_bij_hervatten(omg):
+    cl, config, werk = omg
+    maak_kern(config, "1.3.7")
+    omzetting.na_tabel = lambda _t: (_ for _ in ()).throw(Kill("na tabel"))
+    with pytest.raises(Kill):
+        zet_om(cl, config, werk)
+    omzetting.na_tabel = lambda _t: None
+    eerste = _bronsets(config)
+    assert len(eerste) == 1
+    zet_om(cl, config, werk)
+    assert _bronsets(config) == eerste
+
+
+def test_ruimtetekort_voor_de_bronset_geen_omzetting_niets_gewist(omg):
+    cl, config, werk = omg
+    maak_kern(config, "1.3.7")
+    voor = bron_afdruk(config)
+    bron = omzetting.bron_grootte(config)
+    genoeg_zonder_set = 3 * bron + omzetting.MAX_WAL + omzetting.GB  # net te weinig voor de set
+    with pytest.raises(omzetting.OmzetFout, match="te weinig vrije ruimte"):
+        zet_om(cl, config, werk, vrij=lambda _p: genoeg_zonder_set)
+    assert _bronsets(config) == [] and bron_afdruk(config) == voor
+    assert _meta(cl) is None and not any(map(os.path.lexists, status.bestanden(config)))
+
+
 def test_disk_full_tijdens_kopieren_probleem_niets_gewist_bron_heel(omg, monkeypatch):
     cl, config, werk = omg
     maak_kern(config, "1.3.7")
