@@ -158,6 +158,13 @@ def vul(pg, db: sqlite3.Connection, schema_: str, doel: dict, k: dict) -> dict[s
 def controleer(db: sqlite3.Connection, vers: sqlite3.Connection, schema_: str, doel: dict,
                k: dict, gelezen: dict[str, tuple]) -> None:
     fouten = []
+    in_138 = {r[0] for r in vers.execute("SELECT name FROM sqlite_master WHERE type = 'table' "
+                                        "AND name NOT LIKE 'sqlite_%'")}
+    in_pg = {t.split(".", 1)[1] for t in doel if t.startswith(schema_ + ".")}
+    if in_138 != in_pg:  # geen 1.3.8-tabel stil leeg exporteren
+        fouten.append(f"{schema_}: tabellen wijken af (alleen in 1.3.8: "
+                      f"{sorted(in_138 - in_pg)}, alleen in PostgreSQL: "
+                      f"{sorted(in_pg - in_138)})")
     if master(db) != master(vers):
         fouten.append(f"{schema_}: sqlite_master wijkt af van een verse 1.3.8-database")
     if db.execute("PRAGMA user_version").fetchone() != vers.execute(
@@ -199,6 +206,16 @@ def _fsync_mappen(config: Path) -> None:
     for map_ in ("core", "encode"):
         if (config / map_).is_dir():
             status._fsync_map(config / map_)
+
+
+def _vrij_label(config: Path) -> str:
+    """Een tijdlabel zonder bestaande map in voor-terugzetten (geen vreemde back-up mengen)."""
+    basis, label = config / "core" / "backups" / "voor-terugzetten", status.tijdlabel()
+    kandidaat, n = label, 1
+    while os.path.lexists(basis / kandidaat) or os.path.lexists(basis / f".{kandidaat}.tmp"):
+        n += 1
+        kandidaat = f"{label}-{n}"
+    return kandidaat
 
 
 def omwisselen(config: Path, paden: dict[str, Path], journaal: dict) -> None:
@@ -246,11 +263,19 @@ def ruim_op(config: Path, cluster) -> list[str]:  # type: ignore[no-untyped-def]
     if journaal is not None:
         with status.verbind(cluster) as conn:
             meta = status.lees_meta(conn)
-            if meta and (meta.get("export") or {}).get("export_id") == journaal["export_id"]:
+            if voltooid(config, journaal["export_id"]):
+                # het hoofdbestand draagt de export: voltooid, §3.3 beslist (§4.3 punt 8)
+                log.append("export was voltooid; alleen het journaal opgeruimd")
+            elif meta and (meta.get("export") or {}).get("export_id") == journaal["export_id"]:
                 status.trek_export_in(config, conn, meta)  # hoofdbestand → kopie → pg_meta
                 log.append("onderbroken export ingetrokken (pg_meta was al bijgewerkt); de "
                            "geëxporteerde SQLite blijft staan, de originelen staan in "
                            f"backups/voor-terugzetten/{journaal['label']}")
+            elif meta and meta.get("export") is None and \
+                    meta.get("sqlite") == status.sqlite_identiteit(config):
+                # achterhaald journaal (al teruggedraaid of ingetrokken): alleen weghalen
+                log.append("journaal van een onderbroken export opgeruimd; de SQLite-bestanden "
+                           "hebben de stand van het token")
             else:
                 _draai_terug(config, journaal)
                 log.append("onderbroken export teruggedraaid: de originele SQLite-bestanden "
@@ -258,6 +283,13 @@ def ruim_op(config: Path, cluster) -> list[str]:  # type: ignore[no-untyped-def]
         status.verwijder_bestand(config.joinpath(*JOURNAAL))
     shutil.rmtree(config.joinpath(*EXPORT_MAP), ignore_errors=True)  # alleen eigen werkkopieën
     return log
+
+
+def voltooid(config: Path, export_id: str | None = None) -> bool:
+    """Draagt het hoofdbestand een export (met dit ``export_id``)? Dan mag 1.3.8 schrijven."""
+    token = status.lees_bestand(status.bestanden(config)[0])
+    uit = token.get("export") if isinstance(token, dict) else None
+    return isinstance(uit, dict) and (export_id is None or uit.get("export_id") == export_id)
 
 
 def bij_start(config: Path, cluster) -> list[str]:  # type: ignore[no-untyped-def]
@@ -333,7 +365,7 @@ def exporteer(config: Path, encoder_migraties: Path, cluster, *,  # type: ignore
             finally:
                 os.close(fd)
         status.na_stap("geverifieerd")
-        omwisselen(config, paden, {"export_id": export["export_id"], "label": status.tijdlabel(),
+        omwisselen(config, paden, {"export_id": export["export_id"], "label": _vrij_label(config),
                                    "staging": str(staging),
                                    "export_inode": {s: os.lstat(p).st_ino
                                                     for s, p in paden.items()}})

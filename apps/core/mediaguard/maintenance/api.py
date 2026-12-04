@@ -679,16 +679,18 @@ class PgExportBody(BaseModel):
 
 
 @router.get("/backups/terug-naar-1-3")
-def pg_export_status(_: Principal = Depends(require_viewer),
+def pg_export_status(principal: Principal = Depends(require_viewer),
                      ctx: AppContext = Depends(get_app_context)) -> dict[str, Any]:
     """Terug naar 1.3.x (MG-140 §4.3): kan het (kern op PostgreSQL), staat er een verzoek en
     wat was de laatste uitkomst?"""
     from mediaguard.pg import export
 
     core = ctx.settings.data_dir
+    uitkomst = export.lees_uitkomst(core)
+    if uitkomst and principal.role != "admin":  # de melding kan paden bevatten
+        uitkomst = {k: v for k, v in uitkomst.items() if k != "melding"}
     return {"beschikbaar": bool(os.environ.get("MG_PG_DSN")),
-            "verzoek": (core / export.VERZOEK[1]).exists(),
-            "uitkomst": export.lees_uitkomst(core)}
+            "verzoek": (core / export.VERZOEK[1]).exists(), "uitkomst": uitkomst}
 
 
 @router.post("/backups/terug-naar-1-3")

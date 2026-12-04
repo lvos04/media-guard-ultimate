@@ -1774,7 +1774,10 @@ def _export_subproces(env: dict[str, str], config: Path, stop: threading.Event) 
     from mediaguard.pg import export
     from mediaguard.pg.cluster import Cluster
 
-    export.schrijf_uitkomst(config, "bezig", "de diensten zijn gestopt; de export loopt")
+    try:
+        export.schrijf_uitkomst(config, "bezig", "de diensten zijn gestopt; de export loopt")
+    except OSError as exc:  # er is nog niets veranderd: gewoon weer starten op PostgreSQL
+        return f"export niet begonnen: {exc}"
     code, reden = _pg_subproces(env, stop, "mediaguard.pg.export", [
         "--config", str(config), "--encoder-migrations", str(encoder_migrations(env))])
     if code == 0:
@@ -1784,6 +1787,9 @@ def _export_subproces(env: dict[str, str], config: Path, stop: threading.Event) 
             else (reden or f"code {code}")[:500])
     for regel in export.ruim_op(config, Cluster.from_env(env)):
         print(f"[mediaguard] {regel}", flush=True)
+    if export.voltooid(config):  # gestopt na het hoofdbestand: de export staat (§3.5)
+        export.schrijf_uitkomst(config, "klaar", EXPORT_KLAAR)
+        return None
     export.schrijf_uitkomst(config, "mislukt", f"{fout}. Er is niets veranderd; de app draait "
                             "verder op PostgreSQL.")
     return fout

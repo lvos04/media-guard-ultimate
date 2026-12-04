@@ -233,6 +233,88 @@ def test_kill_tijdens_de_export_laat_pg_bruikbaar_en_token_zonder_export(exp, st
     assert any("export" in regel for regel in besluit.log) or stap == "geverifieerd"
 
 
+_KILL_START = """
+import os, signal, sys
+from pathlib import Path
+from mediaguard.pg import export, status
+from mediaguard.pg.cluster import Cluster
+stap, config = sys.argv[1], Path(sys.argv[2])
+def dood():
+    os.kill(os.getpid(), signal.SIGKILL)
+status.na_stap = lambda s: dood() if s == stap else None
+echt = status.verwijder_bestand
+def weg(path):
+    if stap == "journaal-weg" and path.name == export.JOURNAAL[-1]:
+        dood()
+    return echt(path)
+status.verwijder_bestand = weg
+status.beslis(config, Cluster.from_env(os.environ))
+"""
+
+
+@pytest.mark.parametrize(("eerste", "tweede"), [
+    ("omgewisseld", "journaal-weg"), ("pg_meta", "pg_meta"), ("kopie", "hoofdbestand"),
+    ("kopie", "kopie"), ("kopie", "pg_meta"), ("kopie", "journaal-weg")])
+def test_tweede_kill_tijdens_het_opruimen_laat_pg_bruikbaar(exp, eerste, tweede):
+    """Review S6: een kill tijdens de export én daarna een kill tijdens het opruimen bij de
+    start (intrekken of terugdraaien); de derde start kiest PG met ``export: null``."""
+    cl, config, werk = exp
+    maak_kern(config, "1.3.7")
+    maak_av1(config)
+    zet_om(cl, config, werk)
+    origineel = _inhoud(bron_afdruk(config))
+    assert _export_proces(cl, config, kill_na=eerste).returncode == -signal.SIGKILL
+    env = {**os.environ, "MG_AIO_CONFIG": str(config), "MG_PG_BIN": str(cl.bin),
+           "MG_PG_SOCKET_DIR": str(cl.socket_dir),
+           "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
+    tweede_start = subprocess.run([sys.executable, "-c", _KILL_START, tweede, str(config)],
+                                  env=env, capture_output=True, text=True, timeout=300,
+                                  check=False)
+    assert tweede_start.returncode == -signal.SIGKILL, tweede_start.stderr[-2000:]
+    besluit = status.beslis(config, cl)
+    assert besluit.soort == "pg", besluit
+    meta = _meta(cl)
+    assert meta["export"] is None and meta["sqlite"] == status.sqlite_identiteit(config)
+    assert _token_1_3_8(config) == ("geen export", None)
+    assert not config.joinpath(*export.JOURNAAL).exists()
+    bewaard = {f"{p.parent.name}/{p.name}": hashlib.sha256(p.read_bytes()).hexdigest()
+               for set_ in _voor_terugzetten(config) for p in set_.rglob("*") if p.is_file()}
+    live = _inhoud(bron_afdruk(config))
+    assert all(bewaard.get(n) == h or live.get(n) == h for n, h in origineel.items())
+
+
+def test_kill_na_hoofdbestand_en_1_3_8_schreef_geeft_nieuwe_omzetting(exp):
+    """§4.3 punt 8: de export was voltooid (hoofdbestand), alleen het journaal bleef staan;
+    1.3.8 schreef erop. 1.4.0 zet opnieuw om, zonder conflictpagina en zonder verlies."""
+    cl, config, werk = exp
+    maak_kern(config, "1.3.7")
+    zet_om(cl, config, werk)
+    assert _export_proces(cl, config, kill_na="hoofdbestand").returncode == -signal.SIGKILL
+    assert config.joinpath(*export.JOURNAAL).exists()
+    assert _token_1_3_8(config)[0] is None  # 1.3.8 mag schrijven
+    schrijf_state(config, "door-1.3.8", '"ja"')
+    besluit = status.beslis(config, cl)
+    assert besluit.soort == "omzetten", besluit
+    assert not config.joinpath(*export.JOURNAAL).exists()
+    cl.ensure_roles()
+    zet_om(cl, config, werk)
+    assert _q(cl, "SELECT value_json FROM core.system_state WHERE key='door-1.3.8'") == \
+        [('"ja"',)]
+
+
+def test_controle_weigert_een_1_3_8_tabel_zonder_pg_tegenhanger(exp):
+    cl, config, werk = exp
+    maak_kern(config, "1.3.7")
+    zet_om(cl, config, werk)
+    vers = export.leeg_schema(Path(tempfile.mkdtemp(dir=werk)), config, ENCODER_MIGRATIES)
+    with status.verbind(cl) as conn:
+        doel = omzetting.doeltabellen(conn)
+    doel.pop("core.policy_profiles")
+    with _sqlite(vers["core"]) as db, _sqlite(vers["core"]) as ref, \
+            pytest.raises(export.ExportFout, match="alleen in 1.3.8: \\['policy_profiles'\\]"):
+        export.controleer(db, ref, "core", doel, omzetting.kaart(), {})
+
+
 def test_export_weigert_bij_sessies_van_diensten_en_wijzigt_niets(exp):
     import psycopg
 
@@ -437,7 +519,10 @@ def test_1_3_8_leest_en_schrijft_de_export(exp):
                           "apps/core/mediaguard", "services/encoder/app/migrations"],
                          capture_output=True, check=False)
     if git.returncode:
-        pytest.skip("origin/hotfix-1.3.8 staat niet in deze kloon (ondiepe CI-checkout)")
+        reden = "origin/hotfix-1.3.8 staat niet in deze kloon (ci.yml haalt hem op)"
+        if os.environ.get("MG_PG_VERPLICHT") == "1":
+            pytest.fail(reden)
+        pytest.skip(reden)
     bron.mkdir()
     with tempfile.TemporaryFile() as tar:
         tar.write(git.stdout)
@@ -463,3 +548,22 @@ def test_1_3_8_leest_en_schrijft_de_export(exp):
                 n += tabel == "core.system_state"  # + pg_export
                 assert tellingen[tabel.split(".", 1)[1]] == n, tabel
 
+
+
+def test_exportsubproces_melding_en_voltooide_export(tmp_path, monkeypatch):
+    """Zonder PostgreSQL: 'bezig' niet te schrijven → niets begonnen (diensten weer starten);
+    subproces gekild na het hoofdbestand → de export staat, dus 'klaar' (geparkeerd)."""
+    stop = threading.Event()
+
+    def vol(*_a):
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as m:
+        m.setattr(export, "schrijf_uitkomst", vol)
+        assert aio._export_subproces({}, tmp_path, stop).startswith("export niet begonnen")
+    monkeypatch.setattr(aio, "_pg_subproces", lambda *_a: (-9, ""))
+    monkeypatch.setattr(export, "ruim_op", lambda *_a: [])
+    monkeypatch.setattr(export, "voltooid", lambda *_a: True)
+    (tmp_path / "core").mkdir()
+    assert aio._export_subproces({}, tmp_path, stop) is None
+    assert export.lees_uitkomst(tmp_path / "core")["status"] == "klaar"

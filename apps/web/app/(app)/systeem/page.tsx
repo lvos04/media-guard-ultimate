@@ -206,7 +206,7 @@ function BundleCard() {
 }
 
 
-interface PgExportStatus { beschikbaar: boolean; verzoek: boolean; uitkomst?: { status: string; melding: string; op: string } | null }
+interface PgExportStatus { beschikbaar: boolean; verzoek: boolean; uitkomst?: { status: string; melding?: string; op: string } | null }
 
 /** Terug naar 1.3.x (MG-140 §4.3): alleen het verzoek; de bewaker stopt de diensten, exporteert naar SQLite en start niet opnieuw. */
 function PgExportCard() {
@@ -224,7 +224,7 @@ function PgExportCard() {
             <div className="list-row"><div className="list-main">
               <div className="list-title">{s.verzoek ? t("system.pgExport.requested") : t("system.pgExport.ready")}</div>
               <div className="list-sub">{t("system.pgExport.explain")}</div>
-              {s.uitkomst ? <div className="list-sub" role={s.uitkomst.status === "mislukt" ? "alert" : undefined}>{t("system.pgExport.last", { when: dateTime(s.uitkomst.op), status: s.uitkomst.status })} · {s.uitkomst.melding}</div> : null}
+              {s.uitkomst ? <div className="list-sub" role={s.uitkomst.status === "mislukt" ? "alert" : undefined}>{t("system.pgExport.last", { when: dateTime(s.uitkomst.op), status: s.uitkomst.status })}{s.uitkomst.melding ? ` · ${s.uitkomst.melding}` : null}</div> : null}
             </div></div>
             <div className="list-row">
               <Button size="sm" variant="danger" disabled={!can("admin") || s.verzoek} onClick={() => setOpen(true)}>{t("system.pgExport.action")}</Button>

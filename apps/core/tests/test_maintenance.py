@@ -122,3 +122,9 @@ def test_terug_naar_1_3_alleen_op_pg_met_bevestiging_als_beheerder(client, ctx, 
     assert json.loads(pad.read_text())["door"] == "user:admin"
     staat = viewer_client.get("/api/v1/backups/terug-naar-1-3").json()
     assert staat["beschikbaar"] and staat["verzoek"] and staat["uitkomst"] is None
+    ctx.settings.data_dir.joinpath(export.UITKOMST[1]).write_text(json.dumps(
+        {"status": "mislukt", "melding": "fout in /een/pad", "op": "nu"}))
+    staat = viewer_client.get("/api/v1/backups/terug-naar-1-3").json()
+    assert staat["uitkomst"]["status"] == "mislukt" and "melding" not in staat["uitkomst"]
+    staat = client.get("/api/v1/backups/terug-naar-1-3").json()
+    assert staat["uitkomst"]["melding"] == "fout in /een/pad"  # alleen voor beheerders
