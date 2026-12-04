@@ -163,10 +163,14 @@ def test_upgrade_vlak_voor_het_slot_ruimt_om_0415_op(ctx):  # type: ignore[no-un
     assert housekeeping.due_now(ctx, now + timedelta(minutes=1))
 
 
-def test_opnieuw_upgraden_na_terugzetten_wacht_weer_een_nacht(ctx):  # type: ignore[no-untyped-def]
+def test_opnieuw_upgraden_na_terugzetten_wacht_weer_een_nacht(ctx, monkeypatch):  # type: ignore[no-untyped-def]
     # upgradebewijs 1.2.2 (schemaproef): 1.2.2 op de geüpgradede database herschrijft
     # app.version naar 1.2.2; de nieuwe upgrade krijgt dan een verse first_seen
     middag = datetime.now().astimezone().replace(hour=13, minute=0, second=0, microsecond=0)
+    # klok vast: de nieuwe start valt om 12:55, niet op de echte tijd (tussen 00:00 en 04:15 rood)
+    from mediaguard import notices
+    monkeypatch.setattr(notices, "utcnow", lambda: (middag - timedelta(minutes=5)).astimezone(
+        UTC).isoformat(timespec="seconds"))
     ctx.state_set("app.version", {"version": "1.2.2", "previous": __version__,
                                   "fresh_install": False, "first_seen": OUD})
     ctx.db.execute("INSERT INTO hook_decisions(ts,instance_id,hook,decision) VALUES (?,?,?,?)",
