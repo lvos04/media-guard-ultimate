@@ -25,7 +25,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from mediaguard import __version__
+from mediaguard import __version__, jobs
 from mediaguard.audit import audit
 from mediaguard.auth import Principal, require_admin, require_operator, require_viewer
 from mediaguard.context import AppContext, get_app_context
@@ -117,6 +117,8 @@ def create_backup(ctx: AppContext, *, kind: str = "manual",
 
 
 def _create_backup(ctx: AppContext, kind: str, actor: str) -> dict[str, Any]:
+    if on_pg(ctx):
+        return _create_dump(ctx, kind, actor)
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     target = _backup_dir(ctx) / f"mediaguard-{kind}-{stamp}.db"
     part = target.with_name(target.name + ".part")
@@ -163,6 +165,113 @@ def _create_backup(ctx: AppContext, kind: str, actor: str) -> dict[str, Any]:
 
             logging.getLogger(__name__).exception("oude back-ups opruimen mislukt")
     return meta
+
+
+# -- PostgreSQL (MG-140 S7a, ontwerp §5) ---------------------------------------------------------
+HERSTELTEST_JOB = "backup.hersteltest"
+jobs.EXCLUSIVE_TYPES.add(HERSTELTEST_JOB)  # naast het flock-slot: de runner start er één tegelijk
+DUMP_SUFFIX = ".dump"
+
+
+def on_pg(ctx: AppContext) -> bool:
+    return getattr(ctx.db, "DIALECT", "sqlite") == "postgres"
+
+
+def _write_meta(target: Path, meta: dict[str, Any]) -> None:
+    meta_file = target.with_suffix(".json")
+    tmp = meta_file.with_name(meta_file.name + ".part")
+    tmp.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    os.replace(tmp, meta_file)
+
+
+def _create_dump(ctx: AppContext, kind: str, actor: str) -> dict[str, Any]:
+    """``pg_dump`` naar ``.dump.part``, dan de echte naam en de metadata; de hersteltest is
+    daarna een job (§5.2). Geen kopie van de AV1-database: de dump dekt het schema encode."""
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    target = _backup_dir(ctx) / f"mediaguard-{kind}-{stamp}{DUMP_SUFFIX}"
+    part = target.with_name(target.name + ".part")
+    try:
+        made = restore_trial.maak_dump(ctx.db.dsn, part)  # type: ignore[attr-defined]
+        os.replace(part, target)
+        meta = {"file": target.name, "kind": kind, "created_at": utcnow(),
+                "sha256": _sha256(target), "size": target.stat().st_size,
+                "integrity_ok": True, **made, "app_version": __version__, "hersteltest": None}
+        _write_meta(target, meta)
+    except (OSError, restore_trial.PgFout) as exc:
+        _remove_backup(target)
+        raise BackupError(_backup_error_nl(exc)) from exc
+    audit(ctx.db, actor=actor, action="backup.create", target_type="backup", target_id=target.name,
+          new_value={"sha256": meta["sha256"], "integrity_ok": True})
+    queue_check(ctx, target.name, str(meta["sha256"]), actor=actor)
+    return meta
+
+
+def queue_check(ctx: AppContext, name: str, sha256: str, *, actor: str = "system",
+                again: bool = False) -> int:
+    """Hersteltest als job; ontdubbeld op sha256. ``again``: ook na een eerdere uitkomst."""
+    key = f"{HERSTELTEST_JOB}:{sha256}"
+    if again:
+        ctx.db.execute("UPDATE jobs SET idempotency_key=NULL WHERE idempotency_key=? "
+                       "AND status='succeeded'", (key,))
+    return jobs.enqueue(ctx.db, HERSTELTEST_JOB, {"file": name, "sha256": sha256},
+                        target_type="backup", target_id=name, priority=1000,
+                        idempotency_key=key, created_by=actor)
+
+
+def _dump_path(ctx: AppContext, name: str) -> Path | None:
+    if "/" in name or "\\" in name or not name.startswith("mediaguard-") \
+            or not name.endswith(DUMP_SUFFIX):
+        return None
+    path = _backup_dir(ctx) / name
+    return path if path.is_file() and not path.is_symlink() else None
+
+
+def dump_ok(meta: dict[str, Any] | None) -> bool | None:
+    """Uitkomst van de hersteltest uit de metadata; ``None`` zolang die nog niet liep."""
+    if not meta:
+        return False
+    test = meta.get("hersteltest")
+    if not isinstance(test, dict):
+        return None
+    return test.get("ok") is True and bool(meta.get("sha256")) \
+        and test.get("sha256") == meta.get("sha256")
+
+
+def run_dump_check(ctx: AppContext, name: str) -> dict[str, Any]:
+    """In een werkdraad (nooit op de event loop): flock, wegwerpcluster, uitkomst in de
+    metadata. Na een gelukte test van een automatische dump: oude dumps opruimen."""
+    path = _dump_path(ctx, name)
+    meta = _meta(path) if path is not None else None
+    if path is None or not meta:
+        return {"ok": False, "melding": "back-up of metadata bestaat niet meer"}
+    result = restore_trial.hersteltest(path, meta, restore_trial.werkmap(
+        ctx.settings.quarantine_dir))
+    current = _meta(path)
+    if current and current.get("sha256") == meta.get("sha256"):
+        _write_meta(path, {**current, "hersteltest": result})
+    if result["ok"] and meta.get("kind") == "auto":
+        try:
+            _prune_dumps(ctx)
+        except OSError:
+            logging.getLogger(__name__).exception("oude back-ups opruimen mislukt")
+    return result
+
+
+def _prune_dumps(ctx: AppContext) -> dict[str, int]:
+    """Als :func:`_prune`, voor dumps: alleen dumps met een gelukte hersteltest tellen.
+    Back-ups van vóór 1.4.0 (``.db``) blijven altijd staan."""
+    intact = {d.name: _stamp(d, d.with_suffix(".json"))
+              for d in sorted(_backup_dir(ctx).glob(f"mediaguard-auto-*{DUMP_SUFFIX}"))
+              if _published(d) and dump_ok(_meta(d)) and _intact(d)}
+    with ctx.db.startup_lock():  # niet tijdens een terugzetactie; nu alleen opruimen
+        return _prune(ctx, intact=intact, suffix=DUMP_SUFFIX)
+
+
+@jobs.job_handler(HERSTELTEST_JOB)
+async def _dump_check_job(job: jobs.JobContext) -> dict[str, Any]:
+    import asyncio
+
+    return await asyncio.to_thread(run_dump_check, job.app, str(job.payload.get("file") or ""))
 
 
 def _backup_error_nl(exc: BaseException) -> str:
@@ -252,7 +361,7 @@ def _auto_day(db: Path) -> str:
 
 
 def _prune(ctx: AppContext, now: float | None = None, *,
-           intact: dict[str, tuple] | None = None) -> dict[str, int]:
+           intact: dict[str, tuple] | None = None, suffix: str = ".db") -> dict[str, int]:
     """Bewaar de nieuwste N *gecontroleerde* automatische back-ups. Niet-gecontroleerde
     (half, afgekapt of zonder metadata) tellen niet mee en verdwijnen na een uur; ze kunnen
     zo nooit een goede back-up wegdrukken. ``intact``: vóór het startslot getest en met
@@ -265,7 +374,7 @@ def _prune(ctx: AppContext, now: float | None = None, *,
     folder = _backup_dir(ctx)
     good: list[Path] = []
     removed = {"old": 0, "broken": 0, "partial": 0}
-    for db in sorted(folder.glob("mediaguard-auto-*.db")):
+    for db in sorted(folder.glob(f"mediaguard-auto-*{suffix}")):
         if ".encode-" in db.name:
             continue
         meta = _meta(db)
@@ -382,18 +491,21 @@ def _save_checks(state: dict[str, Any]) -> None:
 
 
 def _checked(ctx: AppContext, key: str, stamp: tuple, check: Any, *,
-             wait: bool = False) -> bool | None:
+             wait: bool = False, start: bool = True) -> bool | None:
     """Laatst bekende uitkomst van de hersteltest, of ``None`` terwijl die nog loopt.
 
     De lijst wacht nooit op een hersteltest: die kost bij een back-up van honderden MB's
     minuten en hield zo de threadpool (en daarmee ook de hooks) bezet. Een nieuwe test start
-    alleen zonder uitkomst voor precies deze bytes; ``wait`` wacht op die uitkomst."""
+    alleen zonder uitkomst voor precies deze bytes; ``wait`` wacht op die uitkomst.
+    ``start=False`` (PostgreSQL): alleen de bewaarde uitkomst, nooit een nieuwe test."""
     state = _check_state(ctx)
     stamp = _norm(stamp)
     with state["lock"]:
         hit = state["done"].get(key)
         if hit is not None and hit[0] == stamp:
             return hit[1]
+        if not start:
+            return None
         if state["running"] != (key, stamp):  # loopt al: niet nog eens achteraan zetten
             state["todo"][key] = (stamp, check)
         if not state["busy"]:
@@ -456,26 +568,34 @@ def _run_checks(state: dict[str, Any]) -> None:
 
 
 def _backup_ok(ctx: AppContext, db: Path, meta: dict[str, Any] | None = None, *,
-               wait: bool = False) -> bool | None:
+               wait: bool = False, start: bool = True) -> bool | None:
     """Hersteltest van een gewone back-up, met de bewaarde uitkomst als die er is."""
     meta = _meta(db) if meta is None else meta
     if not meta or meta.get("integrity_ok") is not True:
         return False
     return _checked(ctx, db.name, _stamp(db, db.with_suffix(".json")),
-                    lambda: verified(db, dict(meta)), wait=wait)
+                    lambda: verified(db, dict(meta)), wait=wait, start=start)
 
 
-def _check_fields(ok: bool | None, good_nl: str, bad_nl: str) -> dict[str, Any]:
+PENDING_NL = "Hersteltest loopt op de achtergrond; vernieuw de lijst straks"
+
+
+def _check_fields(ok: bool | None, good_nl: str, bad_nl: str,
+                  pending_nl: str = PENDING_NL) -> dict[str, Any]:
     return {"verified": ok, "verification": {True: "ok", False: "mislukt"}.get(ok, "bezig"),
-            "verified_nl": good_nl if ok else bad_nl if ok is False else
-            "Hersteltest loopt op de achtergrond; vernieuw de lijst straks"}
+            "verified_nl": good_nl if ok else bad_nl if ok is False else pending_nl}
+
+
+NOT_ON_PG_NL = "Geen nieuwe hersteltest: deze back-up is van vóór 1.4.0 (SQLite)"
 
 
 @router.get("/backups")
 def list_backups(_: Principal = Depends(require_viewer),
                  ctx: AppContext = Depends(get_app_context)) -> list[dict[str, Any]]:
     """Gewone back-ups én de sets van vóór een update (nieuwste eerst). Alleen metadata; de
-    hersteltest loopt apart op de achtergrond (``verification``: ok, mislukt of bezig)."""
+    hersteltest loopt apart op de achtergrond (``verification``: ok, mislukt of bezig). Op
+    PostgreSQL start de lijst nooit een test: een dump krijgt zijn uitkomst van de job."""
+    pg = on_pg(ctx)
     out = []
     for meta in sorted(_backup_dir(ctx).glob("mediaguard-*.json"), reverse=True):
         if ".encode-" in meta.name:
@@ -487,13 +607,25 @@ def list_backups(_: Principal = Depends(require_viewer),
         if not isinstance(row, dict):
             continue
         name = str(row.get("file") or meta.with_suffix(".db").name)
-        db = meta.with_suffix(".db")
-        ok = _backup_ok(ctx, db, row)
         # 'name'/'id' zijn wat de web-UI in de downloadlink gebruikt (was: /backups/undefined)
-        row.update(name=name, id=name,
-                   download_path=f"/api/v1/backups/{name}/download", restore_mode="direct",
-                   **_check_fields(ok, "Hersteltest geslaagd", "Hersteltest mislukt of "
-                                   "bestand onvolledig: maak een nieuwe back-up"))
+        row.update(name=name, id=name, download_path=f"/api/v1/backups/{name}/download",
+                   restore_mode="handmatig" if pg else "direct")
+        if name.endswith(DUMP_SUFFIX):
+            test = row.get("hersteltest")
+            row.update(_check_fields(
+                dump_ok(row), "Hersteltest gelukt",
+                "Hersteltest mislukt: " + str(test.get("melding") if isinstance(test, dict)
+                                              else "onbekend"),
+                "Hersteltest staat in de wachtrij; vernieuw de lijst straks"))
+        elif pg:
+            row.update(label_nl="Van vóór 1.4.0", **_check_fields(
+                _backup_ok(ctx, meta.with_suffix(".db"), row, start=False),
+                "Hersteltest gelukt (van vóór 1.4.0)", "Hersteltest mislukt of bestand "
+                "onvolledig", NOT_ON_PG_NL))
+        else:
+            row.update(_check_fields(_backup_ok(ctx, meta.with_suffix(".db"), row),
+                                     "Hersteltest geslaagd", "Hersteltest mislukt of "
+                                     "bestand onvolledig: maak een nieuwe back-up"))
         out.append(row)
     out.extend(_pre_update_rows(ctx))
     out.sort(key=lambda r: str(r.get("created_at") or ""), reverse=True)
@@ -518,13 +650,15 @@ def _pre_update_rows(ctx: AppContext) -> list[dict[str, Any]]:
 
     pending = preupdate.pending(ctx.settings.data_dir) or {}
     core = ctx.settings.data_dir
+    start = not on_pg(ctx)  # op PostgreSQL nooit een proef vanuit de lijst (§5.2)
     staged = False
     if pending:
         manual = preupdate.manual_choice_pending(core)
         staged = _checked(ctx, "klaargezet:" + str(pending.get("set")),
                           _stamp(core / preupdate.STAGE_MARKER, core / preupdate.COMMIT_ORIGIN)
                           + (manual, int(time.time() // 60)),  # klaarzetten verloopt
-                          lambda: preupdate.staged_status(core, manual=manual) is True)
+                          lambda: preupdate.staged_status(core, manual=manual) is True,
+                          start=start)
     aio = maint_status.under_supervisor(ctx)
     rows = []
     for st in preupdate.list_sets(_backup_dir(ctx) / preupdate.FOLDER):
@@ -538,14 +672,15 @@ def _pre_update_rows(ctx: AppContext) -> list[dict[str, Any]]:
         path = _backup_dir(ctx) / preupdate.FOLDER / name
         ok = (_checked(ctx, name, _stamp(path, path / "meta.json",
                               path / preupdate.LEGACY_KEY_META),
-                       lambda path=path: _set_ok(core, path))
+                       lambda path=path: _set_ok(core, path), start=start)
               if st.get("integrity_ok") is True else False)
         rows.append({
             **{k: v for k, v in st.items() if k != "files"},
             "file": name, "id": name, "kind": "pre-update", "label_nl": label,
             "download_path": f"/api/v1/backups/{name}/download",
             **_check_fields(ok, "Proefherstel gelukt, " + encoder,
-                            "Herstelbaarheid van de set is niet bevestigd"),
+                            "Herstelbaarheid van de set is niet bevestigd",
+                            PENDING_NL if start else NOT_ON_PG_NL),
             "restore_mode": "bij-stoppen" if aio else "handmatig",
             "staged": pending.get("set") == name and staged is True,
             "restore_nl": "Wordt teruggezet als de app stopt; daarna kun je in TrueNAS de "
@@ -566,13 +701,31 @@ def backup_now(principal: Principal = Depends(require_operator),
 @router.post("/backups/{name}/hersteltest")
 def retest_backup(name: str, principal: Principal = Depends(require_operator),
                   ctx: AppContext = Depends(get_app_context)) -> dict[str, Any]:
-    """Nieuwe hersteltest op verzoek; de lijst toont tot dan 'bezig'."""
+    """Nieuwe hersteltest op verzoek; de lijst toont tot dan 'bezig'. Op PostgreSQL alleen
+    een job in de wachtrij (één knop, §5.2)."""
+    if on_pg(ctx):
+        return _retest_dump(ctx, name, principal)
     if _pre_update_path(ctx, name) is None:
         _backup_path(ctx, name)
     forget_check(ctx, name)
     audit(ctx.db, actor=principal.actor, action="backup.retest", target_type="backup",
           target_id=name)
     return {"ok": True, "message_nl": "Hersteltest aangevraagd; vernieuw de lijst straks"}
+
+
+def _retest_dump(ctx: AppContext, name: str, principal: Principal) -> dict[str, Any]:
+    if _pre_update_path(ctx, name) is not None or not name.endswith(DUMP_SUFFIX):
+        raise HTTPException(409, NOT_ON_PG_NL)
+    path = _backup_path(ctx, name)
+    meta = _meta(path)
+    if not meta or not meta.get("sha256"):
+        raise HTTPException(409, "De metadata van deze back-up ontbreekt")
+    _write_meta(path, {**meta, "hersteltest": None})
+    job = queue_check(ctx, name, str(meta["sha256"]), actor=principal.actor, again=True)
+    audit(ctx.db, actor=principal.actor, action="backup.retest", target_type="backup",
+          target_id=name)
+    return {"ok": True, "job_id": job,
+            "message_nl": "Hersteltest in de wachtrij gezet; vernieuw de lijst straks"}
 
 
 def _pre_update_path(ctx: AppContext, name: str) -> Path | None:
@@ -588,7 +741,7 @@ def _pre_update_path(ctx: AppContext, name: str) -> Path | None:
 
 def _backup_path(ctx: AppContext, name: str) -> Path:
     if "/" in name or "\\" in name or not name.startswith("mediaguard-") \
-            or not name.endswith(".db"):
+            or not name.endswith((".db", DUMP_SUFFIX)):
         raise HTTPException(422, "Ongeldige back-upnaam")
     path = _backup_dir(ctx) / name
     if not path.exists():
@@ -754,6 +907,9 @@ def _restore_backup(name: str, body: RestoreBody, request: Request, principal: P
     path = _backup_path(ctx, name)
     if body.confirm != name:
         raise HTTPException(422, "Bevestiging komt niet overeen met de back-upnaam")
+    if on_pg(ctx) or path.suffix == DUMP_SUFFIX:
+        raise HTTPException(409, "Terugzetten vanuit de app kan op PostgreSQL nog niet. Gebruik "
+                                 "de herstelbundel volgens docs/DATA_RECOVERY.md.")
     meta_file = path.with_suffix(".json")
     if meta_file.exists():
         meta = json.loads(meta_file.read_text(encoding="utf-8"))
@@ -1310,6 +1466,14 @@ async def startup(ctx: AppContext) -> None:
         # alleen herstarten na een onverwachte fout; de back-up heeft een eigen leeftijdscontrole
         ctx.services["backup_task"] = taskwatch.spawn(
             ctx, "backup", _daily_backup_loop, label_nl="Back-up en nachtonderhoud")
+        if on_pg(ctx):  # wees-testclusters van een harde stop (§5.2), in een werkdraad
+            import asyncio
+
+            try:
+                await asyncio.to_thread(restore_trial.ruim_op_bij_start, restore_trial.werkmap(
+                    ctx.settings.quarantine_dir))
+            except OSError:
+                logging.getLogger(__name__).exception("testclusters opruimen mislukt")
 
 
 async def shutdown(ctx: AppContext) -> None:

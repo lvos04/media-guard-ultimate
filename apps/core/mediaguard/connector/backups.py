@@ -22,7 +22,7 @@ from mediaguard.context import AppContext
 from mediaguard.instances.registry import INSTANCE_ID_RE, Instance, arr_client, list_instances
 from mediaguard.maintenance import bundle, preupdate
 from mediaguard.maintenance import status as maintenance_status
-from mediaguard.maintenance.api import BACKUP_STALE_HOURS, _meta
+from mediaguard.maintenance.api import BACKUP_STALE_HOURS, DUMP_SUFFIX, _meta, _sha256, dump_ok
 from mediaguard.migration.backupfile import inspect_backup
 from mediaguard.migration.wizard import max_backup_bytes
 from mediaguard.notify import offsite
@@ -117,7 +117,21 @@ def _matches(pattern: re.Pattern[str], value: Any) -> bool:
     return isinstance(value, str) and pattern.fullmatch(value) is not None
 
 
+def _dump_proof(path: Path, meta: dict) -> dict[str, DatabaseCopy]:
+    """PostgreSQL-dump (MG-140 S7a): bewezen door de hersteltest-job op precies deze bytes.
+    Eén dump dekt kern en AV1-engine; de velden en hun betekenis blijven gelijk."""
+    if dump_ok(meta) is not True or _sha256(path) != meta["sha256"]:
+        raise ValueError("geen gelukte hersteltest op deze bytes")
+    digest = str(meta["sha256"])
+    return {"core/mediaguard.db": DatabaseCopy(sha256=digest, schema_versions=[
+                str(v) for v in meta.get("schema_versions") or []]),
+            "encode/mediaguard.dump": DatabaseCopy(sha256=digest, schema_versions=[
+                str(v) for v in meta.get("encode_schema_versions") or []])}
+
+
 def _database_proof(core: Path, path: Path, meta: dict, is_set: bool) -> dict[str, DatabaseCopy]:
+    if path.suffix == DUMP_SUFFIX:
+        return _dump_proof(path, meta)
     if not is_set:
         regular = preupdate.trial_regular(core, path, meta, independent_encoder=True)
         return {rel: DatabaseCopy(sha256=digest, schema_versions=versions)
@@ -133,7 +147,7 @@ def _database_proof(core: Path, path: Path, meta: dict, is_set: bool) -> dict[st
 def _local_databases(ctx: AppContext, now: datetime) -> tuple[CoreCoverage, EncoderCoverage]:
     root = ctx.settings.backup_dir
     candidates = []
-    for db in root.glob("mediaguard-*.db"):
+    for db in [*root.glob("mediaguard-*.db"), *root.glob(f"mediaguard-*{DUMP_SUFFIX}")]:
         if (".encode-" not in db.name and (meta := _meta(db))
                 and (created := _time(meta.get("created_at"), now))):
             candidates.append((created, db, meta, False))
