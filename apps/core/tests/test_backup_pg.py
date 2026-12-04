@@ -168,6 +168,16 @@ def test_volle_work_laat_alleen_de_test_mislukken(pg_ctx, client, monkeypatch):
     assert not list(werk.glob(restore_trial.TEST_PREFIX + "*"))
 
 
+def _levend(pid: int) -> bool:
+    """Een gestopte wees blijft in een container zonder init als zombie staan (CI): die telt
+    als gestopt."""
+    try:
+        toestand = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except (OSError, IndexError):
+        return False
+    return toestand != "Z" and pgc._postgres_alive(pid)
+
+
 def test_wees_postmaster_na_harde_stop_wordt_opgeruimd(pg_ctx, tmp_path):
     ctx = pg_ctx
     meta = maint.create_backup(ctx, kind="manual")
@@ -188,13 +198,13 @@ def test_wees_postmaster_na_harde_stop_wordt_opgeruimd(pg_ctx, tmp_path):
     pidfile = wees / "data" / "postmaster.pid"
     pid = int(pidfile.read_text().split("\n", 1)[0])
     sock = restore_trial._socket_van(pidfile)
-    assert pgc._postgres_alive(pid) and sock is not None and sock.exists()
+    assert _levend(pid) and sock is not None and sock.exists()
 
     assert restore_trial.ruim_op_bij_start(werk) == [wees.name]
     eind = time.monotonic() + 30
-    while pgc._postgres_alive(pid) and time.monotonic() < eind:
+    while _levend(pid) and time.monotonic() < eind:
         time.sleep(0.2)
-    assert not pgc._postgres_alive(pid)
+    assert not _levend(pid)
     assert not wees.exists() and not sock.exists()
     # en de volgende hersteltest loopt gewoon
     assert maint.run_dump_check(ctx, meta["file"])["ok"] is True
