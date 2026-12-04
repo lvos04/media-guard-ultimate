@@ -198,7 +198,7 @@ def test_zonder_postgres_dienst_hangt_niets_van_de_database_af(tmp_path):
 
 
 def test_mislukte_voorbereiding_stelt_de_start_uit_met_reden(tmp_path):
-    def weiger():
+    def weiger(stop=None):
         raise pgc.RechtenFout("datamap heeft 0755")
 
     spec = aio.Spec("postgres", [sys.executable, "-c", "pass"], {}, before_start=weiger)
@@ -237,7 +237,7 @@ def test_hookwacht_leest_pg_pas_als_de_kern_daar_schrijft_en_het_budget_past(
 def nep_initdb(monkeypatch):
     calls = []
 
-    def initdb(self):
+    def initdb(self, stop=None):
         calls.append(self.tmp)
         self.tmp.mkdir(mode=0o700)
         (self.tmp / "PG_VERSION").write_text("18\n")
@@ -646,9 +646,9 @@ def test_kern_start_en_is_gezond_terwijl_postgres_faalt(cl, tmp_path, fout, zond
     pogingen = []
     eerst = pg.before_start
 
-    def tel():
+    def tel(stop=None):
         pogingen.append(time.monotonic())
-        return eerst()
+        return eerst(stop)
 
     pg.before_start = tel
     core = _kern_spec()
@@ -752,3 +752,49 @@ def test_bootstrap_verscherpt_oude_geheimenmap_en_slaat_forksleutels_nooit_over(
     for inst in bootstrap.INSTANCES:
         assert (secrets / inst / "apikey").read_text().strip()
         assert (secrets / inst / "hookkey").read_text().strip()
+
+
+def test_trage_voorbereiding_blokkeert_de_hoofdlus_niet():
+    """Review S1 r2 (proef lusblok): een herstart met een trage before_start (initdb tot
+    600 s) mag de hoofdlus niet vasthouden; een stop komt meteen door."""
+    gestart = threading.Event()
+
+    def traag(stop=None):
+        gestart.set()
+        (stop or threading.Event()).wait(12)
+        raise RuntimeError("initdb mislukt (nep, traag)")
+
+    pg = aio.Spec("postgres", ["true"], {"PATH": os.environ["PATH"]}, before_start=traag)
+    pg.next_start = time.monotonic() + 0.2
+    core = aio.Spec("core", [sys.executable, "-c", "import time; time.sleep(30)"],
+                    {"PATH": os.environ["PATH"]}, grace=0)
+    sup = aio.Supervisor([pg, core], None, None, shutdown=threading.Event(), stop_budget=3)
+    lus = threading.Thread(target=sup.run, daemon=True)
+    lus.start()
+    try:
+        assert gestart.wait(5)
+        time.sleep(0.5)
+        # de lus draait door terwijl de voorbereiding loopt: de kern leeft en wordt bewaakt
+        assert core.proc is not None and core.proc.poll() is None
+        begin = time.monotonic()
+        sup.shutdown.set()
+        lus.join(10)
+        assert not lus.is_alive() and time.monotonic() - begin < 6
+        assert pg.proc is None  # na de stop start PostgreSQL niet meer
+    finally:
+        sup.shutdown.set()
+        lus.join(5)
+
+
+def test_initdb_stopt_bij_een_stopverzoek(cl, tmp_path):
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    (bin_ / "initdb").write_text("#!/bin/sh\nexec sleep 30\n")
+    (bin_ / "initdb").chmod(0o755)
+    traag = pgc.Cluster(cl.config, bin=bin_, socket_dir=cl.socket_dir)
+    stop = threading.Event()
+    threading.Timer(0.5, stop.set).start()
+    begin = time.monotonic()
+    with pytest.raises(pgc.ClusterError, match="gestopt"):
+        traag.prepare(stop)
+    assert time.monotonic() - begin < 5 and not traag.tmp.exists()

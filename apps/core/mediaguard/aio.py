@@ -151,9 +151,11 @@ class Spec:
     stop_signal: int = signal.SIGTERM
     # eigen levenscontrole i.p.v. een URL (PostgreSQL: SELECT 1), met de probe-time-out
     check: Callable[[float], bool] | None = field(default=None, repr=False)
-    # vóór elke start (rechten, initdb, configuratie); een fout stelt de start 30 s uit
-    before_start: Callable[[], list[str]] | None = field(default=None, repr=False)
+    # vóór elke start (rechten, initdb, configuratie); een fout stelt de start 30 s uit.
+    # Krijgt het stopsignaal van de bewaker mee; in de hoofdlus draait ze in een eigen draad.
+    before_start: Callable[[threading.Event], list[str]] | None = field(default=None, repr=False)
     start_error: str = ""
+    preparing: bool = False
     # PostgreSQL ongezond: een gemiste levenscontrole telt niet als vastloper
     waiting_db: bool = False
 
@@ -690,6 +692,8 @@ class Supervisor:
         self.core_dir = state_path.parent if state_path is not None else None
         self.check_interval = check_interval
         self.max_fails = max_fails
+        # een start uit een voorbereidingsdraad en het afsluiten sluiten elkaar uit
+        self._start_lock = threading.Lock()
 
     def log(self, msg: str) -> None:
         print(f"[mediaguard] {msg}", flush=True)
@@ -710,21 +714,55 @@ class Supervisor:
             sys.stdout.write(f"[{spec.name}] {line}")
             sys.stdout.flush()
 
+    def _prepare(self, spec: Spec) -> bool:
+        spec.start_error = ""
+        if spec.before_start is None:
+            return True
+        try:
+            for line in spec.before_start(self.shutdown):
+                self.log(f"{spec.name}: {line}")
+        except Exception as exc:  # noqa: BLE001 - nooit de bewaker laten vallen
+            rights = "wacht op rechtenherstel: " if _rights_error(exc) else ""
+            spec.start_error = f"{rights}{exc}"
+            self.log(f"{spec.name} kan niet starten: {exc}; nieuwe poging over 30s")
+            spec.next_start = time.monotonic() + 30
+            return False
+        return True
+
+    def start_in_background(self, spec: Spec) -> None:
+        """Herstart vanuit de hoofdlus: de voorbereiding (initdb tot 600 s) draait in een
+        eigen draad, zodat de lus de andere diensten blijft bewaken en een stop doorkomt
+        (review S1 r2, proef lusblok)."""
+        if spec.before_start is None:
+            self.start(spec)
+            return
+        if spec.preparing:
+            return
+        if spec.port and not self._clear_port(spec):
+            spec.next_start = time.monotonic() + 30
+            return
+        spec.preparing = True
+        spec.next_start = float("inf")
+
+        def run() -> None:
+            try:
+                if self._prepare(spec):
+                    with self._start_lock:
+                        if not (self.stopping or self.shutdown.is_set()):
+                            self._launch(spec)
+            finally:
+                spec.preparing = False
+
+        threading.Thread(target=run, name=f"voorbereiding-{spec.name}", daemon=True).start()
+
     def start(self, spec: Spec) -> None:
         if spec.port and not self._clear_port(spec):
             spec.next_start = time.monotonic() + 30
             return
-        spec.start_error = ""
-        if spec.before_start is not None:
-            try:
-                for line in spec.before_start():
-                    self.log(f"{spec.name}: {line}")
-            except Exception as exc:  # noqa: BLE001 - nooit de bewaker laten vallen
-                rights = "wacht op rechtenherstel: " if _rights_error(exc) else ""
-                spec.start_error = f"{rights}{exc}"
-                self.log(f"{spec.name} kan niet starten: {exc}; nieuwe poging over 30s")
-                spec.next_start = time.monotonic() + 30
-                return
+        if self._prepare(spec):
+            self._launch(spec)
+
+    def _launch(self, spec: Spec) -> None:
         preexec = None
         if self.uid is not None and self.gid is not None and os.geteuid() == 0:
             preexec = (_demote(spec.user[0], spec.user[1], []) if spec.user is not None
@@ -1138,7 +1176,7 @@ class Supervisor:
             for spec in self.specs:
                 if spec.proc is None:
                     if now >= spec.next_start:
-                        self.start(spec)
+                        self.start_in_background(spec)
                     continue
                 code = spec.proc.poll()
                 if code is None:
@@ -1219,8 +1257,9 @@ class Supervisor:
         rondt daarna verder af tot het einde van het budget."""
         if self.stopping:
             return
-        self.stopping = True
-        self.shutdown.set()
+        with self._start_lock:
+            self.stopping = True
+            self.shutdown.set()
         budget = self.stop_budget if budget is None else budget
         self.check_schema_recovery()
         if not self.schema_recovery:

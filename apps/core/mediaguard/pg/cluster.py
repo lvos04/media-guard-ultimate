@@ -217,7 +217,8 @@ class Cluster:
         return " ".join(f"{key}={_quote(value)}" for key, value in parts.items())
 
     # -- vóór elke start ----------------------------------------------------------------------
-    def prepare(self, *, omzetting: bool = False) -> list[str]:
+    def prepare(self, stop: threading.Event | None = None, *,
+                omzetting: bool = False) -> list[str]:
         log: list[str] = []
         self._private_dir(self.base.parent)
         self._private_dir(self.base)
@@ -237,7 +238,7 @@ class Cluster:
             shutil.rmtree(self.data)
             log.append("datamap zonder PG_VERSION en zonder omzettingstoken opgeruimd")
         if not os.path.lexists(self.data):
-            self._initdb()
+            self._initdb(stop)
             log.append("PostgreSQL-cluster aangemaakt (initdb)")
         self._check_mode()
         self._write(self.data / "postgresql.conf",
@@ -290,7 +291,7 @@ class Cluster:
                                   f"{stat.S_IMODE(info.st_mode):04o}; PostgreSQL eist 0600. "
                                   f"{nfs4_acl.fix(path)}") from exc
 
-    def _initdb(self) -> None:
+    def _initdb(self, stop: threading.Event | None = None) -> None:
         password = read_password(self.secret(ADMIN), ADMIN)
         argv = [str(self.bin / "initdb"), "-D", str(self.tmp), "-U", ADMIN,
                 "--auth-local=scram-sha-256", "--auth-host=scram-sha-256",
@@ -298,12 +299,32 @@ class Cluster:
                 "--locale-provider=builtin", "--builtin-locale=C.UTF-8", "--no-instructions"]
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LC_ALL": "C.UTF-8",
                "TZ": os.environ.get("TZ", "UTC")}
-        proc = subprocess.run(argv, input=password + "\n", text=True, capture_output=True,
-                              env=env, timeout=INITDB_TIMEOUT_S, check=False)
+        proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,  # noqa: S603
+                                stderr=subprocess.PIPE, text=True, env=env)
+        out: list[str] = []
+        try:
+            # stdin/stderr in een draad: de wachtlus hieronder kijkt elke 0,2 s naar stop
+            done = threading.Thread(
+                target=lambda: out.append(proc.communicate(password + "\n")[1] or ""),
+                daemon=True)
+            done.start()
+            deadline = time.monotonic() + INITDB_TIMEOUT_S
+            while done.is_alive():
+                if stop is not None and stop.is_set():
+                    raise ClusterError("initdb gestopt: de container sluit af")
+                if time.monotonic() > deadline:
+                    raise ClusterError(f"initdb mislukt: geen antwoord binnen {INITDB_TIMEOUT_S} s")
+                done.join(0.2)
+            stderr = out[0] if out else ""
+        except BaseException:
+            proc.kill()
+            proc.wait()
+            shutil.rmtree(self.tmp, ignore_errors=True)
+            raise
         if proc.returncode:
             shutil.rmtree(self.tmp, ignore_errors=True)
             raise ClusterError(f"initdb mislukt (code {proc.returncode}): "
-                               f"{proc.stderr.strip()[-300:]}")
+                               f"{stderr.strip()[-300:]}")
         os.rename(self.tmp, self.data)
         fd = os.open(self.base, os.O_RDONLY | os.O_DIRECTORY)
         try:
