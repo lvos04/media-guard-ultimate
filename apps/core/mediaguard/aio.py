@@ -1542,6 +1542,9 @@ def start_postgres(env: dict[str, str], early: Supervisor, *,
     return pg
 
 
+OMZET_WACHT_MIN, OMZET_WACHT_MAX = 30, 900
+
+
 def stop_postgres(pg: Spec) -> None:
     if pg.proc is not None and pg.proc.poll() is None:
         Supervisor._terminate(pg.proc, grace=60.0, sig=pg.stop_signal)
@@ -1568,6 +1571,11 @@ def postgres_tot_gezond(env: dict[str, str], config: Path, stop: threading.Event
         else:
             problem = pg.start_error
             stop_postgres(pg)
+            if not any(map(os.path.lexists, schema.pg_status_files(config / "core"))):
+                _toon_keuze_cluster_weggooien(config, f"PostgreSQL start niet: {problem}")
+                problem += (". Er ligt geen omzettingstoken: alleen als u zeker weet dat de "
+                            "SQLite de stand is die u wilt houden, kies 'cluster-weggooien' (het "
+                            "cluster wordt bewaard onder een andere naam).")
         show(f"PostgreSQL: {problem}")
         print(f"[mediaguard] LET OP: {problem}; de diensten starten niet, nieuwe poging over "
               "30s", flush=True)
@@ -1581,13 +1589,17 @@ def pg_fase(env: dict[str, str], config: Path, stop: threading.Event, show,
     """De toestandsmachine van §3.3 vóór de diensten. De PostgreSQL-dienst: de kern draait op
     PostgreSQL; ``None``: gestopt.
     Probleem of conflict: probleempagina, diensten starten niet, elke 30 s opnieuw (ook een
-    vastgelegde keuze, ``python -m mediaguard.pg.status kies …``)."""
+    vastgelegde keuze, ``python -m mediaguard.pg.status kies …``). Een mislukte omzetting met
+    dezelfde reden en bron: oplopend 30 s → 15 min."""
     from mediaguard.pg import status
     from mediaguard.pg.cluster import Cluster
 
     cluster = Cluster.from_env(env)
+    vorige_fout: tuple[str, object] | None = None
+    wacht = OMZET_WACHT_MIN
     while not stop.is_set():
         keuze = status.lees_keuze(config)
+        pauze = 30
         try:
             besluit = status.beslis(config, cluster, keuze)
         except Exception as exc:  # noqa: BLE001 - nooit de bewaker laten vallen, niets wissen
@@ -1600,13 +1612,23 @@ def pg_fase(env: dict[str, str], config: Path, stop: threading.Event, show,
         if besluit.soort == "omzetten":
             problem, pg = omzetten(env, config, stop, early, pg)
             if problem is None:
+                vorige_fout, wacht = None, OMZET_WACHT_MIN
                 continue  # opnieuw beslissen: nu met token
-            besluit = status.Besluit("probleem", problem)
-        elif besluit.cluster_onleesbaar and keuze == "cluster-weggooien":
-            stop_postgres(pg)
-        show(besluit.reden)
-        print(f"[mediaguard] LET OP: {besluit.reden}", flush=True)
-        if stop.wait(30):
+            # Een vaste fout (NUL, type, FK …) niet elke 30 s herhalen: oplopend tot 15 min,
+            # en weer 30 s zodra de reden of de bron verandert.
+            fout = (problem, status.sqlite_identiteit(config))
+            wacht = min(wacht * 2, OMZET_WACHT_MAX) if fout == vorige_fout else OMZET_WACHT_MIN
+            vorige_fout, pauze = fout, wacht
+            besluit = status.Besluit("probleem", f"{problem} Volgende poging over "
+                                     f"{_duur(wacht)} (oplopend tot 15 min zolang de fout "
+                                     "gelijk blijft).")
+        elif besluit.soort == "weggooien":
+            stop_postgres(pg)  # postgres_tot_gezond bewaart het cluster en start een nieuw
+            pauze = 0
+        if pauze:
+            show(besluit.reden)
+            print(f"[mediaguard] LET OP: {besluit.reden}", flush=True)
+        if stop.wait(pauze):
             break
         if pg.proc is None or pg.proc.poll() is not None:
             # na een mislukte omzetting of een gekozen nieuw cluster: eerst weer gezond
@@ -1623,9 +1645,12 @@ def _cluster_bewaren_op_verzoek(env: dict[str, str], config: Path) -> None:
     from mediaguard.pg import status
     from mediaguard.pg.cluster import Cluster
 
-    if status.lees_keuze(config) != "cluster-weggooien":
+    keuze = status.keuze_naam(status.lees_keuze(config), None, status.sqlite_identiteit(config))
+    wacht = status.lees_wacht(config) or {}
+    if keuze != "cluster-weggooien" or keuze not in (wacht.get("keuzes") or []):
         return
     status.wis_keuze(config)
+    status.wis_wacht(config)
     if any(map(os.path.lexists, schema.pg_status_files(config / "core"))):
         print("[mediaguard] keuze 'cluster-weggooien' genegeerd: er ligt een omzettingstoken",
               flush=True)
@@ -1635,6 +1660,17 @@ def _cluster_bewaren_op_verzoek(env: dict[str, str], config: Path) -> None:
         bewaard = cluster.base / f"data.bewaard-{status.tijdlabel()}"
         os.rename(cluster.data, bewaard)
         print(f"[mediaguard] het cluster is bewaard als {bewaard}; opnieuw omzetten", flush=True)
+
+
+def _toon_keuze_cluster_weggooien(config: Path, reden: str) -> None:
+    from mediaguard.pg import status
+
+    status.schrijf_wacht(config, status.Besluit("probleem", reden, keuzes=("cluster-weggooien",)),
+                         status.sqlite_identiteit(config))
+
+
+def _duur(seconden: int) -> str:
+    return f"{seconden // 60} min" if seconden >= 60 else f"{seconden} s"
 
 
 def omzetten(env: dict[str, str], config: Path, stop: threading.Event, early: Supervisor,
@@ -1694,7 +1730,7 @@ def _omzet_subproces(env: dict[str, str], config: Path, stop: threading.Event) -
         return None
     reden = ((err[0] if err else "").strip().splitlines() or [f"code {proc.returncode}"])[-1]
     return (f"{reden[:500]}. Er is niets gewist; de SQLite-bron is onaangeroerd en 1.3.8 blijft "
-            "bruikbaar. MediaGuard probeert het elke 30 s opnieuw en gaat verder waar het was.")
+            "bruikbaar. MediaGuard probeert het opnieuw en gaat verder waar het was.")
 
 
 def specs_with_postgres(env: dict[str, str], pg: Spec | None) -> list[Spec]:

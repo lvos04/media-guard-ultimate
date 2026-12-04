@@ -9,6 +9,7 @@ import os
 import shutil
 import signal
 import sqlite3
+import time
 from collections import deque
 from collections.abc import Callable
 from contextlib import suppress
@@ -897,22 +898,13 @@ async def _run_process(
     LAST_PROCESS_FAILURE.pop(job_id, None)
 
     async def schema_checked_call(function: Any, *args: Any) -> Any:
-        # Busy (PostgreSQL-schrijfslot niet binnen de wachttijd, nog niets geschreven): met
-        # oplopende pauze opnieuw, hooguit BUSY_RETRY_S (vervolgpunt MG-140 → S5).
-        delay, deadline = 0.5, loop.time() + BUSY_RETRY_S
-        while True:
-            try:
-                return await asyncio.to_thread(function, *args)
-            except SchemaTooNew:
-                if process.returncode is None:
-                    terminate_process_group(process.pid, signal.SIGKILL)
-                    await process.wait()
-                raise
-            except Busy:
-                if loop.time() + delay > deadline:
-                    raise
-                await asyncio.sleep(delay)
-                delay = min(delay * 2, 8.0)
+        try:
+            return await busy_retry(lambda: asyncio.to_thread(function, *args))
+        except SchemaTooNew:
+            if process.returncode is None:
+                terminate_process_group(process.pid, signal.SIGKILL)
+                await process.wait()
+            raise
 
     async def db_call(function: Any, *args: Any) -> Any:
         """SQLite buiten de event loop. Onder schijfdruk (zes 4K-bronnen tegelijk) kan
@@ -1659,6 +1651,20 @@ def _clear_leftover_cache(database: Database, settings: Settings, job_id: int,
     if removed:
         append_job_log(database, job_id, "waarschuwing",
                        "Achtergebleven cache van een eerdere poging opgeruimd")
+
+
+async def busy_retry(call: Callable[[], Any]) -> Any:
+    """Busy (PostgreSQL-schrijfslot niet binnen de wachttijd, nog niets geschreven): met
+    oplopende pauze (0,5 → 8 s) opnieuw, samen hooguit BUSY_RETRY_S; daarna de Busy zelf."""
+    delay, deadline = 0.5, time.monotonic() + BUSY_RETRY_S
+    while True:
+        try:
+            return await call()
+        except Busy:
+            if time.monotonic() + delay > deadline:
+                raise
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 8.0)
 
 
 async def run_job(

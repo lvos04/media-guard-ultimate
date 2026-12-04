@@ -364,10 +364,35 @@ def verifieer(conn, tabellen: list[str]) -> None:  # type: ignore[no-untyped-def
 
 
 # -- het geheel -------------------------------------------------------------------------------
+class _BeginOpnieuw(Exception):
+    """De werkkopie wijkt af van een al afgeronde, onvoltooide omzetting."""
+
+
 def omzetten(config: Path, werk: Path, encoder_migraties: Path, cluster,  # type: ignore[no-untyped-def]
              *, vrij: Callable[[Path], int] | None = None,
              log: Callable[[str], None] = print) -> str:
-    """Zet om (of hervat) en legt het token vast. Geeft het ``database_id`` terug."""
+    """Zet om (of hervat) en legt het token vast. Geeft het ``database_id`` terug.
+    Wijkt de (opnieuw gemaakte) werkkopie af van een al afgeronde maar onvoltooide omzetting,
+    dan gaat dat half cluster weg (klaar = false: het diende nooit als waarheid, N2) en begint
+    de omzetting één keer opnieuw, nu helemaal uit deze werkkopie."""
+    try:
+        return _omzetten(config, werk, encoder_migraties, cluster, vrij=vrij, log=log)
+    except _BeginOpnieuw:
+        pass
+    with status.verbind(cluster) as conn, conn.transaction():
+        if (m := status.lees_meta(conn)) is not None and m["klaar"]:
+            raise OmzetFout("pg_meta werd onverwacht klaar; niets opgeruimd")
+        conn.execute("DROP SCHEMA IF EXISTS core CASCADE")
+        conn.execute("DROP SCHEMA IF EXISTS encode CASCADE")
+    log("de werkkopie wijkt af van de half afgeronde omzetting: die is opgeruimd; opnieuw")
+    try:
+        return _omzetten(config, werk, encoder_migraties, cluster, vrij=vrij, log=log)
+    except _BeginOpnieuw as exc:  # pragma: no cover - na het opruimen is er niets afgerond
+        raise OmzetFout("de werkkopie wijkt opnieuw af; niets gewist van de bron") from exc
+
+
+def _omzetten(config: Path, werk: Path, encoder_migraties: Path, cluster,  # type: ignore[no-untyped-def]
+              *, vrij: Callable[[Path], int] | None, log: Callable[[str], None]) -> str:
     ident = status.sqlite_identiteit(config)
     k = kaart()
     with status.verbind(cluster) as conn:
@@ -408,8 +433,7 @@ def omzetten(config: Path, werk: Path, encoder_migraties: Path, cluster,  # type
                 if vorig and vorig[0] == "klaar" and vorig[1] == bronhash(bron, tabel, kols)[1]:
                     continue
                 if klaar_afgerond:
-                    raise OmzetFout("de werkkopie wijkt af van een al afgeronde, onvoltooide "
-                                    "omzetting; de bewaker begint opnieuw")
+                    raise _BeginOpnieuw
                 try:
                     rijen, _ = kopieer(conn, bron, tabel, kols, ident)
                 except Exception:

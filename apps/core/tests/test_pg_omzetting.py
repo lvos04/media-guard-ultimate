@@ -50,7 +50,12 @@ def _bin() -> Path:
 @pytest.fixture(scope="module")
 def cluster():
     pg_bin = _bin()  # eerst: zonder PostgreSQL 18 (Python 3.12-job) overslaan
-    pytest.importorskip("psycopg", exc_type=ImportError)  # ook zonder libpq
+    try:
+        import psycopg  # noqa: F401
+    except ImportError as exc:  # ook zonder libpq
+        if os.environ.get("MG_PG_VERPLICHT") == "1":
+            pytest.fail(f"PostgreSQL verplicht (MG_PG_VERPLICHT=1): psycopg/libpq ontbreekt: {exc}")
+        pytest.skip(f"psycopg/libpq ontbreekt: {exc}")
     basis = Path(tempfile.mkdtemp(prefix="mgs5-"))  # kort pad: Unix-socket
     os.environ.setdefault("MG_UID", str(os.getuid()))
     os.environ.setdefault("MG_GID", str(os.getgid()))
@@ -375,6 +380,7 @@ def test_conflictkeuze_pg_verplaatst_sqlite_en_start_op_pg(omg):
     zet_om(cl, config, werk)
     database_id = _meta(cl)["database_id"]
     (config / "core" / "mediaguard.db-wal").write_bytes(b"")  # 'gewijzigd'
+    assert status.beslis(config, cl).soort == "conflict"  # de bewaker toont het conflict
     assert status.main(["--config", str(config), "kies", "pg"]) == 2  # zonder --bevestig niets
     assert status.lees_keuze(config) is None
     assert status.main(["--config", str(config), "kies", "pg", "--bevestig"]) == 0
@@ -394,7 +400,8 @@ def test_conflictkeuze_sqlite_bewaart_pg_en_zet_opnieuw_om(omg):
     zet_om(cl, config, werk)
     oud = _meta(cl)["database_id"]
     schrijf_state(config, "na", "2")
-    status.main(["--config", str(config), "kies", "sqlite", "--bevestig"])
+    assert status.beslis(config, cl).soort == "conflict"
+    assert status.main(["--config", str(config), "kies", "sqlite", "--bevestig"]) == 0
     besluit = status.beslis(config, cl, status.lees_keuze(config))
     assert besluit.soort == "omzetten"
     assert not any(map(os.path.lexists, status.bestanden(config)))
@@ -406,6 +413,72 @@ def test_conflictkeuze_sqlite_bewaart_pg_en_zet_opnieuw_om(omg):
     zet_om(cl, config, werk)
     assert _meta(cl)["database_id"] != oud
     assert _q(cl, "SELECT value_json FROM core.system_state WHERE key = 'na'") == [("2",)]
+
+
+def _kies(config: Path, keuze: str) -> int:
+    return status.main(["--config", str(config), "kies", keuze, "--bevestig"])
+
+
+def test_kies_weigert_zonder_actueel_conflict_en_wordt_gewist_bij_pg(omg, monkeypatch):
+    """Ronde 2 (§3.3): geen keuze 'op voorhand'; een besluit zonder conflict wist alles."""
+    monkeypatch.delenv("PUID", raising=False)
+    cl, config, werk = omg
+    maak_kern(config, "1.3.6")
+    zet_om(cl, config, werk)
+    assert status.beslis(config, cl).soort == "pg"
+    assert _kies(config, "sqlite") == 2 and status.lees_keuze(config) is None
+    # ook een met de hand gezette keuze geldt niet en wordt bij 'pg' gewist
+    (config / "core" / status.KEUZE_BESTAND).write_text(json.dumps(
+        {"keuze": "sqlite", "bevestigd": True}))
+    assert status.beslis(config, cl, status.lees_keuze(config)).soort == "pg"
+    assert status.lees_keuze(config) is None
+    assert not (config / "core" / status.WACHT_BESTAND).exists()
+    # het N1-conflict daarna wordt niet automatisch beslist
+    schrijf_state(config, "door-1.3.6", "1")
+    voor = bron_afdruk(config)
+    assert status.beslis(config, cl, status.lees_keuze(config)).soort == "conflict"
+    assert bron_afdruk(config) == voor and _meta(cl)["klaar"]
+    # een keuze die niet bij het getoonde conflict hoort: geweigerd
+    assert _kies(config, "cluster-weggooien") == 2
+
+
+def test_keuze_geldt_alleen_bij_dezelfde_sqlite_toestand(omg, monkeypatch):
+    monkeypatch.delenv("PUID", raising=False)
+    cl, config, werk = omg
+    maak_kern(config, "1.3.6")
+    zet_om(cl, config, werk)
+    schrijf_state(config, "a", "1")
+    assert status.beslis(config, cl).soort == "conflict"
+    assert _kies(config, "sqlite") == 0
+    keuze = status.lees_keuze(config)
+    assert keuze["database_id"] == _meta(cl)["database_id"]
+    assert keuze["sqlite"] == status.sqlite_identiteit(config)
+    schrijf_state(config, "b", "2")  # 1.3.6 schrijft na het kiezen nog eens
+    voor = bron_afdruk(config)
+    assert _kies(config, "sqlite") == 2  # de getoonde toestand is achterhaald
+    besluit = status.beslis(config, cl, status.lees_keuze(config))
+    assert besluit.soort == "conflict" and bron_afdruk(config) == voor
+    assert len(_q(cl, "SELECT 1 FROM pg_database WHERE datname LIKE 'mediaguard_voor_%'",
+                  db="postgres")) == 0  # niets hernoemd
+    assert _kies(config, "sqlite") == 0  # opnieuw kiezen voor de nieuwe toestand werkt
+    assert status.beslis(config, cl, status.lees_keuze(config)).soort == "omzetten"
+
+
+def test_kies_eigenaar_uit_puid_of_configmap_en_luid_falen(omg, monkeypatch):
+    cl, config, werk = omg
+    maak_kern(config, "1.3.6")
+    zet_om(cl, config, werk)
+    schrijf_state(config, "a", "1")
+    assert status.beslis(config, cl).soort == "conflict"
+    path = config / "core" / status.KEUZE_BESTAND
+    monkeypatch.setenv("PUID", str(os.getuid() + 1))  # de bewaker is een ander (geen root hier)
+    monkeypatch.setenv("PGID", str(os.getgid()))
+    assert _kies(config, "pg") == 1 and not path.exists()
+    monkeypatch.delenv("PUID")
+    monkeypatch.delenv("PGID")
+    assert status._eigenaar(config) == (os.stat(config / "core").st_uid,
+                                        os.stat(config / "core").st_gid)
+    assert _kies(config, "pg") == 0 and path.stat().st_uid == os.getuid()
 
 
 def _met_export(cl, config: Path, *, rij_in_sqlite: bool) -> dict:
@@ -479,6 +552,63 @@ def test_onleesbaar_cluster_geeft_probleem_en_wist_niets(omg, monkeypatch):
     assert besluit.soort == "probleem" and not besluit.cluster_onleesbaar
 
 
+def test_keuze_cluster_weggooien_via_pg_fase_bewaart_het_cluster(omg, monkeypatch):
+    import threading
+    import types
+
+    monkeypatch.delenv("PUID", raising=False)
+    cl, config, werk = omg
+    maak_kern(config, "1.3.7")
+    nep = Path(tempfile.mkdtemp(prefix="mgs5-nep-"))  # nooit het cluster van deze module
+    env = {"MG_AIO_CONFIG": str(nep), "MG_AIO_WORK": str(werk), "MG_PG_BIN": str(cl.bin),
+           "MG_PG_SOCKET_DIR": str(cl.socket_dir.with_name("weg"))}
+    elders = pgc.Cluster.from_env(env)  # onbereikbaar, met een eigen (nep)datamap
+    elders.data.mkdir(parents=True)
+    (elders.data / "PG_VERSION").write_text("18\n")
+    assert _kies(config, "cluster-weggooien") == 2  # nog niets getoond: geweigerd
+    besluit = status.beslis(config, elders)
+    assert besluit.soort == "probleem" and besluit.keuzes == ("cluster-weggooien",)
+    assert _kies(config, "cluster-weggooien") == 0
+    voor = bron_afdruk(config)
+
+    def tot_gezond(env_, config_, _stop, _show, _early):
+        aio._cluster_bewaren_op_verzoek(env_, config_)
+        return None  # daarna zou initdb een nieuw cluster maken
+
+    monkeypatch.setattr(aio, "postgres_tot_gezond", tot_gezond)
+    getoond: list[str] = []
+    pg = types.SimpleNamespace(proc=None, next_start=0)
+    assert aio.pg_fase(env, config, threading.Event(), getoond.append, None, pg) is None
+    assert getoond == [] and not elders.data.exists()
+    assert [p.name for p in elders.base.glob("data.bewaard-*/PG_VERSION")] == ["PG_VERSION"]
+    assert status.lees_keuze(config) is None and status.lees_wacht(config) is None
+    assert bron_afdruk(config) == voor
+    shutil.rmtree(nep)
+
+
+def test_afgerond_zonder_token_en_werkkopie_weg_ruimt_op_en_zet_om(omg, monkeypatch):
+    """Ronde 2 (omgekeerde van de proef p5): AFRONDEN klaar, /work leeg, een opnieuw gemaakte
+    werkkopie wijkt af → het halve cluster (klaar = false) gaat weg en de omzetting loopt af."""
+    cl, config, werk = omg
+    maak_kern(config, "1.3.0")  # bron met SQLite-migraties op de kopie
+    voor = bron_afdruk(config)
+    echte = omzetting.verifieer
+
+    def kill(*_a, **_k):
+        raise Kill("verifieer")
+
+    monkeypatch.setattr(omzetting, "verifieer", kill)
+    with pytest.raises(Kill):
+        zet_om(cl, config, werk)
+    monkeypatch.setattr(omzetting, "verifieer", echte)
+    shutil.rmtree(werk / omzetting.WERKMAP)
+    assert status.beslis(config, cl).soort == "omzetten"
+    zet_om(cl, config, werk)
+    assert _meta(cl)["klaar"] and all(path.exists() for path in status.bestanden(config))
+    assert status.beslis(config, cl).soort == "pg"
+    assert bron_afdruk(config) == voor
+
+
 # -- stap A --------------------------------------------------------------------------------------
 @pytest.mark.parametrize("bestand", ["hoofdbestand", "kopie"])
 @pytest.mark.parametrize("schade", ["weg", "kapot"])
@@ -528,7 +658,7 @@ def test_beide_tokenbestanden_onleesbaar_probleem_daarna_herstellen_via_keuze(om
     besluit = status.beslis(config, cl)
     assert besluit.soort == "probleem" and "onleesbaar" in besluit.reden
     assert _meta(cl)["klaar"]  # niets gewist
-    status.main(["--config", str(config), "kies", "tokenbestanden-herstellen", "--bevestig"])
+    assert _kies(config, "tokenbestanden-herstellen") == 0
     assert status.beslis(config, cl, status.lees_keuze(config)).soort == "pg"
     assert status.lees_keuze(config) is None
 
@@ -615,7 +745,8 @@ def test_kill_tijdens_hernoemen_na_conflictkeuze_sqlite(omg, stap):
     maak_kern(config, "1.3.6")
     zet_om(cl, config, werk)
     (config / "core" / "mediaguard.db-wal").write_bytes(b"")
-    status.main(["--config", str(config), "kies", "sqlite", "--bevestig"])
+    assert status.beslis(config, cl).soort == "conflict"
+    assert _kies(config, "sqlite") == 0
     status.na_stap = _kill_na(stap)
     with pytest.raises(Kill):
         status.beslis(config, cl, status.lees_keuze(config))
@@ -766,6 +897,50 @@ def test_fase_conflict_toont_probleempagina_en_start_geen_diensten(omg, monkeypa
     assert bron_afdruk(config) == voor and _meta(cl)["klaar"]
 
 
+class _Stop:
+    """Een stop die de wachttijden van pg_fase vastlegt en na ``n`` pauzes stopt."""
+
+    def __init__(self, n: int) -> None:
+        self.n, self.pauzes = n, []
+
+    def is_set(self) -> bool:
+        return len(self.pauzes) >= self.n
+
+    def wait(self, t: float) -> bool:
+        self.pauzes.append(t)
+        return self.is_set()
+
+    def set(self) -> None:
+        self.n = len(self.pauzes)
+
+
+def test_fase_vaste_omzetfout_wacht_oplopend(omg, monkeypatch):
+    """Ronde 2: een deterministische fout (NUL) niet elke 30 s opnieuw: 30 s → 15 min."""
+    cl, config, werk = omg
+    maak_kern(config, "1.3.7")
+    schrijf_state(config, "nul", "a\x00b")
+    voor = bron_afdruk(config)
+    pogingen: list[int] = []
+
+    def omzetten_hier(_env, _config, _stop, _early, pg):
+        pogingen.append(1)
+        try:
+            zet_om(cl, config, werk)
+        except omzetting.OmzetFout as exc:
+            return f"omzetting gestopt: {exc}.", pg
+        return None, pg
+
+    monkeypatch.setattr(aio, "omzetten", omzetten_hier)
+    getoond: list[str] = []
+    stop = _Stop(7)
+    env = {"MG_AIO_CONFIG": str(config), "MG_AIO_WORK": str(werk), "MG_PG_BIN": str(cl.bin),
+           "MG_PG_SOCKET_DIR": str(cl.socket_dir)}
+    assert aio.pg_fase(env, config, stop, getoond.append, None, _Pg()) is None
+    assert stop.pauzes == [30, 60, 120, 240, 480, 900, 900] and len(pogingen) == 7
+    assert "NUL" in getoond[-1] and "over 15 min" in getoond[-1]
+    assert bron_afdruk(config) == voor
+
+
 def test_fase_mislukte_omzetting_toont_reden_en_wist_niets(omg, monkeypatch):
     cl, config, werk = omg
     maak_kern(config, "1.3.7")
@@ -776,3 +951,64 @@ def test_fase_mislukte_omzetting_toont_reden_en_wist_niets(omg, monkeypatch):
     assert "NUL" in getoond[0] and "niets gewist" in getoond[0]
     assert bron_afdruk(config) == voor
     assert not any(map(os.path.lexists, status.bestanden(config)))
+
+
+# -- integratie: aio.omzetten echt (ronde 2) ----------------------------------------------------
+def test_aio_omzetten_echt_en_tien_starts_met_gelijke_bron(cluster, tmp_path, monkeypatch):
+    """stop → omzettingsconfiguratie → subproces → normale configuratie, met een eigen echt
+    PostgreSQL 18 (niet het modulecluster); daarna 10 starts met de echte voorbereiding
+    (``prepare``, niet nagebootst) en telkens een gelijke afdruk van de live SQLite."""
+    import threading
+
+    echt_build = aio.build_specs
+
+    def zonder_landlock(env):  # de proefpaden liggen onder één tijdelijke map
+        specs = echt_build(env)
+        for spec in specs:
+            if spec.name == "postgres":
+                spec.restricted_roots = None
+        return specs
+
+    monkeypatch.setattr(aio, "build_specs", zonder_landlock)
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[1]))
+    monkeypatch.delenv("PUID", raising=False)
+    config = tmp_path / "config"
+    (config / "core").mkdir(parents=True)
+    bootstrap.run(config / "secrets", [], [])
+    maak_kern(config, "1.3.7")
+    maak_av1(config)
+    sock = Path(tempfile.mkdtemp(prefix="mgs5i-"))
+    env = {"MG_AIO_CONFIG": str(config), "MG_AIO_WORK": str(tmp_path / "work"),
+           "MG_AIO_DATA": str(tmp_path / "data"), "PATH": os.environ["PATH"],
+           "MG_PG_BIN": str(cluster.bin), "MG_PG_SOCKET_DIR": str(sock / "pg"),
+           "MG_AIO_ENCODER_DIR": str(ENCODER_MIGRATIES.parents[1])}
+    (tmp_path / "work").mkdir()
+    eigen = pgc.Cluster.from_env(env)
+    early = aio.Supervisor([], None, None, stop_budget=20)
+    voor = bron_afdruk(config)
+    try:
+        pg = aio.start_postgres(env, early)
+        assert pg is not None and not pg.start_error, pg and pg.start_error
+        assert status.beslis(config, eigen).soort == "omzetten"
+        echt_sub, tijdens = aio._omzet_subproces, []
+
+        def sub(*args):
+            tijdens.append((eigen.data / "postgresql.conf").read_text())
+            return echt_sub(*args)
+
+        monkeypatch.setattr(aio, "_omzet_subproces", sub)
+        problem, pg = aio.omzetten(env, config, threading.Event(), early, pg)
+        assert problem is None and not pg.start_error
+        assert "wal_level = minimal" in tijdens[0]  # het subproces liep in de omzettingsconfig
+        assert "wal_level = minimal" not in (eigen.data / "postgresql.conf").read_text()
+        assert all(path.exists() for path in status.bestanden(config))
+        assert _meta(eigen)["klaar"] and bron_afdruk(config) == voor
+        for _ in range(10):
+            aio.stop_postgres(pg)
+            pg = aio.start_postgres(env, early)
+            assert pg is not None and not pg.start_error, pg and pg.start_error
+            assert status.beslis(config, eigen).soort == "pg"
+            assert bron_afdruk(config) == voor
+    finally:
+        early.stop()
+        shutil.rmtree(sock, ignore_errors=True)

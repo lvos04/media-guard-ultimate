@@ -17,8 +17,12 @@ CLI (bijvoorbeeld via ``docker exec``)::
     python -m mediaguard.pg.status kies pg|sqlite|tokenbestanden-herstellen|cluster-weggooien \
         --bevestig
 
-``kies`` legt alleen de keuze vast (``/config/core/pg-keuze.json``); de bewaker voert haar uit
-bij de volgende controle (hooguit 30 s), met de diensten gestopt.
+``kies`` legt alleen de keuze vast (``/config/core/pg-keuze.json``), en alleen als de bewaker op
+dit moment een conflict of probleem met die keuze toont (``/config/core/pg-wacht.json``). De keuze
+draagt het ``database_id`` en de SQLite-identiteit van dat moment en geldt alleen zolang die gelijk
+zijn; elk besluit zonder conflict of probleem wist haar. Zo wordt een conflict nooit beslist met
+een keuze van vóór dat conflict (§3.3). De bewaker voert haar uit bij de volgende controle
+(hooguit 30 s), met de diensten gestopt.
 """
 from __future__ import annotations
 
@@ -40,6 +44,7 @@ from mediaguard import schema
 FORMAAT = 1
 OMGEZET_DOOR = "1.4.0"
 KEUZE_BESTAND = "pg-keuze.json"
+WACHT_BESTAND = "pg-wacht.json"  # de getoonde toestand waarop een keuze mag
 KEUZES = ("pg", "sqlite", "tokenbestanden-herstellen", "cluster-weggooien")
 TOKENVELDEN = ("formaat", "database_id", "omgezet_op", "omgezet_door", "sqlite", "export")
 SQLITE_BESTANDEN = {"core": ("core", "mediaguard.db"), "core_wal": ("core", "mediaguard.db-wal"),
@@ -59,6 +64,8 @@ class Besluit:
     reden: str = ""
     log: list[str] = field(default_factory=list)
     cluster_onleesbaar: bool = False
+    keuzes: tuple[str, ...] = ()  # wat de gebruiker hier mag kiezen
+    database_id: str | None = None
 
 
 # -- bestanden -----------------------------------------------------------------------------------
@@ -109,11 +116,15 @@ def _fsync_map(path: Path) -> None:
 
 def schrijf_bestand(path: Path, token: dict) -> None:
     """Atomisch: tmp in dezelfde map, fsync, rename, fsync map; mode 0600."""
+    _atomisch(path, token_tekst(token))
+
+
+def _atomisch(path: Path, inhoud: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
     try:
-        os.write(fd, token_tekst(token))
+        os.write(fd, inhoud)
         os.fchmod(fd, 0o600)
         os.fsync(fd)
     finally:
@@ -269,26 +280,45 @@ def _bewaarde_met_id(cluster, database_id: str) -> str | None:  # type: ignore[n
 def verplaats_sqlite(config: Path) -> Path:
     """Conflictkeuze 1: de SQLite-bestanden naar ``backups/voor-terugzetten/<tijd>/``."""
     doel = config / "core" / "backups" / "voor-terugzetten" / tijdlabel()
-    doel.mkdir(parents=True, exist_ok=False, mode=0o700)
+    if os.path.lexists(doel):
+        raise FileExistsError(doel)
+    # eerst in een verborgen tijdelijke map, dan één rename: nooit een halve back-upmap zichtbaar
+    tmp = doel.with_name(f".{doel.name}.tmp")
+    tmp.mkdir(parents=True, exist_ok=False, mode=0o700)
     for map_, naam in (("core", "mediaguard.db"), ("encode", "app.db")):
         for staart in ("", "-wal", "-shm", "-journal"):
             bron = config / map_ / (naam + staart)
             if os.path.lexists(bron):
-                os.makedirs(doel / map_, mode=0o700, exist_ok=True)
-                os.rename(bron, doel / map_ / bron.name)
-    _fsync_map(doel)
+                os.makedirs(tmp / map_, mode=0o700, exist_ok=True)
+                os.rename(bron, tmp / map_ / bron.name)
+    for sub in tmp.iterdir():
+        _fsync_map(sub)
+        _fsync_map(config / sub.name)
+    os.rename(tmp, doel)
+    _fsync_map(doel.parent)
     return doel
 
 
 # -- keuze ----------------------------------------------------------------------------------------
-def lees_keuze(config: Path) -> str | None:
+def lees_keuze(config: Path) -> dict | None:
+    """De vastgelegde keuze (met ``database_id`` en ``sqlite`` van het moment van kiezen)."""
     path = config / "core" / KEUZE_BESTAND
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    keuze = value.get("keuze") if isinstance(value, dict) else None
-    return keuze if keuze in KEUZES and value.get("bevestigd") is True else None
+    if not isinstance(value, dict) or value.get("keuze") not in KEUZES \
+            or value.get("bevestigd") is not True:
+        return None
+    return value
+
+
+def keuze_naam(keuze: object, database_id: str | None, ident: dict) -> str | None:
+    """De keuze, alleen als de toestand nog gelijk is aan die waarvoor ze gemaakt is."""
+    if isinstance(keuze, dict) and keuze.get("database_id") == database_id \
+            and keuze.get("sqlite") == ident:
+        return str(keuze["keuze"])
+    return None
 
 
 def wis_keuze(config: Path) -> None:
@@ -296,11 +326,44 @@ def wis_keuze(config: Path) -> None:
         (config / "core" / KEUZE_BESTAND).unlink()
 
 
+def lees_wacht(config: Path) -> dict | None:
+    try:
+        value = json.loads((config / "core" / WACHT_BESTAND).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def schrijf_wacht(config: Path, besluit: Besluit, ident: dict) -> None:
+    """De getoonde toestand (conflict of probleem); de CLI accepteert alleen keuzes hiervoor."""
+    _atomisch(config / "core" / WACHT_BESTAND, json.dumps({
+        "soort": besluit.soort, "reden": besluit.reden, "keuzes": list(besluit.keuzes),
+        "database_id": besluit.database_id, "sqlite": ident, "op": nu()},
+        ensure_ascii=False).encode())
+
+
+def wis_wacht(config: Path) -> None:
+    verwijder_bestand(config / "core" / WACHT_BESTAND)
+
+
 # -- de toestandsmachine ---------------------------------------------------------------------------
-def beslis(config: Path, cluster, keuze: str | None = None) -> Besluit:  # type: ignore[no-untyped-def]
+def beslis(config: Path, cluster, keuze: dict | None = None) -> Besluit:  # type: ignore[no-untyped-def]
     """Stap A en stap B van §3.3. Voert de veilige herstelstappen zelf uit (ontbrekend
     tokenbestand uit ``pg_meta``, export intrekken, half cluster weg, hernoemen bij een
-    overzet) en de vastgelegde keuze; geeft het besluit terug."""
+    overzet) en een vastgelegde keuze die bij de huidige toestand hoort; geeft het besluit terug.
+    Conflict of probleem: de toestand gaat naar ``pg-wacht.json`` (daarop mag gekozen worden).
+    Elk ander besluit wist de keuze en die toestand."""
+    ident = sqlite_identiteit(config)
+    besluit = _beslis(config, cluster, keuze, ident)
+    if besluit.soort in ("conflict", "probleem"):
+        schrijf_wacht(config, besluit, ident)
+    elif besluit.soort != "weggooien":  # die keuze voert de bewaker nog uit, met PG gestopt
+        wis_keuze(config)
+        wis_wacht(config)
+    return besluit
+
+
+def _beslis(config: Path, cluster, keuze: dict | None, ident: dict) -> Besluit:  # type: ignore[no-untyped-def]
     hoofd_p, kopie_p = bestanden(config)
     hoofd, kopie = lees_bestand(hoofd_p), lees_bestand(kopie_p)
     geen_bestanden = hoofd == "ontbreekt" and kopie == "ontbreekt"
@@ -310,20 +373,28 @@ def beslis(config: Path, cluster, keuze: str | None = None) -> Besluit:  # type:
             identiteiten = bron_identiteiten(conn) if not (meta and meta["klaar"]) else []
     except Exception as exc:  # noqa: BLE001 - elke leesfout: niets wissen
         if geen_bestanden:
-            return Besluit("probleem", "de PostgreSQL-database is onleesbaar en er is nog geen "
-                           f"omzetting voltooid ({type(exc).__name__}: {str(exc)[:200]}). Er is "
-                           "niets gewist; de SQLite-bron is onaangeroerd en 1.3.8 blijft "
+            if keuze_naam(keuze, None, ident) == "cluster-weggooien":
+                return Besluit("weggooien", log=["keuze 'cluster-weggooien': het cluster wordt "
+                                                 "bewaard onder een andere naam"])
+            # Zonder tokenbestanden kan het cluster toch al omgezet zijn (N2: beide bestanden
+            # kwijt): niet beweren dat er niets is omgezet.
+            return Besluit("probleem", "de PostgreSQL-database is onleesbaar en er liggen geen "
+                           f"omzettingstokenbestanden ({type(exc).__name__}: {str(exc)[:200]}). "
+                           "Er is niets gewist; de SQLite-bron is onaangeroerd en 1.3.8 blijft "
                            "bruikbaar. Is de schijf vol? Maak ruimte vrij; MediaGuard probeert "
-                           "het elke 30 s opnieuw. Of kies 'cluster-weggooien' (het cluster wordt "
-                           "bewaard onder een andere naam) om opnieuw om te zetten.",
-                           cluster_onleesbaar=True)
+                           "het elke 30 s opnieuw. Alleen als u zeker weet dat er nog geen "
+                           "omzetting voltooid was (of de SQLite de stand is die u wilt houden): "
+                           "kies 'cluster-weggooien'. Het cluster wordt dan bewaard onder een "
+                           "andere naam en de SQLite opnieuw omgezet; wat alleen in PostgreSQL "
+                           "stond, staat dan niet in de nieuwe database.",
+                           cluster_onleesbaar=True, keuzes=("cluster-weggooien",))
         return Besluit("probleem", "de PostgreSQL-database is onleesbaar terwijl de gegevens al "
                        f"zijn omgezet ({type(exc).__name__}: {str(exc)[:200]}). Er is niets "
                        "gewist en de diensten starten niet. Is de schijf vol? Maak ruimte vrij; "
                        "MediaGuard probeert het elke 30 s opnieuw.")
     klaar = bool(meta and meta["klaar"])
     log: list[str] = []
-    ident = sqlite_identiteit(config)
+    naam = keuze_naam(keuze, meta["database_id"] if meta else None, ident)
 
     # -- stap A ---------------------------------------------------------------------------------
     if not klaar and not geen_bestanden:
@@ -343,10 +414,10 @@ def beslis(config: Path, cluster, keuze: str | None = None) -> Besluit:  # type:
                        "cluster of de back-up terug, of vraag om hulp met de supportbundel.")
     if klaar:
         assert meta is not None
-        besluit = _stap_a(config, cluster, meta, hoofd, kopie, ident, keuze, log)
+        besluit = _stap_a(config, cluster, meta, hoofd, kopie, ident, naam, log)
         if besluit is not None:
             return besluit
-        return _stap_b_token(config, cluster, meta, ident, keuze, log)
+        return _stap_b_token(config, cluster, meta, ident, naam, log)
     return _stap_b_zonder_token(config, cluster, meta, identiteiten, ident, log)
 
 
@@ -363,7 +434,8 @@ def _stap_a(config: Path, cluster, meta: dict, hoofd, kopie, ident, keuze,  # ty
         return Besluit("probleem", "een omzettingstokenbestand hoort bij een andere database "
                        "(ander database_id of formaat). Er is niets gewist en de diensten starten "
                        "niet. Kies 'tokenbestanden-herstellen' om ze uit de database te "
-                       "herschrijven (alleen als de SQLite-bestanden ongewijzigd zijn).")
+                       "herschrijven (alleen als de SQLite-bestanden ongewijzigd zijn).",
+                       keuzes=("tokenbestanden-herstellen",), database_id=meta["database_id"])
     if any(zelfde_db(t) for t in beide):
         # een bestand ontbreekt/is kapot, of een onderbroken export/intrekking: volgens pg_meta
         schrijf_bestanden_uit_meta(config, meta, intrekken=meta.get("export") is None)
@@ -374,8 +446,6 @@ def _stap_a(config: Path, cluster, meta: dict, hoofd, kopie, ident, keuze,  # ty
         if ident == meta["sqlite"]:
             schrijf_bestanden_uit_meta(config, meta)
             log.append("tokenbestanden hersteld uit de database (SQLite ongewijzigd)")
-            if keuze:
-                wis_keuze(config)
             return None
         return _conflict(config, cluster, meta, ident, keuze, log,
                          "de tokenbestanden zijn weg en de SQLite-bestanden zijn gewijzigd na "
@@ -383,7 +453,7 @@ def _stap_a(config: Path, cluster, meta: dict, hoofd, kopie, ident, keuze,  # ty
     return Besluit("probleem", "beide omzettingstokenbestanden zijn onleesbaar. Er is niets "
                    "gewist en de diensten starten niet. Kies 'tokenbestanden-herstellen': ze "
                    "worden dan uit de database herschreven als de SQLite-bestanden ongewijzigd "
-                   "zijn.")
+                   "zijn.", keuzes=("tokenbestanden-herstellen",), database_id=meta["database_id"])
 
 
 def _stap_b_token(config: Path, cluster, meta: dict, ident, keuze,  # type: ignore[no-untyped-def]
@@ -422,12 +492,10 @@ def _conflict(config: Path, cluster, meta: dict, ident, keuze,  # type: ignore[n
         with verbind(cluster) as conn:
             schrijf_meta(conn, sqlite=nieuw["sqlite"], export=None)
         na_stap("pg_meta")
-        wis_keuze(config)
         log.append(f"keuze PostgreSQL: de SQLite-bestanden staan nu in {doel}")
         return Besluit("pg", log=log)
     if keuze == "sqlite":
         naam = hernoem_database(cluster, config)
-        wis_keuze(config)
         log.append(f"keuze SQLite: de PostgreSQL-database is bewaard als {naam}; de SQLite "
                    "wordt opnieuw omgezet")
         return Besluit("omzetten", log=log)
@@ -436,7 +504,8 @@ def _conflict(config: Path, cluster, meta: dict, ident, keuze,  # type: ignore[n
                    "onaangeroerd en de diensten starten niet. Kies (1) 'pg': PostgreSQL "
                    "behouden, de SQLite-bestanden gaan naar backups/voor-terugzetten/; of (2) "
                    "'sqlite': SQLite overnemen, PostgreSQL wordt bewaard onder een andere naam en "
-                   "opnieuw omgezet. Beide kopieën blijven bewaard.", log=log)
+                   "opnieuw omgezet. Beide kopieën blijven bewaard.", log=log,
+                   keuzes=("pg", "sqlite"), database_id=meta["database_id"])
 
 
 def _stap_b_zonder_token(config: Path, cluster, meta: dict | None, identiteiten: list,  # type: ignore[no-untyped-def]
@@ -473,20 +542,50 @@ def main(argv: list[str] | None = None) -> int:
         hoofd_p, kopie_p = bestanden(config)
         print(json.dumps({"hoofdbestand": lees_bestand(hoofd_p), "kopie": lees_bestand(kopie_p),
                           "sqlite": sqlite_identiteit(config),
-                          "keuze": lees_keuze(config)}, indent=2, ensure_ascii=False))
+                          "keuze": lees_keuze(config), "wacht": lees_wacht(config)},
+                         indent=2, ensure_ascii=False))
         return 0
     if not args.bevestig:
         print("Voeg --bevestig toe: deze keuze is bewust en wordt door de bewaker uitgevoerd.",
               file=sys.stderr)
         return 2
+    return _kies(config, args.keuze)
+
+
+def _eigenaar(config: Path) -> tuple[int, int]:
+    """Wie de bewaker is: PUID/PGID (zoals de container ze krijgt), anders de eigenaar van
+    ``/config/core``."""
+    puid, pgid = os.environ.get("PUID"), os.environ.get("PGID")
+    if puid and pgid:
+        return int(puid), int(pgid)
+    st = os.stat(config / "core")
+    return st.st_uid, st.st_gid
+
+
+def _kies(config: Path, keuze: str) -> int:
+    wacht = lees_wacht(config)
+    if wacht is None or keuze not in (wacht.get("keuzes") or []):
+        print(f"Geweigerd: de bewaker toont nu geen conflict of probleem waarbij '{keuze}' gekozen "
+              "kan worden. Zie de statuspagina of 'toon'.", file=sys.stderr)
+        return 2
+    ident = sqlite_identiteit(config)
+    if wacht.get("sqlite") != ident:
+        print("Geweigerd: de SQLite-bestanden zijn veranderd sinds de bewaker dit toonde; wacht "
+              "tot de statuspagina de nieuwe toestand toont en kies dan opnieuw.", file=sys.stderr)
+        return 2
     path = config / "core" / KEUZE_BESTAND
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        json.dump({"keuze": args.keuze, "bevestigd": True, "op": nu()}, handle)
-    uid, gid = os.environ.get("MG_UID"), os.environ.get("MG_GID")
-    if os.geteuid() == 0 and uid and gid:  # docker exec als root: de bewaker moet het lezen
-        os.chown(path, int(uid), int(gid))
-    print(f"keuze '{args.keuze}' vastgelegd; de bewaker voert haar binnen 30 s uit")
+    _atomisch(path, json.dumps({"keuze": keuze, "bevestigd": True, "op": nu(),
+                                "database_id": wacht.get("database_id"), "sqlite": ident}).encode())
+    uid, gid = _eigenaar(config)
+    if os.geteuid() == 0:  # docker exec als root: de bewaker moet het kunnen lezen
+        os.chown(path, uid, gid)
+    if os.stat(path).st_uid != uid:
+        verwijder_bestand(path)
+        print(f"Fout: {path} is niet van de bewaker (uid {uid}) en dus voor haar onleesbaar; de "
+              "keuze is niet vastgelegd. Voer dit uit als root of als die gebruiker.",
+              file=sys.stderr)
+        return 1
+    print(f"keuze '{keuze}' vastgelegd; de bewaker voert haar binnen 30 s uit")
     return 0
 
 
