@@ -39,6 +39,10 @@ _ABS_PATTERNS = (re.compile(r"\s-\s(\d{1,4})(?:v\d)?(?=[\s\[(._-]|$)"),
                  re.compile(r"\[(\d{2,4})(?:v\d)?\]"),
                  re.compile(r"(?<![sS\d])[eE#](\d{2,4})(?:v\d)?(?=[\s\[(._-]|$)"))
 _SE = re.compile(r"[sS]\d{1,2}[eE]\d{1,3}")
+_SEASON_MARK = re.compile(r"(?i)(?:\bS|\bseason\s*)(\d{1,2})\b"
+                          r"|\b(\d{1,2})(?:st|nd|rd|th)\s+season\b")
+_NUMBER_KEYS = ("absoluteEpisodeNumber", "sceneAbsoluteEpisodeNumber", "episodeNumber",
+                "sceneEpisodeNumber")
 
 
 def is_id_match_block(messages: list[str]) -> bool:
@@ -76,13 +80,33 @@ def absolute_number(path: str) -> int | None:
 
 def _fits_number(ids: list[int], number: int | None,
                  by_id: dict[int, dict[str, Any]]) -> bool | None:
-    """Past het nummer uit de bestandsnaam bij deze afleveringen: absoluut (#57) of per
-    seizoen geteld ('S2 - 06' = S02E06)? None = geen nummer of aflevering onbekend."""
+    """Past het nummer uit de bestandsnaam bij deze afleveringen: absoluut (#57), per seizoen
+    ('S2 - 06' = S02E06) of in scene-nummering (XEM)? False alleen als het aantoonbaar niet
+    past; None = geen nummer, aflevering onbekend of (nog) geen absoluut nummer bekend."""
     eps = [by_id.get(i) for i in ids]
     if number is None or not eps or any(e is None for e in eps):
         return None
-    return any(number in (e.get("absoluteEpisodeNumber"), e.get("episodeNumber"))
-               for e in eps if e is not None)
+    if any(number in {e.get(k) for k in _NUMBER_KEYS} for e in eps if e is not None):
+        return True
+    if any(e.get("absoluteEpisodeNumber") is None for e in eps if e is not None):
+        return None
+    return False
+
+
+def _explained(ids: list[int], number: int | None, stem: str,
+               by_id: dict[int, dict[str, Any]]) -> bool:
+    """Verklaart Sonarr's scene-mapping (XEM) of een seizoensmarkering in de naam ('S2 - 06',
+    'Season 2 - 06') waarom het nummer bij deze aflevering hoort? Dan is er geen twijfel."""
+    eps = [by_id.get(i) for i in ids]
+    if number is None or not eps or any(e is None for e in eps):
+        return False
+    if any(e.get("sceneAbsoluteEpisodeNumber") == number for e in eps if e is not None):
+        return True
+    m = _SEASON_MARK.search(stem)
+    season = int(m.group(1) or m.group(2)) if m else None
+    return season is not None and all(
+        e.get("seasonNumber") == season and e.get("episodeNumber") == number
+        for e in eps if e is not None)
 
 
 def _ep_label(ep: dict[str, Any] | None, eid: int) -> str:
@@ -147,39 +171,48 @@ async def _sonarr_files(ctx: AppContext, client: Any, videos: list[dict[str, Any
             by_abs = [int(e["id"]) for e in eps_cache
                       if e.get("absoluteEpisodeNumber") == absn]
         by_id = {int(e["id"]): e for e in eps_cache or [] if e.get("id")}
-        fit = {tuple(c): _fits_number(c, absn, by_id) for c in (parsed, by_abs) if c}
-        # het nummer in de bestandsnaam sluit een kandidaat uit vóór de grab-filter, anders
-        # verdwijnt de tegenspraak ('Black Clover - 57' gegrabd als S02E06 = #176)
-        candidates: list[list[int]] = []
-        for c in (parsed, by_abs):
-            if c and c not in candidates and fit[tuple(c)] is not False \
-                    and (not allowed or set(c) <= allowed):
-                candidates.append(c)
-        if len(candidates) == 1:
-            chosen = candidates[0]
-        elif not candidates:
+        stem = name.rsplit(".", 1)[0]
+        cands = [c for c in (parsed, by_abs) if c]
+        if len(cands) == 2 and cands[0] == cands[1]:
+            cands = cands[:1]
+        fit = {tuple(c): _fits_number(c, absn, by_id) for c in cands}
+        # het nummer in de naam sluit een kandidaat uit vóór de grab-filter, anders verdwijnt
+        # de tegenspraak ('Black Clover - 57' gegrabd als S02E06 = #176)
+        viable = [c for c in cands if fit[tuple(c)] is not False]
+        sure = [c for c in viable if _explained(c, absn, stem, by_id)]
+        if len(viable) > 1 and len(sure) == 1:
+            viable = sure
+        # twijfel: meer kandidaten passen, of Sonarr's parse viel af en een andere bleef over
+        doubt = len(viable) > 1 or (bool(parsed) and fit.get(tuple(parsed)) is False
+                                    and bool(viable))
+        eligible = [c for c in viable if not allowed or set(c) <= allowed]
+        if not eligible:
             skipped.append(f"{name}: " + _no_candidate_reason(parsed, by_abs, absn, by_id))
             continue
+        if not doubt:
+            chosen = eligible[0]
         else:
-            labels = [",".join(map(str, c)) for c in candidates]
+            labels = [",".join(map(str, c)) for c in eligible]
             dec = await ai.decide(
                 ctx, "manual_import",
                 f"Bij welke aflevering(en) hoort '{name}'? Het nummer {absn} in de naam kan "
-                "absoluut of per seizoen geteld zijn.",
+                "absoluut, per seizoen of in scene-nummering geteld zijn.",
                 labels + ["overslaan"],
                 {"bestand": name, "nummer_in_naam": absn, "toegestaan": sorted(allowed),
-                 "kandidaten": {lab: [_ep_label(by_id.get(i), i) for i in c]
-                                for lab, c in zip(labels, candidates, strict=True)}},
+                 "sonarr_parse": [_ep_label(by_id.get(i), i) for i in parsed],
+                 "kandidaten": {",".join(map(str, c)): [_ep_label(by_id.get(i), i) for i in c]
+                                for c in cands}},
                 fallback="overslaan",
-                fallback_reason_nl="Sonarr-parse en absoluut nummer spreken elkaar tegen; "
+                fallback_reason_nl="Sonarr-parse en nummer in de naam spreken elkaar tegen; "
                                    "niet geïmporteerd, MediaGuard probeert het later opnieuw")
             if dec.choice == "overslaan":
                 skipped.append(f"{name}: {dec.reason_nl}")
                 continue
-            chosen = candidates[labels.index(dec.choice)]
-            if fit[tuple(chosen)] is not True:  # AI-keuze moet bij het nummer in de naam passen
-                skipped.append(f"{name}: AI-keuze past niet bij nummer {absn} in de naam; "
-                               "niet geïmporteerd")
+            chosen = eligible[labels.index(dec.choice)]
+            # lijstcontrole: de gekozen aflevering(en) moeten bestaan en bij het nummer passen
+            if any(i not in by_id for i in chosen) or fit[tuple(chosen)] is not True:
+                skipped.append(f"{name}: AI-keuze past niet bij de afleveringslijst of bij "
+                               f"nummer {absn} in de naam; niet geïmporteerd")
                 continue
         if used & set(chosen):
             skipped.append(f"{name}: aflevering komt dubbel voor in de download")

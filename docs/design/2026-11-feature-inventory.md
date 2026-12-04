@@ -7,7 +7,7 @@ Gegenereerd met `scripts/gen-feature-inventory.py` uit de broncode en het instel
 - Hoofdonderdelen: Overzicht (/) · Activiteit (/activiteit) · Bibliotheek (/bibliotheek) · Ruimte (/av1) · Aanvragen (/aanvragen) · Instellingen (/instellingen)
 - Routes (page.tsx): **45**, waarvan 9 bestaande omleidingen
 - Deep links met parameters/ankers: **22**
-- Instellingen in het register: **231**; zonder sectie: **0**
+- Instellingen in het register: **232**; zonder sectie: **0**
 - Encoder-afstelling: **25** knoppen
 - Overige configuratieschermen: **21**
 - Routes zonder plek in de nieuwe opzet: **0**
@@ -397,6 +397,7 @@ Allemaal op `/instellingen`, in de sectie hieronder; de geavanceerde instellinge
 | `encoding.min_saving_percent` | Minimale besparing (%) | AV1 Studio | Instellingen#av1 (AV1 & ruimte besparen) |
 | `encoding.poll_interval_seconds` | Statusinterval encoder (s) | AV1 Studio | Instellingen#av1 (AV1 & ruimte besparen) |
 | `encoding.preset` | Preset (0 = automatisch) | AV1 Studio | Instellingen#av1 (AV1 & ruimte besparen) |
+| `hooks.airdate_margin_hours` | Release mag zoveel eerder dan de uitzending (uur) | Hooks & import | Instellingen#downloads (Downloaden & zoeken) |
 | `hooks.audio_score_step` | Scorebijstelling per audiostap | Hooks & import | Instellingen#downloads (Downloaden & zoeken) |
 | `hooks.post_import_analysis` | Analyse na import (identiteit, audio, AV1) | Hooks & import | Instellingen#downloads (Downloaden & zoeken) |
 | `hooks.pregrab_enabled` | Pre-grab-beleid toepassen | Hooks & import | Instellingen#downloads (Downloaden & zoeken) |

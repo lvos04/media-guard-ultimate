@@ -221,3 +221,93 @@ def test_fits_number():
     assert mi._fits_number([2006], 57, by_id) is False
     assert mi._fits_number([9999], 6, by_id) is None      # onbekende aflevering
     assert mi._fits_number([2006], None, by_id) is None
+
+
+# -- MG-AFL ronde 2: scene-nummering, ontbrekend absoluut nummer, twijfel → AI ---------------
+CONAN = [{"id": 3001, "seasonNumber": 30, "episodeNumber": 10, "absoluteEpisodeNumber": 1148,
+          "sceneAbsoluteEpisodeNumber": 1150},
+         {"id": 3003, "seasonNumber": 30, "episodeNumber": 12, "absoluteEpisodeNumber": 1150,
+          "sceneAbsoluteEpisodeNumber": 1152}]
+
+
+def _file(path, eps, parsed):
+    return Fake([{"path": path, "series": {"id": 40}, "episodes": [{"id": i} for i in parsed],
+                  "rejections": BENIGN}], eps)
+
+
+@pytest.mark.asyncio
+async def test_new_episode_without_tvdb_absolute_number_imported(ctx, monkeypatch):
+    # nieuwe S02E06, TVDB heeft (nog) geen absoluut nummer; bestand '- 176': onbekend, geen nee
+    eps = [{"id": 2006, "seasonNumber": 2, "episodeNumber": 6, "absoluteEpisodeNumber": None}]
+    fake = _file("/dl/[Grp] Black Clover - 176 (1080p).mkv", eps, (2006,))
+    _patch(monkeypatch, fake)
+    res = await mi.try_import(ctx, "sonarr-anime", "a1", series_id=40, episode_ids=[2006],
+                              actor="t")
+    assert res["imported"] and fake.posts[0]["files"][0]["episodeIds"] == [2006]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("episode_ids", [[3001], None])
+async def test_xem_scene_numbering_imported_as_sonarr_parse(ctx, monkeypatch, episode_ids):
+    # XEM: '- 1150' = scene-absoluut 1150 = 3001 (TVDB #1148); TVDB #1150 is 3003.
+    # Met én zonder grab-afleveringen (herstelroute) wordt 3001 geïmporteerd, nooit 3003.
+    from mediaguard.ai import service as ai
+
+    calls = _ai(monkeypatch, ai.CallOutcome(ok=True, data={"choice": "3003", "confidence": 1,
+                                                           "reason_nl": "x"}))
+    fake = _file("/dl/[Grp] Detective Conan - 1150 (1080p).mkv", CONAN, (3001,))
+    _patch(monkeypatch, fake)
+    res = await mi.try_import(ctx, "sonarr-anime", f"c-{episode_ids}", series_id=40,
+                              episode_ids=episode_ids, actor="t")
+    assert res["imported"] and fake.posts[0]["files"][0]["episodeIds"] == [3001]
+    assert calls == []  # scene-mapping verklaart het verschil: geen twijfel
+
+
+@pytest.mark.asyncio
+async def test_parse_dropped_other_candidate_goes_to_ai_not_deterministic(ctx, monkeypatch):
+    # Sonarr-parse past aantoonbaar niet (#57 ≠ S02E06/#176), zonder grab-info blijft #57
+    # over: niet zelf kiezen; AI onzeker → veilige stand
+    from mediaguard.ai import service as ai
+
+    calls = _ai(monkeypatch, ai.CallOutcome(ok=True, data={"choice": "1057",
+                                                           "confidence": 0.2,
+                                                           "reason_nl": "x"}))
+    fake = _bc("/dl/[Grp] Black Clover - 57 (1080p).mkv")
+    _patch(monkeypatch, fake)
+    res = await mi.try_import(ctx, "sonarr-anime", "bc57", series_id=40, actor="t")
+    assert len(calls) == 1 and not res["imported"] and fake.posts == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("confidence,imported", [(0.95, True), (0.3, False)])
+async def test_both_numbers_fit_with_grab_filter_still_ai(ctx, monkeypatch, confidence,
+                                                          imported):
+    # 'Black Clover - 06' gegrabd als S02E06: past per seizoen (S02E06) én absoluut (#6 =
+    # S01E06, buiten de grab). Dat is twijfel → AI, ook al filtert de grab #6 weg.
+    from mediaguard.ai import service as ai
+
+    calls = _ai(monkeypatch, ai.CallOutcome(ok=True, data={"choice": "2006",
+                                                           "confidence": confidence,
+                                                           "reason_nl": "x"}))
+    fake = _bc("/dl/[Grp] Black Clover - 06 (1080p).mkv")
+    _patch(monkeypatch, fake)
+    res = await mi.try_import(ctx, "sonarr-anime", f"bc06-{confidence}", series_id=40,
+                              episode_ids=[2006], actor="t")
+    assert len(calls) == 1 and res["imported"] is imported
+
+
+@pytest.mark.asyncio
+async def test_ai_choice_outside_episode_list_is_refused(ctx, monkeypatch):
+    # lijstcontrole na de AI-keuze: Sonarr-id 105 staat niet in de afleveringslijst
+    from mediaguard.ai import service as ai
+
+    calls = _ai(monkeypatch, ai.CallOutcome(ok=True, data={"choice": "105", "confidence": 1,
+                                                           "reason_nl": "x"}))
+    fake = Fake([{"path": "/dl/Show - 017.mkv", "series": {"id": 3},
+                  "episodes": [{"id": 105}], "rejections": BENIGN}],
+                [{"id": 917, "seasonNumber": 1, "episodeNumber": 17,
+                  "absoluteEpisodeNumber": 17}])
+    _patch(monkeypatch, fake)
+    res = await mi.try_import(ctx, "sonarr-series", "lijst", series_id=3, actor="t")
+    assert len(calls) == 1 and not res["imported"] and fake.posts == []
+    assert "afleveringslijst" in res["reason_nl"]
