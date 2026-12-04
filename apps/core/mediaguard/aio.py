@@ -680,8 +680,15 @@ class Supervisor:
                  web_state_path: Path | None = None,
                  stop_budget: float | None = None, schema_recovery: bool = False,
                  web_launcher: WebLauncher | None = None,
-                 shutdown: threading.Event | None = None) -> None:
+                 shutdown: threading.Event | None = None,
+                 exportverzoek: Path | None = None,
+                 exporteer: Callable[[], str | None] | None = None,
+                 toon: Callable[[str], None] | None = None) -> None:
         self.specs = specs
+        # exportmodus (§4.3): verzoekbestand, de export zelf (reden bij een fout) en de
+        # probleempagina; na een geslaagde export blijven de diensten gestopt (geparkeerd)
+        self.exportverzoek, self.exporteer, self.toon = exportverzoek, exporteer, toon
+        self.geparkeerd = False
         self.schema_recovery = schema_recovery
         self.stop_budget = DEFAULT_STOP_BUDGET if stop_budget is None else stop_budget
         self.uid, self.gid = uid, gid
@@ -1178,9 +1185,14 @@ class Supervisor:
                 self.log("webbewaker gestopt; de container sluit af")
                 self.stop()
                 return 1
+            if (self.exportverzoek is not None and not self.geparkeerd
+                    and os.path.lexists(self.exportverzoek)):
+                self._exportmodus()
             now = time.monotonic()
             for spec in self.specs:
                 if spec.proc is None:
+                    if self.geparkeerd and spec.name != "postgres":
+                        continue
                     if now >= spec.next_start:
                         self.start_in_background(spec)
                     continue
@@ -1208,6 +1220,38 @@ class Supervisor:
             self.shutdown.wait(1)
         self.stop()
         return 0
+
+    def _exportmodus(self) -> None:
+        """§4.3: alle diensten behalve PostgreSQL stoppen (dan schrijft niemand meer), dan de
+        export. Geslaagd: geparkeerd met de probleempagina, niets herstart. Fout: de diensten
+        starten weer op PostgreSQL (het token is dan ``export: null``)."""
+        assert self.exportverzoek is not None
+        with contextlib.suppress(FileNotFoundError):
+            self.exportverzoek.unlink()  # één poging per verzoek, ook na een herstart
+        diensten = [s for s in self.specs if s.name != "postgres"]
+        self.log("terug naar 1.3.x: alle diensten behalve PostgreSQL stoppen, daarna de export")
+        self._stop_rangen(diensten, self.stop_budget)
+        for spec in diensten:
+            spec.proc, spec.ready, spec.fails = None, False, 0
+        try:
+            fout = self.exporteer() if self.exporteer is not None else "geen export mogelijk"
+        except Exception as exc:  # noqa: BLE001 - niet op te ruimen: niets herstarten
+            self.geparkeerd = True
+            melding = (f"De export is mislukt en kon niet worden opgeruimd ({exc}). De diensten "
+                       "starten niet; herstart de app (nog op 1.4.0).")
+        else:
+            if fout is None:
+                self.geparkeerd = True
+                melding = EXPORT_KLAAR
+            else:
+                now = time.monotonic()
+                for spec in diensten:
+                    spec.next_start = now
+                self.log(f"export mislukt: {fout}; de diensten starten weer op PostgreSQL")
+                return
+        self.log(melding)
+        if self.toon is not None:
+            self.toon(melding)
 
     def wait_check(self, spec: Spec, timeout: float) -> bool:
         """Wacht tot de eigen levenscontrole slaagt (PostgreSQL: socket + SELECT 1)."""
@@ -1271,32 +1315,35 @@ class Supervisor:
         if not self.schema_recovery:
             self.announce_planned_stop()
         self.log(f"stoppen (hooguit {int(budget)} s)…")
+        self._stop_rangen(self.specs, budget)
+        self.write_state()
+
+    def _stop_rangen(self, specs: list[Spec], budget: float) -> None:
         start = time.monotonic()
         deadline = start + budget
         late_at = start + min(budget, LATE_SIGTERM_AT)
-        ranks = sorted({s.stop_rank for s in self.specs})
+        ranks = sorted({s.stop_rank for s in specs})
         for rank in ranks:
-            specs = [s for s in self.specs
-                     if s.stop_rank == rank and s.proc and s.proc.poll() is None]
-            for spec in specs:
+            in_rang = [s for s in specs
+                       if s.stop_rank == rank and s.proc and s.proc.poll() is None]
+            for spec in in_rang:
                 _signal_group(spec.proc, spec.stop_signal)  # type: ignore[arg-type]
-            slow = any(s.slow_stop for s in specs)
+            slow = any(s.slow_stop for s in in_rang)
             until = min(deadline, late_at if slow else time.monotonic() + FAST_STOP_WAIT)
-            for spec in specs:
+            for spec in in_rang:
                 with contextlib.suppress(subprocess.TimeoutExpired):
                     spec.proc.wait(max(0.05, until - time.monotonic()))  # type: ignore[union-attr]
         # Wie nog afrondt (de encoder zet lopende jobs terug), krijgt de rest van het budget;
         # pas daarna hard stoppen. Vroeger volgde de kill zodra core snel klaar was.
-        for spec in self.specs:
+        for spec in specs:
             proc = spec.proc
             if proc is not None and proc.poll() is None:
                 with contextlib.suppress(subprocess.TimeoutExpired):
                     proc.wait(max(0.05, deadline - time.monotonic()))
-        for spec in self.specs:
+        for spec in specs:
             proc = spec.proc
             if proc is not None and proc.poll() is None:
                 _signal_group(proc, signal.SIGKILL)
-        self.write_state()
 
 
 def ready(env: dict[str, str]) -> bool:
@@ -1543,6 +1590,9 @@ def start_postgres(env: dict[str, str], early: Supervisor, *,
 
 
 OMZET_WACHT_MIN, OMZET_WACHT_MAX = 30, 900
+EXPORT_KLAAR = ("Export klaar: de gegevens staan nu in de SQLite-database van MediaGuard 1.3.8. "
+                "Zet de image-tag op 1.3.8 en start de app opnieuw. De diensten van 1.4.0 starten "
+                "niet meer; start u toch weer 1.4.0, dan wordt de export ingetrokken.")
 
 
 def stop_postgres(pg: Spec) -> None:
@@ -1704,9 +1754,45 @@ def omzetten(env: dict[str, str], config: Path, stop: threading.Event, early: Su
 def _omzet_subproces(env: dict[str, str], config: Path, stop: threading.Event) -> str | None:
     from mediaguard.maintenance.preupdate import encoder_migrations
 
-    argv = [sys.executable, "-m", "mediaguard.pg.omzetting", "--config", str(config),
-            "--work", env.get("MG_AIO_WORK", "/work"),
-            "--encoder-migrations", str(encoder_migrations(env))]
+    code, reden = _pg_subproces(env, stop, "mediaguard.pg.omzetting", [
+        "--config", str(config), "--work", env.get("MG_AIO_WORK", "/work"),
+        "--encoder-migrations", str(encoder_migrations(env))])
+    if code is None:
+        return "omzetting onderbroken door een stop"
+    if not code:
+        return None
+    return (f"{(reden or f'code {code}')[:500]}. Er is niets gewist; de SQLite-bron is "
+            "onaangeroerd en 1.3.8 blijft bruikbaar. MediaGuard probeert het opnieuw en gaat "
+            "verder waar het was.")
+
+
+def _export_subproces(env: dict[str, str], config: Path, stop: threading.Event) -> str | None:
+    """De exportmodus (§4.3) met de diensten gestopt: ``None`` = geslaagd. Na een fout of stop
+    maakt de bewaker de export ongedaan (token ``export: null``); lukt dat niet, dan een
+    uitzondering (de diensten starten dan niet)."""
+    from mediaguard.maintenance.preupdate import encoder_migrations
+    from mediaguard.pg import export
+    from mediaguard.pg.cluster import Cluster
+
+    export.schrijf_uitkomst(config, "bezig", "de diensten zijn gestopt; de export loopt")
+    code, reden = _pg_subproces(env, stop, "mediaguard.pg.export", [
+        "--config", str(config), "--encoder-migrations", str(encoder_migrations(env))])
+    if code == 0:
+        export.schrijf_uitkomst(config, "klaar", EXPORT_KLAAR)
+        return None
+    fout = ("export onderbroken door een stop" if code is None
+            else (reden or f"code {code}")[:500])
+    for regel in export.ruim_op(config, Cluster.from_env(env)):
+        print(f"[mediaguard] {regel}", flush=True)
+    export.schrijf_uitkomst(config, "mislukt", f"{fout}. Er is niets veranderd; de app draait "
+                            "verder op PostgreSQL.")
+    return fout
+
+
+def _pg_subproces(env: dict[str, str], stop: threading.Event, module: str,
+                  args: list[str]) -> tuple[int | None, str]:
+    """(exitcode of ``None`` na een stop, laatste regel van stderr)."""
+    argv = [sys.executable, "-m", module, *args]
     for prefix in (["ionice", "-c2", "-n7"], ["nice", "-n", "10"]):
         if shutil.which(prefix[0]):
             argv = prefix + argv
@@ -1724,13 +1810,9 @@ def _omzet_subproces(env: dict[str, str], config: Path, stop: threading.Event) -
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
-            return "omzetting onderbroken door een stop"
+            return None, ""
     reader.join(5)
-    if not proc.returncode:
-        return None
-    reden = ((err[0] if err else "").strip().splitlines() or [f"code {proc.returncode}"])[-1]
-    return (f"{reden[:500]}. Er is niets gewist; de SQLite-bron is onaangeroerd en 1.3.8 blijft "
-            "bruikbaar. MediaGuard probeert het opnieuw en gaat verder waar het was.")
+    return proc.returncode, ((err[0] if err else "").strip().splitlines() or [""])[-1]
 
 
 def specs_with_postgres(env: dict[str, str], pg: Spec | None) -> list[Spec]:
@@ -1776,6 +1858,17 @@ def _run_after_postgres(env: dict[str, str], config: Path, stop: threading.Event
         with contextlib.suppress(OSError):
             logs_dir.mkdir(parents=True, exist_ok=True, mode=0o750)  # niet voor de web-gebruiker
     specs = specs_with_postgres(env, pg)
+    probleem: list[_ProblemServer] = []
+
+    def toon(tekst: str) -> None:  # pragma: no cover - netwerk; de web-dienst is gestopt
+        if not probleem:
+            with contextlib.suppress(OSError):
+                probleem.append(_ProblemServer(_env_int(env, "MG_WEB_PORT", 30080)))
+        if probleem:
+            probleem[0].body = problem_page([tekst])
+
+    from mediaguard.pg import export
+
     sup = Supervisor(
         specs, None, None,
         state_path=None if recovering else config / "core" / "supervisor.json",
@@ -1783,6 +1876,8 @@ def _run_after_postgres(env: dict[str, str], config: Path, stop: threading.Event
         log_path=None if recovering else logs_dir / "supervisor.log", config_dir=config,
         web_state_path=web_state, web_launcher=launcher, shutdown=stop,
         stop_budget=stop_budget(env), schema_recovery=recovering,
+        exportverzoek=config.joinpath(*export.VERZOEK) if on_pg and not recovering else None,
+        exporteer=lambda: _export_subproces(env, config, stop), toon=toon,
     )
     if launcher is not None:
         web = next(spec for spec in specs if spec.name == "web")
@@ -1795,6 +1890,8 @@ def _run_after_postgres(env: dict[str, str], config: Path, stop: threading.Event
                 print(f"[mediaguard] Kerncontrole voor de diensten mislukt: {exc}", flush=True)
                 return 1
         code = sup.run()
+    for server in probleem:  # pragma: no cover - netwerk
+        server.close()
     # alle diensten zijn nu gestopt: een in de app klaargezette terugzetting omwisselen
     from mediaguard.maintenance.preupdate import config_locks, encoder_migrations
 

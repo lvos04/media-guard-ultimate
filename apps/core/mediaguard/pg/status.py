@@ -277,9 +277,10 @@ def _bewaarde_met_id(cluster, database_id: str) -> str | None:  # type: ignore[n
     return None
 
 
-def verplaats_sqlite(config: Path) -> Path:
-    """Conflictkeuze 1: de SQLite-bestanden naar ``backups/voor-terugzetten/<tijd>/``."""
-    doel = config / "core" / "backups" / "voor-terugzetten" / tijdlabel()
+def verplaats_sqlite(config: Path, label: str | None = None) -> Path:
+    """Conflictkeuze 1 en de export (§4.3): de SQLite-bestanden naar
+    ``backups/voor-terugzetten/<label of tijd>/``."""
+    doel = config / "core" / "backups" / "voor-terugzetten" / (label or tijdlabel())
     if os.path.lexists(doel):
         raise FileExistsError(doel)
     # eerst in een verborgen tijdelijke map, dan één rename: nooit een halve back-upmap zichtbaar
@@ -353,8 +354,12 @@ def beslis(config: Path, cluster, keuze: dict | None = None) -> Besluit:  # type
     overzet) en een vastgelegde keuze die bij de huidige toestand hoort; geeft het besluit terug.
     Conflict of probleem: de toestand gaat naar ``pg-wacht.json`` (daarop mag gekozen worden).
     Elk ander besluit wist de keuze en die toestand."""
+    from mediaguard.pg import export
+
+    vooraf = export.bij_start(config, cluster)  # een onderbroken export eerst ongedaan maken
     ident = sqlite_identiteit(config)
     besluit = _beslis(config, cluster, keuze, ident)
+    besluit.log[:0] = vooraf
     if besluit.soort in ("conflict", "probleem"):
         schrijf_wacht(config, besluit, ident)
     elif besluit.soort != "weggooien":  # die keuze voert de bewaker nog uit, met PG gestopt
@@ -430,19 +435,21 @@ def _stap_a(config: Path, cluster, meta: dict, hoofd, kopie, ident, keuze,  # ty
     beide = (hoofd, kopie)
     if all(isinstance(t, dict) and _gelijk(t, meta) for t in beide):
         return None
-    if any(isinstance(t, dict) and not zelfde_db(t) for t in beide):
+    herstellen = keuze == "tokenbestanden-herstellen"
+    vreemd = any(isinstance(t, dict) and not zelfde_db(t) for t in beide)
+    if vreemd and not herstellen:
         return Besluit("probleem", "een omzettingstokenbestand hoort bij een andere database "
                        "(ander database_id of formaat). Er is niets gewist en de diensten starten "
                        "niet. Kies 'tokenbestanden-herstellen' om ze uit de database te "
                        "herschrijven (alleen als de SQLite-bestanden ongewijzigd zijn).",
                        keuzes=("tokenbestanden-herstellen",), database_id=meta["database_id"])
-    if any(zelfde_db(t) for t in beide):
+    if not vreemd and any(zelfde_db(t) for t in beide):
         # een bestand ontbreekt/is kapot, of een onderbroken export/intrekking: volgens pg_meta
         schrijf_bestanden_uit_meta(config, meta, intrekken=meta.get("export") is None)
         log.append("tokenbestanden hersteld uit de database")
         return None
     beide_weg = hoofd == "ontbreekt" and kopie == "ontbreekt"
-    if beide_weg or keuze == "tokenbestanden-herstellen":
+    if beide_weg or herstellen:  # ook na de keuze bij een vreemd bestand (review S5 r2)
         if ident == meta["sqlite"]:
             schrijf_bestanden_uit_meta(config, meta)
             log.append("tokenbestanden hersteld uit de database (SQLite ongewijzigd)")
