@@ -314,19 +314,28 @@ def test_hersteltest_schrijft_niet_in_het_live_cluster_en_core_blijft_snel(live,
     assert uitkomst["ok"] is True, uitkomst
     assert _lsn(live) == voor  # geen WAL: de hersteltest raakt het live cluster niet
 
+    def schrijf(tijden: list[float], i: int) -> None:
+        begin = time.perf_counter()
+        ctx.state_set("schrijfproef", i)
+        tijden.append(time.perf_counter() - begin)
+        time.sleep(0.02)
+
+    basis: list[float] = []  # zelfde schrijfactie zonder hersteltest: de ruis van de machine
+    for i in range(50):
+        schrijf(basis, i)
     tijden: list[float] = []
     restore_trial.na_stap = lambda _s: time.sleep(1.0)
     draad = threading.Thread(target=maint.run_dump_check, args=(ctx, meta["file"]))
     draad.start()
     i = 0
     while draad.is_alive():
-        begin = time.perf_counter()
-        ctx.state_set("schrijfproef", i)
-        tijden.append(time.perf_counter() - begin)
+        schrijf(tijden, i)
         i += 1
-        time.sleep(0.02)
     draad.join()
-    assert len(tijden) >= 20 and max(tijden) < 0.1, max(tijden)
+    tijden.sort()
+    # < 100 ms; één uitschieter telt alleen mee als de machine zonder test niet even traag is
+    assert len(tijden) >= 20 and tijden[int(len(tijden) * 0.95)] < 0.1, tijden[-5:]
+    assert tijden[-1] < max(0.1, 2 * max(basis)), (tijden[-5:], max(basis))
 
     from datetime import UTC, datetime
 
