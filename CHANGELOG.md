@@ -21,7 +21,8 @@ dezelfde kernelvereiste als 1.3.7). Wijzigingen sinds 1.3.7:
   kern, de uitkomst van een hersteltest blijft na een herstart bewaard, en de encoder wacht niet meer
   op een bezet mapslot. Kern en encoder blijven zo bereikbaar tijdens het onderhoud.
 - **Intern (bouw):** fastapi is begrensd op lager dan 0.165.1, zodat de bouw en de controles dezelfde
-  versie gebruiken; 0.165.1 veranderde de geëxporteerde API-beschrijving.
+  versie gebruiken; 0.165.1 veranderde de geëxporteerde API-beschrijving. Sinds 2026-12-04 lager dan
+  0.165: 0.165.0 breekt alle tests met opentelemetry-api 1.46 (TypeError in get_logger).
 
 Terugzetten naar 1.3.7 (of 1.3.6):
 - Vooraf: pauzeer de aanvoer, laat lopend werk (AV1-jobs, een hersteltest) afronden, stop alleen
