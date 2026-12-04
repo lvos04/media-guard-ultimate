@@ -314,7 +314,7 @@ def test_bestandswerk_wacht_op_het_startslot_van_een_ander_proces(  # type: igno
     eind = next(t for s, t in log if s == "eind")
     assert klaar >= eind, f"{ingang} liep tijdens het bestandswerk van een ander proces"
     if ingang == "terugzetten":
-        assert uit.status_code == 409 and "herstelbundel" in uit.text
+        assert uit.status_code == 409 and "alles-in-één" in uit.text  # S7b: geen bewaker
 
 
 # -- eigen live cluster ---------------------------------------------------------------------------

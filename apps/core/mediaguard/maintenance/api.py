@@ -15,7 +15,7 @@ import sqlite3
 import threading
 import time
 import zipfile
-from contextlib import closing
+from contextlib import closing, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -599,7 +599,12 @@ def list_backups(_: Principal = Depends(require_viewer),
     """Gewone back-ups én de sets van vóór een update (nieuwste eerst). Alleen metadata; de
     hersteltest loopt apart op de achtergrond (``verification``: ok, mislukt of bezig). Op
     PostgreSQL start de lijst nooit een test: een dump krijgt zijn uitkomst van de job."""
+    from mediaguard.maintenance import status as maint_status
+
     pg = on_pg(ctx)
+    # op PostgreSQL zet de bewaker terug bij de volgende start (S7b); zonder bewaker handmatig
+    mode = ("bij-start" if maint_status.under_supervisor(ctx) else "handmatig") if pg \
+        else "direct"
     out = []
     for meta in sorted(_backup_dir(ctx).glob("mediaguard-*.json"), reverse=True):
         if ".encode-" in meta.name:
@@ -613,7 +618,7 @@ def list_backups(_: Principal = Depends(require_viewer),
         name = str(row.get("file") or meta.with_suffix(".db").name)
         # 'name'/'id' zijn wat de web-UI in de downloadlink gebruikt (was: /backups/undefined)
         row.update(name=name, id=name, download_path=f"/api/v1/backups/{name}/download",
-                   restore_mode="handmatig" if pg else "direct")
+                   restore_mode=mode)
         if name.endswith(DUMP_SUFFIX):
             test = row.get("hersteltest")
             row.update(_check_fields(
@@ -644,6 +649,8 @@ def _set_ok(core: Path, path: Path) -> bool:
     return True
 
 
+PRE_UPDATE_ON_PG_NL = ("Deze set is van vóór 1.4.0 (SQLite); op PostgreSQL zet je een "
+                       "gewone back-up terug (een dump, of een .db via de omzetter).")
 NO_SUPERVISOR_NL = ("Terugzetten vanuit de app kan alleen in de alles-in-één-container. "
                     "Download de back-up en zet hem terug volgens docs/DATA_RECOVERY.md.")
 
@@ -685,10 +692,11 @@ def _pre_update_rows(ctx: AppContext) -> list[dict[str, Any]]:
             **_check_fields(ok, "Proefherstel gelukt, " + encoder,
                             "Herstelbaarheid van de set is niet bevestigd",
                             PENDING_NL if start else NOT_ON_PG_NL),
-            "restore_mode": "bij-stoppen" if aio else "handmatig",
+            "restore_mode": "handmatig" if not aio or not start else "bij-stoppen",
             "staged": pending.get("set") == name and staged is True,
-            "restore_nl": "Wordt teruggezet als de app stopt; daarna kun je in TrueNAS de "
-                          "vorige versie starten." if aio else NO_SUPERVISOR_NL})
+            "restore_nl": PRE_UPDATE_ON_PG_NL if not start else "Wordt teruggezet als de app "
+                          "stopt; daarna kun je in TrueNAS de vorige versie starten." if aio
+                          else NO_SUPERVISOR_NL})
     return rows
 
 
@@ -812,7 +820,8 @@ def rollback_status(_: Principal = Depends(require_viewer),
     """Staat er een back-up van vóór een update klaar om terug te zetten?"""
     from mediaguard.maintenance import preupdate
 
-    return {"pending": preupdate.pending(ctx.settings.data_dir)}
+    core = ctx.settings.data_dir
+    return {"pending": preupdate.pending(core) or preupdate.pending_pg(core)}
 
 
 @router.post("/backups/terugzetten/annuleren")
@@ -822,7 +831,10 @@ def rollback_cancel(principal: Principal = Depends(require_admin),
 
     info = preupdate.pending(ctx.settings.data_dir)
     try:
-        done = preupdate.cancel(ctx.settings.data_dir)
+        if info is None and (info := preupdate.pending_pg(ctx.settings.data_dir)) is not None:
+            done = preupdate.cancel_pg(ctx.settings.data_dir)
+        else:
+            done = preupdate.cancel(ctx.settings.data_dir)
     except preupdate.SetError as exc:
         raise HTTPException(409, str(exc)) from exc
     if done:
@@ -904,6 +916,8 @@ def _restore_backup(name: str, body: RestoreBody, request: Request, principal: P
     if pre is not None:
         if body.confirm != name:
             raise HTTPException(422, "Bevestiging komt niet overeen met de back-upnaam")
+        if on_pg(ctx):  # de bewaker opent de live SQLite na de omzetting nooit meer (§3.1)
+            raise HTTPException(409, PRE_UPDATE_ON_PG_NL)
         result = _stage_pre_update(ctx, pre, principal)
         if touch is not None:
             touch()
@@ -911,9 +925,14 @@ def _restore_backup(name: str, body: RestoreBody, request: Request, principal: P
     path = _backup_path(ctx, name)
     if body.confirm != name:
         raise HTTPException(422, "Bevestiging komt niet overeen met de back-upnaam")
-    if on_pg(ctx) or path.suffix == DUMP_SUFFIX:
-        raise HTTPException(409, "Terugzetten vanuit de app kan op PostgreSQL nog niet. Gebruik "
-                                 "de herstelbundel volgens docs/DATA_RECOVERY.md.")
+    if on_pg(ctx):
+        result = _stage_pg(ctx, path, principal)
+        if touch is not None:
+            touch()
+        return result
+    if path.suffix == DUMP_SUFFIX:
+        raise HTTPException(409, "Een dump is van MediaGuard 1.4.0 (PostgreSQL) en kan hier niet "
+                                 "worden teruggezet.")
     meta_file = path.with_suffix(".json")
     if meta_file.exists():
         meta = json.loads(meta_file.read_text(encoding="utf-8"))
@@ -938,6 +957,34 @@ def _restore_backup(name: str, body: RestoreBody, request: Request, principal: P
           target_id=name, reason="Herstel uit back-up",
           undo_hint=f"Herstel veiligheidsback-up {safety['file']}")
     return {"restored": name, "safety_backup": safety["file"]}
+
+
+def _stage_pg(ctx: AppContext, path: Path, principal: Principal) -> dict[str, Any]:
+    """Op PostgreSQL (S7b): een dump of een oude ``.db`` klaarzetten. De bewaker zet hem bij
+    de volgende start terug via een database met een andere naam; de huidige database
+    verandert pas na de controle en blijft bewaard (``mediaguard_voor_<tijd>``)."""
+    from mediaguard.maintenance import preupdate
+    from mediaguard.maintenance import status as maint_status
+
+    if not maint_status.under_supervisor(ctx):
+        raise HTTPException(409, f"Niet klaargezet. {NO_SUPERVISOR_NL}")
+    meta = _meta(path)
+    if not meta or meta.get("sha256") != _sha256(path):
+        raise HTTPException(409, "Checksum klopt niet; back-up is beschadigd")
+    if path.suffix == DUMP_SUFFIX and dump_ok(meta) is not True:
+        raise HTTPException(409, "Niet klaargezet: de hersteltest van deze dump is niet gelukt "
+                                 "(of loopt nog)")
+    try:
+        info = preupdate.stage_pg(ctx.settings.data_dir, path, actor=principal.actor)
+    except preupdate.SetError as exc:
+        raise HTTPException(409, f"Niet klaargezet: {exc}") from exc
+    audit(ctx.db, actor=principal.actor, action="backup.restore_stage", target_type="backup",
+          target_id=path.name, reason="Back-up terugzetten bij de volgende start",
+          undo_hint="Annuleren onder Instellingen → Systeem → Back-ups")
+    return {"staged": path.name, "pending": info, "restored": None,
+            "message_nl": "Klaargezet. Herstart de app in TrueNAS: bij de start zet MediaGuard "
+                          "de back-up terug in een aparte database, controleert hem en wisselt "
+                          "pas dan om. De huidige database blijft bewaard."}
 
 
 def _stage_pre_update(ctx: AppContext, path: Path, principal: Principal) -> dict[str, Any]:
@@ -1472,6 +1519,13 @@ async def startup(ctx: AppContext) -> None:
             ctx, "backup", _daily_backup_loop, label_nl="Back-up en nachtonderhoud")
         if on_pg(ctx):  # wees-testclusters van een harde stop (§5.2), in een werkdraad
             import asyncio
+
+            # de dump die de bewaker vóór de migraties maakte: de hersteltest als job (S7b)
+            for meta_file in _backup_dir(ctx).glob("mediaguard-update-*.json"):
+                row = _meta(meta_file)
+                if row and row.get("hersteltest") is None and row.get("sha256"):
+                    with suppress(Exception):
+                        queue_check(ctx, str(row.get("file")), str(row["sha256"]))
 
             try:
                 await asyncio.to_thread(restore_trial.ruim_op_bij_start, restore_trial.werkmap(

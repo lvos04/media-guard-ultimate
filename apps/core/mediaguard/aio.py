@@ -1651,6 +1651,11 @@ def pg_fase(env: dict[str, str], config: Path, stop: threading.Event, show,
         keuze = status.lees_keuze(config)
         pauze = 30
         try:
+            # S7b: een onderbroken terugzetting eerst afmaken of opruimen (nooit omzetten)
+            from mediaguard.maintenance.bundle import herstel_afronden
+
+            for line in herstel_afronden(cluster, config):
+                print(f"[mediaguard] {line}", flush=True)
             besluit = status.beslis(config, cluster, keuze)
         except Exception as exc:  # noqa: BLE001 - nooit de bewaker laten vallen, niets wissen
             besluit = status.Besluit("probleem", f"de toestand van de omzetting is niet vast te "
@@ -1828,6 +1833,44 @@ def specs_with_postgres(env: dict[str, str], pg: Spec | None) -> list[Spec]:
             if spec.name != "postgres" or pg is not None]
 
 
+PG_BEWAKER_MODULE = "mediaguard.maintenance.preupdate"
+
+
+def voor_diensten_pg(env: dict[str, str], config: Path, stop: threading.Event, show) -> bool:
+    """S7b, op PostgreSQL vóór de diensten (§5.1): wezen van een gestopte hersteltest weg, een
+    in de app klaargezette terugzetting uitvoeren (database met een andere naam) en de dump
+    vóór openstaande PG-migraties. Lukt die dump niet, dan geen migratie en geen diensten:
+    probleempagina, elke 30 s opnieuw. ``False``: gestopt."""
+    from mediaguard.maintenance import restore_trial
+    from mediaguard.maintenance.preupdate import encoder_migrations
+
+    werk = Path(env.get("MG_AIO_WORK", "/work"))
+    with contextlib.suppress(OSError):
+        for line in restore_trial.ruim_op_bij_start(werk / restore_trial.TEST_MAP):
+            print(f"[mediaguard] hersteltest: {line}", flush=True)
+    args = ["--config", str(config), "--work", str(werk),
+            "--encoder-migrations", str(encoder_migrations(env))]
+    code, reden = _pg_subproces(env, stop, PG_BEWAKER_MODULE, ["pg-terugzetten", *args])
+    if code is None:
+        return False
+    if code:  # de database is ongewijzigd (pas na de controle wordt er omgewisseld)
+        print(f"[mediaguard] LET OP: terugzetten niet uitgevoerd: {reden}", flush=True)
+    while True:
+        code, reden = _pg_subproces(env, stop, PG_BEWAKER_MODULE,
+                                    ["pg-dump-voor-migraties", *args])
+        if code is None:
+            return False
+        if code == 0:
+            return True
+        tekst = (f"De back-up vóór de databasemigratie is mislukt: {reden[:300]}. De migratie "
+                 "en de diensten starten niet; de gegevens zijn ongewijzigd. MediaGuard "
+                 "probeert het elke 30 s opnieuw (maak zo nodig ruimte vrij in /config).")
+        show(tekst)
+        print(f"[mediaguard] LET OP: {tekst}", flush=True)
+        if stop.wait(30):
+            return False
+
+
 def _run_after_postgres(env: dict[str, str], config: Path, stop: threading.Event,
                         web_state: Path, launcher: WebLauncher | None,
                         fallback: _ProblemServer | None, show, pg: Spec | None) -> int:
@@ -1837,6 +1880,11 @@ def _run_after_postgres(env: dict[str, str], config: Path, stop: threading.Event
         # SQLite-migratie, geen live lezer en geen SQLite-terugzetting. De kern migreert PG zelf.
         from mediaguard.arr import dbschema
 
+        if not env.get(schema.AIO_RECOVERY_ENV) and not voor_diensten_pg(env, config, stop,
+                                                                          show):
+            if fallback is not None:
+                fallback.close()
+            return 0  # gestopt tijdens het terugzetten of het wachten op de dump
         for line in dbschema.repair_bundled(config, FORKS):
             print(f"[mediaguard] {line}", flush=True)
     elif not env.get(schema.AIO_RECOVERY_ENV):
@@ -1902,7 +1950,8 @@ def _run_after_postgres(env: dict[str, str], config: Path, stop: threading.Event
     from mediaguard.maintenance.preupdate import config_locks, encoder_migrations
 
     if env.get(schema.AIO_RECOVERY_ENV) == "pg" or on_pg:
-        # shortcut: terugzetten op PostgreSQL volgt in S7b; op PG nooit een SQLite-omwisseling
+        # op PG nooit een SQLite-omwisseling; een klaargezette terugzetting volgt bij de start
+        # (voor_diensten_pg), met PostgreSQL al gezond en de diensten nog gestopt
         return code
     with config_locks(config):
         for line in apply_staged_restore(config, None, encoder_migrations(env)):

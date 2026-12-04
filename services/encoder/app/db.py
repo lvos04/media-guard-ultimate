@@ -1303,25 +1303,29 @@ class PgDatabase:
             _lock_wait.reset(token)
 
     def apply_migrations(self) -> None:
-        """PG-migraties van ``migrations_pg/encode`` (elk in een eigen schrijftransactie, DDL
-        is transactioneel); één runner tegelijk via een sessieslot. De herstelset vóór een
-        migratie volgt in S7b als dump."""
+        """PG-migraties van ``migrations_pg/encode``, alle openstaande in één transactie (DDL
+        is transactioneel: één mislukte laat het oude schema staan); één runner tegelijk via een
+        sessieslot. De dump vóór de migraties maakt de bewaker (S7b)."""
         files = self.pg_migration_files()
         session = self._connect()
         try:
             self._session_lock(session, LOCK_KEY_ENCODE_MIGRATION, True,
                                time.monotonic() + INIT_LOCK_WAIT_S, "migratieslot")
-            for version, path in files:
-                with self.connection() as conn:
-                    if version in _pg_versions(conn, f"{PG_SCHEMA}.schema_versie", "versie"):
+            with self.connection() as conn:  # alle openstaande in één transactie (S7b)
+                done = _pg_versions(conn, f"{PG_SCHEMA}.schema_versie", "versie")
+                toegepast = []
+                for version, path in files:
+                    if version in done:
                         continue
                     conn.executescript(path.read_text(encoding="utf-8"))
                     conn.execute(
                         "INSERT INTO schema_versie(versie, naam, toegepast_op) VALUES (?,?,?)",
                         (version, path.name, datetime.now(UTC).isoformat()),
                     )
-                    conn.commit()
-                LOGGER.info("PG-migratie %s toegepast", path.name)
+                    toegepast.append(path.name)
+                conn.commit()
+            for naam in toegepast:
+                LOGGER.info("PG-migratie %s toegepast", naam)
         except Error as exc:
             raise MigrationError(f"PG-migratie mislukt: {exc}") from exc
         finally:

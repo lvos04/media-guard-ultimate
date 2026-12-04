@@ -48,7 +48,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
-from mediaguard import event_keys
+from mediaguard import event_keys, schema
 from mediaguard.maintenance import preupdate, restore_trial
 from mediaguard.schema import SchemaTooNew
 
@@ -461,8 +461,17 @@ def open_bundle(path: Path, code: str, keyfile: Path) -> tuple[dict[str, Any], b
 def restore(path: Path, code: str, keyfile: Path, target: Path) -> list[str]:
     """Pakt de bundel uit in ``target`` (bv. een lege /config). Bestaande bestanden worden
     niet overschreven maar als ``.voor-herstel`` bewaard. Een bundel met een PostgreSQL-dump
-    gaat naar het cluster van ``target`` (:func:`_restore_pg`)."""
-    with preupdate.config_locks(target):
+    gaat naar het cluster van ``target`` (:func:`_restore_pg`). Weigert zolang de bewaker van
+    MediaGuard deze map vasthoudt (de app draait, ook in een andere container): nooit een
+    tweede postmaster en nooit een gewist postmaster.pid naast een draaiende app."""
+    with contextlib.ExitStack() as sloten:
+        if target.is_dir():
+            try:  # hetzelfde slot als aio.main: de kernel geeft het vrij bij elke stop
+                sloten.enter_context(schema.startup_lock(target, blocking=False))
+            except BlockingIOError as exc:
+                raise BundleError("MediaGuard draait nog op deze map. Stop de app in TrueNAS "
+                                  "en start het herstel daarna opnieuw.") from exc
+        sloten.enter_context(preupdate.config_locks(target))
         try:
             with path.open("rb") as handle:
                 header, _ = _read_header(handle)
@@ -531,15 +540,45 @@ def _pg_ctl(cl: Any, what: str) -> None:
         raise BundleError(f"PostgreSQL {what} mislukt: {res.stderr.strip()[-300:]}")
 
 
-def _restore_dump(cl: Any, dump: Path, meta: dict[str, Any], target: Path) -> None:
-    """Herstel in een eigen database ``mediaguard_herstel_<tijd>``: pg_restore, controle en
-    pg_meta (nieuw database_id) daar, pas dan in één transactie omwisselen (de huidige
-    database blijft als ``mediaguard_voor_<tijd>``) en daarna het token (kopie → hoofdbestand).
-    Een harde stop vóór het omwisselen laat ``mediaguard`` en de tokens ongemoeid; erna kent
-    :func:`status.beslis` het token niet (ander database_id): probleem, niets gewist, nooit
-    een nieuwe omzetting."""
+def _restore_dump(cl: Any, dump: Path, meta: dict[str, Any], target: Path) -> str:
+    """De dump via :func:`herstel_database`: pg_restore in de herstel-database en daar de
+    controle van tellingen en versies tegen de metadata."""
     import subprocess
 
+    from mediaguard.pg import cluster as pgc
+
+    def vul(herstel: str) -> None:
+        res = subprocess.run([str(cl.bin / "pg_restore"), "-j", "1", "--exit-on-error",  # noqa: S603
+                              "-d", cl.dsn(pgc.ADMIN, herstel, connect_timeout=10),
+                              str(dump)], capture_output=True, text=True, check=False)
+        if res.returncode:
+            raise BundleError(f"pg_restore mislukt: {res.stderr.strip()[-300:]}")
+
+    def controle(conn: Any) -> list[str]:
+        restore_trial._sessie(conn)
+        conn.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        fouten = restore_trial._vergelijk(meta, restore_trial._afdruk(conn),
+                                          *restore_trial._versies(conn))
+        conn.execute("COMMIT")
+        return fouten
+
+    return herstel_database(cl, target, vul, controle)
+
+
+#: Journaal van een lopende terugzetting (MG-140 S7b): welke herstel-database, welk nieuw
+#: database_id. Na een harde stop maakt :func:`herstel_afronden` het werk af of ruimt het op.
+HERSTEL_JOURNAAL = ("core", "postgres", "herstel.json")
+
+
+def herstel_database(cl: Any, target: Path, vul: Callable[[str], None],
+                     controle: Callable[[Any], list[str]]) -> str:
+    """Terugzetten via een database met een andere naam (§5.1, §3.5 N2): ``vul`` zet de
+    gegevens in ``mediaguard_herstel_<tijd>``, ``controle`` (in die database) geeft de fouten.
+    Pas daarna pg_meta (nieuw database_id), in één transactie omwisselen (de huidige database
+    blijft als ``mediaguard_voor_<tijd>``) en het token (kopie → hoofdbestand). Een harde
+    stop laat ``mediaguard`` en de tokens tot het omwisselen ongemoeid; daarna maakt
+    :func:`herstel_afronden` het token af. Nooit een nieuwe omzetting, nooit gewiste tokens.
+    Geeft de naam van de bewaarde database ('' als die leeg was)."""
     from psycopg import sql
     from psycopg.types.json import Jsonb
 
@@ -547,7 +586,8 @@ def _restore_dump(cl: Any, dump: Path, meta: dict[str, Any], target: Path) -> No
     from mediaguard.pg import status
 
     cl.ensure_roles()  # rollen eerst: de dump zet de eigenaren terug
-    with status.verbind(cl, "postgres") as conn:  # resten van een afgebroken herstel
+    herstel_afronden(cl, target)  # een eerder onderbroken terugzetting eerst
+    with status.verbind(cl, "postgres") as conn:  # resten zonder journaal (kill vóór het journaal)
         for (naam,) in conn.execute("SELECT datname FROM pg_database WHERE datname LIKE %s",
                                     (f"{pgc.DATABASE}_herstel_%",)).fetchall():
             conn.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(naam)))
@@ -555,27 +595,21 @@ def _restore_dump(cl: Any, dump: Path, meta: dict[str, Any], target: Path) -> No
     db = sql.Identifier(pgc.DATABASE)
     herstel = f"{pgc.DATABASE}_herstel_{label}"
     oud = f"{pgc.DATABASE}_voor_{label}"
-    with status.verbind(cl, "postgres") as conn:
-        conn.execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0 ENCODING 'UTF8' "
-                             "LOCALE_PROVIDER builtin BUILTIN_LOCALE 'C.UTF-8'").format(
-                                 sql.Identifier(herstel)))
-    na_stap("aangemaakt")
+    nieuw_id = status.nieuw_database_id()
+    status._atomisch(target.joinpath(*HERSTEL_JOURNAAL), json.dumps(
+        {"herstel": herstel, "oud": oud, "database_id": nieuw_id}).encode())
     try:
-        res = subprocess.run([str(cl.bin / "pg_restore"), "-j", "1", "--exit-on-error",  # noqa: S603
-                              "-d", cl.dsn(pgc.ADMIN, herstel, connect_timeout=10),
-                              str(dump)], capture_output=True, text=True, check=False)
-        if res.returncode:
-            raise BundleError(f"pg_restore mislukt: {res.stderr.strip()[-300:]}")
+        with status.verbind(cl, "postgres") as conn:
+            conn.execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0 ENCODING 'UTF8' "
+                                 "LOCALE_PROVIDER builtin BUILTIN_LOCALE 'C.UTF-8'").format(
+                                     sql.Identifier(herstel)))
+        na_stap("aangemaakt")
+        vul(herstel)
         na_stap("hersteld")
         with status.verbind(cl, herstel) as conn:
-            restore_trial._sessie(conn)
-            conn.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            fouten = restore_trial._vergelijk(meta, restore_trial._afdruk(conn),
-                                              *restore_trial._versies(conn))
-            conn.execute("COMMIT")
+            fouten = controle(conn)
             if fouten:
-                raise BundleError("Teruggezette database klopt niet met de bundel: "
-                                  + "; ".join(fouten[:5]))
+                raise BundleError("Teruggezette database klopt niet: " + "; ".join(fouten[:5]))
             vorige = status.lees_meta(conn)
             conn.execute(
                 "INSERT INTO core.pg_meta (database_id, klaar, omgezet_op, omgezet_door, sqlite, "
@@ -583,9 +617,8 @@ def _restore_dump(cl: Any, dump: Path, meta: dict[str, Any], target: Path) -> No
                 "SET database_id = EXCLUDED.database_id, klaar = true, omgezet_op = "
                 "EXCLUDED.omgezet_op, omgezet_door = EXCLUDED.omgezet_door, sqlite = "
                 "EXCLUDED.sqlite, export = NULL",
-                (status.nieuw_database_id(), (vorige or {}).get("omgezet_op") or status.nu(),
+                (nieuw_id, (vorige or {}).get("omgezet_op") or status.nu(),
                  status.OMGEZET_DOOR, Jsonb(status.sqlite_identiteit(target))))
-            token = status.lees_meta(conn)
         na_stap("pg_meta")
         with status.verbind(cl, "postgres") as conn:
             with status.verbind(cl) as live:
@@ -597,10 +630,9 @@ def _restore_dump(cl: Any, dump: Path, meta: dict[str, Any], target: Path) -> No
                     db, sql.Identifier(oud)))
                 conn.execute(sql.SQL("ALTER DATABASE {} RENAME TO {}").format(
                     sql.Identifier(herstel), db))
-    except BaseException as exc:  # ook een onverwachte fout: de herstel-database weg
-        with contextlib.suppress(Exception), status.verbind(cl, "postgres") as conn:
-            conn.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(
-                sql.Identifier(herstel)))
+    except BaseException as exc:  # ook een onverwachte fout: herstel-database en journaal weg
+        with contextlib.suppress(Exception):
+            herstel_afronden(cl, target)
         if isinstance(exc, BundleError) or not isinstance(exc, Exception):
             raise
         raise BundleError(f"Herstel in PostgreSQL mislukt: {type(exc).__name__}: "
@@ -609,9 +641,54 @@ def _restore_dump(cl: Any, dump: Path, meta: dict[str, Any], target: Path) -> No
     if leeg:  # net door ensure_roles gemaakt: niets te bewaren
         with status.verbind(cl, "postgres") as conn:
             conn.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(oud)))
-    cl.ensure_roles()  # rechten op de teruggezette database
-    assert token is not None
-    status.schrijf_bestanden_uit_meta(target, token)  # kopie → hoofdbestand
+    herstel_afronden(cl, target)
+    return "" if leeg else oud
+
+
+def herstel_afronden(cl: Any, target: Path) -> list[str]:
+    """Na een (onderbroken) terugzetting, vóór de toestandsmachine: is ``mediaguard`` al
+    omgewisseld (pg_meta draagt het nieuwe database_id), dan rechten en token (kopie →
+    hoofdbestand) afmaken, maar alleen bij een ongewijzigde SQLite-identiteit (anders beslist
+    de probleempagina, §3.3). Anders de herstel-database weg; ``mediaguard`` en de tokens zijn
+    dan nooit aangeraakt. Daarna het journaal weg."""
+    from psycopg import sql
+
+    from mediaguard.pg import cluster as pgc
+    from mediaguard.pg import status
+
+    pad = target.joinpath(*HERSTEL_JOURNAAL)
+    try:
+        journaal = json.loads(pad.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError):
+        journaal = {}  # onleesbaar: niets aannemen, niets afmaken
+    if not isinstance(journaal, dict):
+        journaal = {}
+    with status.verbind(cl, "postgres") as conn:
+        bestaat = conn.execute("SELECT 1 FROM pg_database WHERE datname = %s",
+                               (pgc.DATABASE,)).fetchone() is not None
+    meta = None
+    if bestaat:  # na 'cluster-weggooien' is er nog geen database: alleen opruimen
+        with status.verbind(cl) as conn:
+            meta = status.lees_meta(conn)
+    if meta and journaal.get("database_id") and meta["database_id"] == journaal["database_id"]:
+        if status.sqlite_identiteit(target) != meta.get("sqlite"):
+            uit = ["terugzetten: de SQLite-bestanden zijn na het omwisselen gewijzigd; het token "
+                   "is niet bijgewerkt (zie de probleempagina)"]
+        else:
+            cl.ensure_roles()  # rechten op de teruggezette database
+            status.schrijf_bestanden_uit_meta(target, meta)
+            uit = [f"terugzetten afgerond: database {meta['database_id']} is nu de stand"]
+    else:
+        herstel = journaal.get("herstel")
+        if isinstance(herstel, str) and herstel.startswith(f"{pgc.DATABASE}_herstel_"):
+            with status.verbind(cl, "postgres") as conn:
+                conn.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(
+                    sql.Identifier(herstel)))
+        uit = ["een onderbroken terugzetting is opgeruimd; de database is ongewijzigd"]
+    status.verwijder_bestand(pad)
+    return uit
 
 
 def _place(staging: Path, target: Path, *, skip: set[str]) -> list[str]:

@@ -1310,10 +1310,10 @@ class PgDatabase:
     # -- migratierunner -------------------------------------------------------------------
     def initialize(self, *, pre_update_set: Path | None = None,
                    encoder_migrations: Path | None = None) -> None:
-        """PG-migraties uit :data:`PG_MIGRATIONS_DIR` toepassen (elk in een eigen transactie
-        onder het schrijfslot; DDL is transactioneel). Eén runner tegelijk via een
-        sessie-advisory-lock. De herstelset vóór een migratie (``pre_update_set``) volgt in S7b
-        als dump; de encoder migreert zelf (S4)."""
+        """PG-migraties uit :data:`PG_MIGRATIONS_DIR` toepassen, alle openstaande in één
+        transactie onder het schrijfslot (DDL is transactioneel). Eén runner tegelijk via een
+        sessie-advisory-lock. De dump vóór de migraties maakt de bewaker (S7b,
+        ``preupdate.dump_voor_migraties``); de encoder migreert zelf (S4)."""
         del pre_update_set, encoder_migrations
         if os.environ.get(schema.AIO_RECOVERY_ENV):
             self.check_schema()
@@ -1354,10 +1354,13 @@ class PgDatabase:
         with contextlib.suppress(OSError):
             marker.write_text(json.dumps(info), encoding="utf-8")
         try:
-            for file in pending:
-                info["to"] = file.stem
-                with self._write_transaction() as conn:
-                    if file.stem in schema.pg_applied_versions(conn):
+            # Alle openstaande migraties in één transactie (S7b): één mislukte → rollback van
+            # allemaal; de database blijft op het oude schema (de vorige versie start erop).
+            with self._write_transaction() as conn:
+                done = schema.pg_applied_versions(conn)
+                for file in pending:
+                    info["to"] = file.stem
+                    if file.stem in done:
                         continue
                     if file.stem == "200_basis":  # cursor_key 'core/outbox.key', als SQLite 156
                         event_keys.ensure_key(event_keys.key_path(folder), _owner_of(folder))

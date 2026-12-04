@@ -140,9 +140,9 @@ export default function SystemPage() {
         ) : null}
       </div>
       <DangerDialog open={Boolean(restore)} onClose={() => setRestore(null)} icon={DatabaseBackup} pending={pending === "restore"} title={t("system.restoreTitle", { name: restore ? (restore.label_nl ?? dateTime(restore.created_at)) : "" })}
-        description={restore?.restore_mode === "bij-stoppen" ? t("system.restorePreUpdateBody") : t("system.restoreBody")}
-        confirmWord={restore?.name} confirmLabel={restore?.restore_mode === "bij-stoppen" ? t("system.restorePreUpdate") : t("system.restore")}
-        onConfirm={async () => { if (!restore) return; const r = await run("restore", "post", `/backups/${encodeURIComponent(backupName(restore))}/restore`, { confirm: backupName(restore) }, restore.restore_mode === "bij-stoppen" ? t("system.staged") : t("system.restored")); if (r !== undefined) { setRestore(null); void backups.reload(); } }} />
+        description={restore?.restore_mode === "bij-stoppen" ? t("system.restorePreUpdateBody") : restore?.restore_mode === "bij-start" ? t("system.restoreAtStartBody") : t("system.restoreBody")}
+        confirmWord={restore?.name} confirmLabel={restore?.restore_mode === "bij-stoppen" || restore?.restore_mode === "bij-start" ? t("system.restorePreUpdate") : t("system.restore")}
+        onConfirm={async () => { if (!restore) return; const r = await run("restore", "post", `/backups/${encodeURIComponent(backupName(restore))}/restore`, { confirm: backupName(restore) }, restore.restore_mode === "bij-stoppen" ? t("system.staged") : restore.restore_mode === "bij-start" ? t("system.stagedAtStart") : t("system.restored")); if (r !== undefined) { setRestore(null); void backups.reload(); } }} />
     </>
   );
 }

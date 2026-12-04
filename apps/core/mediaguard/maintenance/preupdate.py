@@ -2741,6 +2741,227 @@ def snapshot_before_start(config_root: Path, *, core_migrations: Path,
         return archive
 
 
+# -- PostgreSQL (MG-140 S7b) -----------------------------------------------------------------
+#: Een in de app klaargezette terugzetting op PostgreSQL; de bewaker voert haar uit bij de
+#: volgende start, vóór de diensten (§5.1). Los van :data:`STAGE_MARKER` (SQLite).
+PG_STAGE = "terugzetten-pg.json"
+PG_DB_WERK = "mediaguard-db-terugzetten"
+_PG_BACKUP_NAME = re.compile(r"^mediaguard-[\w.-]+\.(?:dump|db)$")
+
+
+def stage_pg(core: Path, path: Path, *, actor: str) -> dict[str, Any]:
+    """Zet een dump (``.dump``) of een oude SQLite-back-up (``.db``) klaar. Alleen de naam en
+    de controlesom; het terugzetten zelf gebeurt bij de volgende start (de diensten draaien
+    dan nog niet)."""
+    if path.parent != core / "backups" or not _PG_BACKUP_NAME.match(path.name) \
+            or path.is_symlink() or not path.is_file():
+        raise SetError("deze back-up kan niet worden teruggezet")
+    info = {"file": path.name, "sha256": _sha256(path), "requested_at": _now(),
+            "requested_by": actor}
+    _publish(core / PG_STAGE, json.dumps(info))
+    return info
+
+
+def pending_pg(core: Path) -> dict[str, Any] | None:
+    try:
+        info = json.loads((core / PG_STAGE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return info if isinstance(info, dict) else None
+
+
+def cancel_pg(core: Path) -> bool:
+    if not (core / PG_STAGE).exists():
+        return False
+    _forget(core / PG_STAGE)
+    return True
+
+
+def apply_staged_pg(config: Path, cluster: Any, werk: Path, migrations: Path,
+                    max_age_s: float = STAGE_MAX_AGE_S) -> list[str]:
+    """Bij de start, vóór de diensten: de klaargezette terugzetting via een database met een
+    andere naam (:func:`bundle.herstel_database`). Een dump gaat met pg_restore, een oude
+    ``.db`` via de omzetter (kern uit de back-up, de AV1-gegevens blijven die van nu, zoals
+    in 1.3). De live database verandert pas na de controle; een kill laat het verzoek staan
+    (de volgende start probeert opnieuw), een fout haalt het weg met de reden als uitkomst."""
+    from mediaguard.maintenance import bundle
+
+    core = config / "core"
+    info = pending_pg(core)
+    if info is None:
+        if (core / PG_STAGE).exists():
+            _forget(core / PG_STAGE)
+            return ["een onleesbaar terugzetverzoek is weggehaald; er is niets teruggezet"]
+        return []
+    name = str(info.get("file") or "")
+    result: dict[str, Any] = {"ok": False, "set": name, "previous": None, "error": None}
+    try:
+        requested = datetime.fromisoformat(str(info.get("requested_at")))
+        if (datetime.now(UTC) - requested).total_seconds() > max_age_s:
+            raise SetError("het verzoek is ouder dan 24 uur; zet de back-up opnieuw klaar")
+        path = core / "backups" / name
+        if not _PG_BACKUP_NAME.match(name) or path.is_symlink() or not path.is_file():
+            raise SetError("de back-up ontbreekt")
+        if _sha256(path) != info.get("sha256"):
+            raise SetError("de back-up is gewijzigd sinds het klaarzetten")
+        if name.endswith(".dump"):
+            meta = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
+            if not isinstance(meta, dict) or meta.get("formaat") != restore_trial.DUMP_FORMAAT:
+                raise SetError("de metadata van de dump is onleesbaar")
+            vorige = bundle._restore_dump(cluster, path, meta, config)
+        else:
+            vorige = _herstel_db(config, cluster, werk, path, migrations)
+        result.update(ok=True, previous=vorige or None)
+    except Exception as exc:  # noqa: BLE001 - elke fout: verzoek weg, reden als uitkomst
+        result["error"] = str(exc)[:500] or type(exc).__name__
+    _write_result(core, result, None)
+    _forget(core / PG_STAGE)
+    if result["ok"]:
+        return [f"{name} is teruggezet; de vorige database is bewaard als {result['previous']}"]
+    return [f"terugzetten van {name} mislukt: {result['error']}; de database is ongewijzigd"]
+
+
+def _herstel_db(config: Path, cluster: Any, werk: Path, backup: Path, migrations: Path) -> str:
+    """Een oude SQLite-back-up (kern) via de omzetter in de herstel-database; de gegevens van
+    de AV1-engine (schema encode) komen uit de huidige database. Controle: de omzetter
+    verifieert de kern, de encode-tellingen moeten gelijk zijn aan die van nu."""
+    import dataclasses
+    import subprocess
+
+    from mediaguard.maintenance import bundle
+    from mediaguard.pg import cluster as pgc
+    from mediaguard.pg import omzetting, status
+
+    tmp = werk / PG_DB_WERK
+    shutil.rmtree(tmp, ignore_errors=True)
+    (tmp / "config" / "core").mkdir(parents=True, mode=0o700)
+    (tmp / "werk").mkdir(mode=0o700)
+    dump = tmp / "encode.dump"
+    with status.verbind(cluster) as conn:
+        restore_trial._sessie(conn)
+        encode_nu = {k: v for k, v in restore_trial._afdruk(conn).items()
+                     if k.startswith("encode.")}
+
+    def vul(herstel: str) -> None:
+        @dataclasses.dataclass(frozen=True)
+        class _Andere(pgc.Cluster):
+            def dsn(self, role: str, dbname: str = pgc.DATABASE, *,
+                    connect_timeout: int = 2) -> str:
+                return super().dsn(role, herstel if dbname == pgc.DATABASE else dbname,
+                                   connect_timeout=connect_timeout)
+
+        andere = _Andere(cluster.config, cluster.bin, cluster.socket_dir)
+        tconfig = tmp / "config"
+        shutil.copyfile(backup, tconfig / "core" / "mediaguard.db")
+        restore_trial.copy_cursor_key(config / "core", event_keys.key_path(tconfig / "core"))
+        omzetting.omzetten(tconfig, tmp / "werk", migrations, andere,
+                           log=lambda m: LOGGER.info("terugzetten: %s", m))
+        res = subprocess.run([str(cluster.bin / "pg_dump"), "-Fc", "--data-only",  # noqa: S603
+                              "-n", "encode", "-f", str(dump),
+                              cluster.dsn(pgc.ADMIN, connect_timeout=10)],
+                             capture_output=True, text=True, check=False)
+        if res.returncode:
+            raise SetError(f"pg_dump van de AV1-gegevens mislukt: {res.stderr.strip()[-300:]}")
+        with status.verbind(cluster, herstel) as conn, conn.transaction():
+            tabellen = [r[0] for r in conn.execute(
+                "SELECT format('%I.%I', schemaname, tablename) FROM pg_tables "
+                "WHERE schemaname = 'encode'")]
+            if tabellen:
+                conn.execute(f"TRUNCATE {', '.join(tabellen)}")
+        res = subprocess.run([str(cluster.bin / "pg_restore"), "--data-only",  # noqa: S603
+                              "--disable-triggers", "--exit-on-error", "-d",
+                              cluster.dsn(pgc.ADMIN, herstel, connect_timeout=10), str(dump)],
+                             capture_output=True, text=True, check=False)
+        if res.returncode:
+            raise SetError(f"pg_restore van de AV1-gegevens mislukt: {res.stderr.strip()[-300:]}")
+
+    def controle(conn: Any) -> list[str]:
+        restore_trial._sessie(conn)
+        nu = {k: v for k, v in restore_trial._afdruk(conn).items() if k.startswith("encode.")}
+        return [f"{t}: {nu.get(t)} ≠ {v}" for t, v in encode_nu.items() if nu.get(t) != v]
+
+    try:
+        return bundle.herstel_database(cluster, config, vul, controle)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def pg_migraties_open(cluster: Any) -> list[str]:
+    """Openstaande PG-migraties van kern en AV1-engine (namen), gelezen als mg_admin."""
+    from mediaguard.db import PG_MIGRATIONS_DIR
+    from mediaguard.pg import status
+
+    enc_dir = PG_MIGRATIONS_DIR.parent / "encode"
+    with status.verbind(cluster) as conn:
+        core = {r[0] for r in conn.execute("SELECT version FROM core.schema_migrations")} \
+            if conn.execute("SELECT to_regclass('core.schema_migrations')").fetchone()[0] \
+            else set()
+        enc = {int(r[0]) for r in conn.execute("SELECT versie FROM encode.schema_versie")} \
+            if conn.execute("SELECT to_regclass('encode.schema_versie')").fetchone()[0] \
+            else set()
+    open_ = [f.name for f in sorted(PG_MIGRATIONS_DIR.glob("*.sql")) if f.stem not in core]
+    for f in sorted(enc_dir.glob("*.sql")):
+        m = _ENC_VERSION.match(f.name)
+        if m and int(m.group(1)) not in enc:
+            open_.append(f"encode/{f.name}")
+    return open_
+
+
+def dump_voor_migraties(config: Path, cluster: Any) -> Path | None:
+    """HARDE EIS (S7b): vóór elke PG-migratie een dump in de back-upmap (soort ``update``,
+    met metadata; de hersteltest volgt als job zodra de kern draait). ``None``: niets open.
+    Mislukt de dump, dan een uitzondering: dan geen migratie en geen diensten."""
+    from mediaguard.pg import cluster as pgc
+
+    open_ = pg_migraties_open(cluster)
+    if not open_:
+        return None
+    folder = config / "core" / "backups"
+    folder.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    target = folder / f"mediaguard-update-{stamp}.dump"
+    n = 1
+    while target.exists() or target.with_suffix(".json").exists():
+        n += 1
+        target = folder / f"mediaguard-update-{stamp}-{n}.dump"
+    part = target.with_name(target.name + ".part")
+    try:
+        made = restore_trial.maak_dump(cluster.dsn(pgc.ADMIN, connect_timeout=10), part)
+        _sync(part)
+        os.replace(part, target)
+        meta = {"file": target.name, "kind": "update", "created_at": _now(),
+                "sha256": _sha256(target), "size": target.stat().st_size, "integrity_ok": True,
+                **made, "migraties": open_, "hersteltest": None}
+        _publish(target.with_suffix(".json"), json.dumps(meta, indent=2))
+    except BaseException:
+        part.unlink(missing_ok=True)
+        if not target.with_suffix(".json").exists():
+            target.unlink(missing_ok=True)
+        raise
+    return target
+
+
+def _pg_main(cmd: str, config: Path, work: Path, migrations: Path) -> int:
+    """De PG-stappen van de bewaker als subproces (stopbaar, eigen uid)."""
+    import sys
+
+    from mediaguard.pg.cluster import Cluster
+
+    cluster = Cluster.from_env({**os.environ, "MG_AIO_CONFIG": str(config)})
+    try:
+        if cmd == "pg-terugzetten":
+            for line in apply_staged_pg(config, cluster, work, migrations):
+                print(line, flush=True)
+        else:
+            made = dump_voor_migraties(config, cluster)
+            print(f"dump vóór de migraties: {made.name}" if made else
+                  "geen openstaande PG-migraties", flush=True)
+    except Exception as exc:  # noqa: BLE001 - de bewaker toont de reden
+        print(f"{type(exc).__name__}: {str(exc)[:500]}", file=sys.stderr, flush=True)
+        return 1
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:  # pragma: no cover - aangeroepen door aio
     """``python -m mediaguard.maintenance.preupdate snapshot …``: de supervisor draait dit als
     de app-gebruiker (niet als root), zodat SQLite-hulpbestanden (-wal/-shm) die bij het lezen
@@ -2750,6 +2971,11 @@ def main(argv: list[str] | None = None) -> int:  # pragma: no cover - aangeroepe
 
     p = argparse.ArgumentParser(prog="python -m mediaguard.maintenance.preupdate")
     sub = p.add_subparsers(dest="cmd", required=True)
+    for cmd in ("pg-terugzetten", "pg-dump-voor-migraties"):
+        action = sub.add_parser(cmd)
+        action.add_argument("--config", required=True, type=Path)
+        action.add_argument("--work", required=True, type=Path)
+        action.add_argument("--encoder-migrations", required=True, type=Path)
     for cmd in ("inspect", "snapshot", "upgrade", "pg-guard"):
         action = sub.add_parser(cmd)
         action.add_argument("--config", required=True, type=Path)
@@ -2762,6 +2988,8 @@ def main(argv: list[str] | None = None) -> int:  # pragma: no cover - aangeroepe
     restore.add_argument("--set", required=True)
     restore.add_argument("--bevestig-stand", help="Bevestig de getoonde historische wissel")
     a = p.parse_args(argv)
+    if a.cmd.startswith("pg-") and a.cmd != "pg-guard":
+        return _pg_main(a.cmd, a.config, a.work, a.encoder_migrations)
     try:
         if a.cmd == "zet-klaar":
             core = a.kernmap.resolve()

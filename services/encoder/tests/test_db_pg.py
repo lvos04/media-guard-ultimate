@@ -326,3 +326,23 @@ def test_eigen_kopie_van_de_encodemigratie_is_gelijk_aan_die_van_de_kern() -> No
     assert sorted(p.name for p in eigen.glob("*.sql")) == sorted(p.name for p in kern.glob("*.sql"))
     for path in kern.glob("*.sql"):
         assert (eigen / path.name).read_bytes() == path.read_bytes(), path.name
+
+
+def test_mislukte_migratie_rolt_alle_openstaande_terug(
+    enc: PgDatabase, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MG-140 S7b: alle openstaande PG-migraties in één transactie. Faalt er één, dan blijft
+    het oude schema staan (ook de migratie die wel lukte), zodat de vorige versie erop start."""
+    echte = enc.pg_migration_files()
+    goed, kapot = tmp_path / "900_s7b_proef.sql", tmp_path / "901_s7b_kapot.sql"
+    goed.write_text("CREATE TABLE s7b_proef (x int);\n", encoding="utf-8")
+    kapot.write_text("SELECT * FROM bestaat_niet;\n", encoding="utf-8")
+    monkeypatch.setattr(enc, "pg_migration_files", lambda: [*echte, (900, goed), (901, kapot)])
+    voor = enc.applied_versions()
+    with pytest.raises(encdb.MigrationError, match="bestaat_niet"):
+        enc.apply_migrations()
+    assert enc.applied_versions() == voor
+    assert enc.fetch_one("SELECT to_regclass('encode.s7b_proef') AS t")["t"] is None
+    monkeypatch.setattr(enc, "pg_migration_files", lambda: [*echte, (900, goed)])
+    enc.apply_migrations()
+    assert enc.applied_versions() == voor | {900}
