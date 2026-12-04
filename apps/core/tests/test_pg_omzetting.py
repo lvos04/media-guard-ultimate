@@ -49,14 +49,15 @@ def _bin() -> Path:
 
 @pytest.fixture(scope="module")
 def cluster():
-    pytest.importorskip("psycopg")
+    pg_bin = _bin()  # eerst: zonder PostgreSQL 18 (Python 3.12-job) overslaan
+    pytest.importorskip("psycopg", exc_type=ImportError)  # ook zonder libpq
     basis = Path(tempfile.mkdtemp(prefix="mgs5-"))  # kort pad: Unix-socket
     os.environ.setdefault("MG_UID", str(os.getuid()))
     os.environ.setdefault("MG_GID", str(os.getgid()))
     config = basis / "config"
     (config / "core").mkdir(parents=True)
     bootstrap.run(config / "secrets", [], [])
-    cl = pgc.Cluster(config, bin=_bin(), socket_dir=basis / "pg")
+    cl = pgc.Cluster(config, bin=pg_bin, socket_dir=basis / "pg")
     spec = aio.Spec("postgres", cl.argv(), {"PATH": os.environ["PATH"], "LC_ALL": "C.UTF-8"},
                     check=cl.ping, before_start=cl.prepare, ready_wait=60, stop_rank=10,
                     stop_signal=signal.SIGINT, probe_timeout=2.0)
