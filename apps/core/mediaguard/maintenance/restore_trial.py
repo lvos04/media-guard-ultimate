@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import threading
 from collections.abc import Callable, Iterator
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 
 from cryptography.fernet import Fernet, InvalidToken
@@ -139,6 +139,7 @@ TEST_MAP = "mediaguard-hersteltest"
 TEST_PREFIX = "test-"
 SOCKET_PREFIX = "mght-"
 TEST_ROL = "mg_hersteltest"
+DUMP_MARGE = 512 * 1024 * 1024  # bovenop de databasegrootte
 PROEF_RIJEN = 100
 MB = 1024**2
 # Zelfde tekstvorm van elke rij bij het maken en bij de hersteltest (afdruk per tabel).
@@ -250,6 +251,11 @@ def maak_dump(dsn: str, doel: Path) -> dict[str, object]:
             core, encode = _versies(conn)
             grootte = _waarde(conn, "SELECT pg_database_size(current_database())")
             versie = _waarde(conn, "SHOW server_version")
+            # de map deelt vaak de dataset met het live cluster: nooit ENOSPC door een dump
+            nodig, vrij = int(grootte) + DUMP_MARGE, shutil.disk_usage(doel.parent).free
+            if vrij < nodig:
+                raise PgFout(f"dump niet gemaakt: te weinig vrije ruimte (nodig ±{nodig // MB} "
+                             f"MB, vrij {vrij // MB} MB)")
             _draai(_laag([str(pg_bin() / "pg_dump"), "-Fc", f"--snapshot={snapshot}",
                           "-f", str(doel), "--dbname", beheer]), "pg_dump")
             conn.execute("COMMIT")
@@ -284,10 +290,32 @@ def _vergelijk(meta: dict, tellingen: dict, core: list[str], encode: list[str]) 
     return fouten
 
 
+def _postmaster_van(data: Path) -> int | None:
+    """Het pid uit ``postmaster.pid``, alleen als dat proces aantoonbaar dít cluster draait:
+    de postmaster staat met zijn werkmap in de datamap. Een hergebruikt pid (na een harde stop
+    en een nieuwe container) of een zombie telt niet."""
+    try:
+        pid = int((data / "postmaster.pid").read_text(errors="replace").split("\n", 1)[0])
+        cwd = os.readlink(f"/proc/{pid}/cwd")
+    except (OSError, ValueError):
+        return None
+    return pid if pid > 0 and os.path.realpath(cwd) == os.path.realpath(data) else None
+
+
 def _stop(data: Path) -> None:
-    if (data / "postmaster.pid").exists():
-        subprocess.run([str(pg_bin() / "pg_ctl"), "-D", str(data), "-m", "immediate",  # noqa: S603
-                        "-w", "-t", "60", "stop"], capture_output=True, check=False, timeout=90)
+    """Stop de postmaster van dit testcluster (SIGQUIT = immediate). Geen pg_ctl: dat
+    signaleert elk pid uit het pidbestand, ook een vreemd proces."""
+    import signal
+    import time
+
+    pid = _postmaster_van(data)
+    if pid is None:
+        return
+    with suppress(ProcessLookupError):
+        os.kill(pid, signal.SIGQUIT)
+    eind = time.monotonic() + 60
+    while _postmaster_van(data) == pid and time.monotonic() < eind:
+        time.sleep(0.1)
 
 
 def _socket_van(pidfile: Path) -> Path | None:
@@ -304,23 +332,16 @@ def _socket_van(pidfile: Path) -> Path | None:
 
 
 def ruim_wezen_op(root: Path) -> list[str]:
-    """Achtergebleven testclusters (harde stop): een levende wees-postmaster (herkend aan
-    postmaster.pid en /proc/<pid>/comm) krijgt ``pg_ctl stop -m immediate``, daarna gaat de
-    map weg. Alleen onder het slot aanroepen."""
-    from mediaguard.pg import cluster as pgc
-
+    """Achtergebleven testclusters (harde stop): een wees-postmaster van dát testcluster
+    (werkmap = datamap, :func:`_postmaster_van`) wordt gestopt; een ander proces met het pid uit
+    het pidbestand blijft ongemoeid. Daarna gaat de map weg. Alleen onder het slot aanroepen."""
     weg = []
     for map_ in sorted(root.glob(TEST_PREFIX + "*")):
         if not map_.is_dir() or map_.is_symlink():
             continue
         pidfile = map_ / "data" / "postmaster.pid"
         sock = _socket_van(pidfile)
-        try:
-            eerste = pidfile.read_text(errors="replace").split("\n", 1)[0].strip()
-        except OSError:
-            eerste = ""
-        if eerste.isdigit() and pgc._postgres_alive(int(eerste)):
-            _stop(map_ / "data")
+        _stop(map_ / "data")
         shutil.rmtree(map_, ignore_errors=True)
         if sock is not None:
             shutil.rmtree(sock, ignore_errors=True)

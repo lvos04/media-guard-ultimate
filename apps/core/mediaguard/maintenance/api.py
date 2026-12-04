@@ -189,6 +189,10 @@ def _create_dump(ctx: AppContext, kind: str, actor: str) -> dict[str, Any]:
     daarna een job (§5.2). Geen kopie van de AV1-database: de dump dekt het schema encode."""
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     target = _backup_dir(ctx) / f"mediaguard-{kind}-{stamp}{DUMP_SUFFIX}"
+    n = 1
+    while target.exists() or target.with_suffix(".json").exists():  # zelfde seconde: nooit
+        n += 1                                                      # een dump overschrijven
+        target = _backup_dir(ctx) / f"mediaguard-{kind}-{stamp}-{n}{DUMP_SUFFIX}"
     part = target.with_name(target.name + ".part")
     try:
         made = restore_trial.maak_dump(ctx.db.dsn, part)  # type: ignore[attr-defined]

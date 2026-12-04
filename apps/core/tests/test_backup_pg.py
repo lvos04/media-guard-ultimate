@@ -168,6 +168,58 @@ def test_volle_work_laat_alleen_de_test_mislukken(pg_ctx, client, monkeypatch):
     assert not list(werk.glob(restore_trial.TEST_PREFIX + "*"))
 
 
+def test_twee_dumps_in_dezelfde_seconde_overschrijven_elkaar_niet(pg_ctx, monkeypatch):
+    from datetime import UTC, datetime
+
+    class Vast(datetime):
+        @classmethod
+        def now(cls, tz=None):  # type: ignore[no-untyped-def,override]
+            return datetime(2026, 12, 4, 12, 0, 0, tzinfo=UTC)
+
+    monkeypatch.setattr(maint, "datetime", Vast)
+    ctx = pg_ctx
+    eerste = maint.create_backup(ctx, kind="auto")
+    tweede = maint.create_backup(ctx, kind="auto")
+    assert eerste["file"] != tweede["file"]
+    for meta in (eerste, tweede):
+        pad = ctx.settings.backup_dir / meta["file"]
+        assert maint._sha256(pad) == meta["sha256"] == maint._meta(pad)["sha256"]
+
+
+def test_dump_begint_niet_zonder_ruimte_naast_het_live_cluster(pg_ctx, monkeypatch):
+    ctx = pg_ctx
+    echte = shutil.disk_usage
+    backups = ctx.settings.backup_dir
+    backups.mkdir(parents=True, exist_ok=True)
+    vol = namedtuple("usage", "total used free")(10 << 30, 10 << 30, 64 << 20)
+    monkeypatch.setattr(restore_trial.shutil, "disk_usage",
+                        lambda p: vol if Path(p) == backups else echte(p))
+    with pytest.raises(maint.BackupError, match="te weinig vrije ruimte"):
+        maint.create_backup(ctx, kind="manual")
+    assert not list(backups.glob("mediaguard-*"))  # niets begonnen, ook geen .part
+    assert not ctx.db.fetch_all("SELECT id FROM jobs WHERE job_type=?", (JOB,))
+
+
+def test_onvolledige_bundels_drukken_de_laatste_complete_niet_weg(pg_ctx, monkeypatch):
+    ctx = pg_ctx
+    bundle.setup(ctx, "test")
+    ctx.config.set("global", "", "backup.bundle_retention", 2, "t")
+    goed = bundle.create(ctx)
+    map_ = bundle.bundle_dir(ctx)
+    echte = shutil.disk_usage
+    werk = _werk(ctx)
+    vol = namedtuple("usage", "total used free")(10 << 30, 10 << 30, 1 << 20)
+    monkeypatch.setattr(restore_trial.shutil, "disk_usage",
+                        lambda p: vol if Path(p) == werk else echte(p))
+    for _ in range(3):  # /work blijft vol: elke nieuwe bundel is onvolledig
+        time.sleep(1.1)  # bundelnaam op de seconde
+        bundle.create(ctx)
+    namen = sorted(p.name for p in map_.glob("mediaguard-bundel-*.mgbundle"))
+    assert goed["file"] in namen, namen
+    assert len(namen) == 3  # de nieuwste 2 plus de laatste complete
+    assert [bundle._is_complete(map_ / n) for n in namen] == [True, False, False]
+
+
 def _levend(pid: int) -> bool:
     """Een gestopte wees blijft in een container zonder init als zombie staan (CI): die telt
     als gestopt."""
@@ -208,6 +260,33 @@ def test_wees_postmaster_na_harde_stop_wordt_opgeruimd(pg_ctx, tmp_path):
     assert not wees.exists() and not sock.exists()
     # en de volgende hersteltest loopt gewoon
     assert maint.run_dump_check(ctx, meta["file"])["ok"] is True
+
+
+def test_wees_opruimen_laat_een_vreemd_postgres_proces_met_dat_pid_staan(tmp_path):
+    """Pid-hergebruik na een harde stop: het pid uit postmaster.pid is nu een ander
+    'postgres'-proces (bijv. een backend van het live cluster). Dat krijgt geen signaal."""
+    nep = tmp_path / "bin" / "postgres"
+    nep.parent.mkdir()
+    nep.symlink_to(sys.executable)
+    proc = subprocess.Popen([str(nep), "-c", "import time; time.sleep(120)"],  # noqa: S603
+                            cwd=tmp_path)
+    try:
+        eind = time.monotonic() + 10
+        while Path(f"/proc/{proc.pid}/comm").read_text().strip() != "postgres":
+            assert time.monotonic() < eind
+            time.sleep(0.05)
+        root = tmp_path / "werk"
+        data = root / (restore_trial.TEST_PREFIX + "oud") / "data"
+        data.mkdir(parents=True)
+        (data / "PG_VERSION").write_text("18\n")
+        (data / "postmaster.pid").write_text(f"{proc.pid}\n{data}\n0\n5432\n\n")
+        assert restore_trial.ruim_op_bij_start(root) == [restore_trial.TEST_PREFIX + "oud"]
+        time.sleep(0.5)
+        assert proc.poll() is None, "een vreemd proces kreeg een signaal"
+        assert not data.parent.exists()
+    finally:
+        proc.kill()
+        proc.wait(10)
 
 
 @pytest.mark.parametrize("ingang", ["setup", "bundel", "opruimen", "terugzetten"])
@@ -411,3 +490,65 @@ def test_bundel_rondreis_en_daarna_blijft_het_cluster_bij_een_herstart(live, liv
 def _meta_id(cl: pgc.Cluster) -> str:
     with status.verbind(cl) as conn:
         return status.lees_meta(conn)["database_id"]
+
+
+KILL_SCRIPT = """
+import os, subprocess, sys
+from pathlib import Path
+from mediaguard.maintenance import bundle
+from mediaguard.pg import status
+stap = sys.argv[5]
+def dood(s):
+    if s == stap:
+        os.kill(os.getpid(), 9)
+bundle.na_stap = dood
+status.na_stap = dood
+echt = subprocess.run
+def run(argv, *a, **k):
+    if stap == "pg_restore" and str(argv[0]).endswith("pg_restore") and "--list" not in argv:
+        echt([*argv[:-1], "--section=pre-data", argv[-1]], *a, **k)  # half hersteld
+        os.kill(os.getpid(), 9)
+    return echt(argv, *a, **k)
+subprocess.run = run
+bundle.restore(Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
+"""
+
+
+def test_harde_stop_tijdens_bundelherstel_zet_nooit_opnieuw_om(live, live_ctx):
+    """Kill op elke stap van het terugzetten: daarna nooit 'omzetten' uit de oude SQLite,
+    nooit beide tokenbestanden weg, en ``mediaguard`` heeft de gegevens (oud of nieuw)."""
+    ctx = live_ctx
+    code = bundle.setup(ctx, "test")["recovery_code"]
+    ctx.state_set("voor.de.kill", 1)
+    made = bundle.create(ctx)
+    assert made is not None
+    pad = bundle.bundle_dir(ctx) / made["file"]
+    sleutel = pad.parent / bundle.KEYFILE
+    ctx.db.close()
+    hoofd, kopie = status.bestanden(live.config)
+    for stap in ("aangemaakt", "pg_restore", "hersteld", "pg_meta", "omgewisseld", "kopie"):
+        _pg_ctl(live, "stop")
+        proc = subprocess.run([sys.executable, "-c", KILL_SCRIPT, str(pad), code,  # noqa: S603
+                               str(sleutel), str(live.config), stap],
+                              capture_output=True, text=True, timeout=300)
+        assert proc.returncode == -signal.SIGKILL, (stap, proc.stderr[-2000:])
+        with contextlib.suppress(subprocess.CalledProcessError):
+            _pg_ctl(live, "stop")  # de postmaster van de afgebroken CLI
+        _pg_ctl(live, "start")
+        besluit = status.beslis(live.config, live)
+        assert besluit.soort in ("pg", "probleem"), (stap, besluit.soort, besluit.log)
+        assert (status.lees_bestand(hoofd), status.lees_bestand(kopie)) != \
+            ("ontbreekt", "ontbreekt"), stap
+        with status.verbind(live) as conn:
+            assert conn.execute("SELECT count(*) FROM core.system_state WHERE key = "
+                                "'voor.de.kill'").fetchone()[0] == 1, stap
+    # daarna loopt een volledig herstel gewoon door
+    _pg_ctl(live, "stop")
+    try:
+        bundle.restore(pad, code, sleutel, live.config)
+    finally:
+        _pg_ctl(live, "start")
+    assert status.beslis(live.config, live).soort == "pg"
+    with status.verbind(live, "postgres") as conn:
+        assert conn.execute("SELECT count(*) FROM pg_database WHERE datname LIKE "
+                            "'mediaguard_herstel_%'").fetchone()[0] == 0

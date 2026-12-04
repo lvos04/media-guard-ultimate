@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import hashlib
 import io
 import json
@@ -34,6 +35,7 @@ import sqlite3
 import sys
 import tarfile
 import tempfile
+from collections.abc import Callable
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
@@ -60,6 +62,7 @@ KEYFILE = "herstelsleutel.json"
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # geen 0/O/1/I
 PG_DUMP = "core/mediaguard.dump"
 PG_META = "core/mediaguard.dump.json"
+na_stap: Callable[[str], None] = lambda _stap: None  # noqa: E731 - testhaak (kill-proef)
 
 
 # -- sleutels -------------------------------------------------------------------------------
@@ -286,8 +289,16 @@ def _finish(ctx: AppContext, folder: Path, target: Path, blob: bytes,
         _publish(proof, json.dumps({"bundle": _digest(blob), "key": key_digest}).encode())
     _sweep_partials(folder)
     keep = int(ctx.config.value("backup.bundle_retention"))
-    # alleen opruimen na een geslaagde nieuwe bundel; tellen doen alleen complete bundels
-    for old in sorted(folder.glob("mediaguard-bundel-*.mgbundle"))[:-keep]:
+    # De nieuwste ``keep`` bundels blijven. Van de oudere gaat een complete (met
+    # proefherstel, wat offsite eist) alleen weg als er daarna nog ``keep`` complete
+    # overblijven; een onvolledige oudere bundel telt niet mee en gaat weg.
+    bundels = sorted(folder.glob("mediaguard-bundel-*.mgbundle"))
+    complete = {b for b in bundels if _is_complete(b)}
+    for old in bundels[:-keep]:
+        if old in complete:
+            if len(complete) <= keep:
+                continue
+            complete.discard(old)
         old.unlink(missing_ok=True)
         _proof_path(old).unlink(missing_ok=True)
     return {"file": target.name, "size": target.stat().st_size}
@@ -334,6 +345,14 @@ def _read_header(handle: io.BufferedIOBase) -> tuple[dict[str, Any], bytes]:
 
 def _has_restore_proof(header: dict) -> bool:
     return header.get("complete") is True and header.get("proefherstel") == 1
+
+
+def _is_complete(path: Path) -> bool:
+    try:
+        with path.open("rb") as handle:
+            return _has_restore_proof(_read_header(handle)[0])
+    except (OSError, BundleError):
+        return False
 
 
 def require_complete(handle: io.BufferedIOBase) -> None:
@@ -513,9 +532,14 @@ def _pg_ctl(cl: Any, what: str) -> None:
 
 
 def _restore_dump(cl: Any, dump: Path, meta: dict[str, Any], target: Path) -> None:
+    """Herstel in een eigen database ``mediaguard_herstel_<tijd>``: pg_restore, controle en
+    pg_meta (nieuw database_id) daar, pas dan in één transactie omwisselen (de huidige
+    database blijft als ``mediaguard_voor_<tijd>``) en daarna het token (kopie → hoofdbestand).
+    Een harde stop vóór het omwisselen laat ``mediaguard`` en de tokens ongemoeid; erna kent
+    :func:`status.beslis` het token niet (ander database_id): probleem, niets gewist, nooit
+    een nieuwe omzetting."""
     import subprocess
 
-    import psycopg
     from psycopg import sql
     from psycopg.types.json import Jsonb
 
@@ -523,28 +547,27 @@ def _restore_dump(cl: Any, dump: Path, meta: dict[str, Any], target: Path) -> No
     from mediaguard.pg import status
 
     cl.ensure_roles()  # rollen eerst: de dump zet de eigenaren terug
-    db, oud = sql.Identifier(pgc.DATABASE), None
+    with status.verbind(cl, "postgres") as conn:  # resten van een afgebroken herstel
+        for (naam,) in conn.execute("SELECT datname FROM pg_database WHERE datname LIKE %s",
+                                    (f"{pgc.DATABASE}_herstel_%",)).fetchall():
+            conn.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(naam)))
+    label = status.tijdlabel().replace("-", "_")
+    db = sql.Identifier(pgc.DATABASE)
+    herstel = f"{pgc.DATABASE}_herstel_{label}"
+    oud = f"{pgc.DATABASE}_voor_{label}"
     with status.verbind(cl, "postgres") as conn:
-        with status.verbind(cl) as live:
-            leeg = live.execute("SELECT count(*) FROM pg_class c JOIN pg_namespace n ON "
-                                "n.oid = c.relnamespace WHERE n.nspname IN ('core', 'encode')"
-                                ).fetchone()[0] == 0
-        if leeg:  # net door ensure_roles gemaakt
-            conn.execute(sql.SQL("DROP DATABASE {}").format(db))
-        else:
-            oud = f"{pgc.DATABASE}_voor_{status.tijdlabel()}".replace("-", "_")
-            conn.execute(sql.SQL("ALTER DATABASE {} RENAME TO {}").format(
-                db, sql.Identifier(oud)))
         conn.execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0 ENCODING 'UTF8' "
-                             "LOCALE_PROVIDER builtin BUILTIN_LOCALE 'C.UTF-8'").format(db))
+                             "LOCALE_PROVIDER builtin BUILTIN_LOCALE 'C.UTF-8'").format(
+                                 sql.Identifier(herstel)))
+    na_stap("aangemaakt")
     try:
         res = subprocess.run([str(cl.bin / "pg_restore"), "-j", "1", "--exit-on-error",  # noqa: S603
-                              "-d", cl.dsn(pgc.ADMIN, pgc.DATABASE, connect_timeout=10),
+                              "-d", cl.dsn(pgc.ADMIN, herstel, connect_timeout=10),
                               str(dump)], capture_output=True, text=True, check=False)
         if res.returncode:
             raise BundleError(f"pg_restore mislukt: {res.stderr.strip()[-300:]}")
-        cl.ensure_roles()
-        with status.verbind(cl) as conn:
+        na_stap("hersteld")
+        with status.verbind(cl, herstel) as conn:
             restore_trial._sessie(conn)
             conn.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
             fouten = restore_trial._vergelijk(meta, restore_trial._afdruk(conn),
@@ -563,16 +586,30 @@ def _restore_dump(cl: Any, dump: Path, meta: dict[str, Any], target: Path) -> No
                 (status.nieuw_database_id(), (vorige or {}).get("omgezet_op") or status.nu(),
                  status.OMGEZET_DOOR, Jsonb(status.sqlite_identiteit(target))))
             token = status.lees_meta(conn)
-    except (BundleError, OSError, psycopg.Error) as exc:
-        with status.verbind(cl, "postgres") as conn:  # niets kwijt: de vorige database terug
-            conn.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(db))
-            if oud is not None:
+        na_stap("pg_meta")
+        with status.verbind(cl, "postgres") as conn:
+            with status.verbind(cl) as live:
+                leeg = live.execute(
+                    "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = "
+                    "c.relnamespace WHERE n.nspname IN ('core', 'encode')").fetchone()[0] == 0
+            with conn.transaction():  # beide namen tegelijk: nooit een halve 'mediaguard'
                 conn.execute(sql.SQL("ALTER DATABASE {} RENAME TO {}").format(
-                    sql.Identifier(oud), db))
-        if isinstance(exc, BundleError):
+                    db, sql.Identifier(oud)))
+                conn.execute(sql.SQL("ALTER DATABASE {} RENAME TO {}").format(
+                    sql.Identifier(herstel), db))
+    except BaseException as exc:  # ook een onverwachte fout: de herstel-database weg
+        with contextlib.suppress(Exception), status.verbind(cl, "postgres") as conn:
+            conn.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(
+                sql.Identifier(herstel)))
+        if isinstance(exc, BundleError) or not isinstance(exc, Exception):
             raise
         raise BundleError(f"Herstel in PostgreSQL mislukt: {type(exc).__name__}: "
                           f"{str(exc)[:300]}") from exc
+    na_stap("omgewisseld")
+    if leeg:  # net door ensure_roles gemaakt: niets te bewaren
+        with status.verbind(cl, "postgres") as conn:
+            conn.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(oud)))
+    cl.ensure_roles()  # rechten op de teruggezette database
     assert token is not None
     status.schrijf_bestanden_uit_meta(target, token)  # kopie → hoofdbestand
 
