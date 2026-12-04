@@ -363,3 +363,133 @@ def test_import_voltooid_zonder_episodefile_op_beide_motoren(client, ctx, hooks)
     assert dup["status"] == "duplicate" and dup["event_id"] == first["event_id"]
     samenvatting["downloadId"] = "HASH2"  # zonder eerdere import per bestand: bewaren
     assert client.post(url, json=samenvatting, headers=h).json()["status"] == "stored"
+
+
+def _ep(ctx, episode_id, season, episode, absolute, when, scene=(None, None)):
+    ctx.db.execute("INSERT INTO lib_episodes(instance_id,provider_id,series_provider_id,"
+                   "season_number,episode_number,absolute_episode_number,scene_season_number,"
+                   "scene_episode_number,air_date_utc,synced_at) "
+                   "VALUES ('sonarr-anime',?,12,?,?,?,?,?,?,?)",
+                   (episode_id, season, episode, absolute, *scene,
+                    when.isoformat(timespec="seconds").replace("+00:00", "Z"),
+                    "2026-12-01T00:00:00Z"))
+
+
+BC_NEW = [{"id": 2006, "season_number": 2, "episode_number": 6, "absolute_episode_number": 176}]
+OLD_TITLE = "Black.Clover.S02E06.1080p.WEB.H264-GRP"
+
+
+def _black_clover(ctx):
+    """TVDB na de samenvoeging: seizoen 1 = afl. 1-170 (S01E57 = het oude S02E06, 8 jaar
+    geleden; S01E170 5 jaar geleden) en het nieuwe S02E06 (#176), 3 dagen geleden uitgezonden.
+    Geen S01E06: het bewijs mag niet op een toevallig gelijk nummer steunen. Geeft de
+    uitzending van S02E06."""
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime.now(UTC)
+    _ep(ctx, 1057, 1, 57, 57, now - timedelta(days=8 * 365))
+    _ep(ctx, 1170, 1, 170, 170, now - timedelta(days=5 * 365))
+    air = now - timedelta(days=3)
+    _ep(ctx, 2006, 2, 6, 176, air)
+    return air
+
+
+def test_pre_grab_rejects_old_release_after_renumbering(client, ctx, hooks):
+    # MG-AFL: een oude 'Black Clover S02E06' (2018, nu S01E57) is niet het nieuwe S02E06:
+    # toen liep seizoen 1 (tot S01E170) nog, dus seizoen 2 bestond niet
+    _black_clover(ctx)
+    r = post(client, "/api/v1/hooks/pre-grab",
+             grab(OLD_TITLE, episodes=BC_NEW, age_hours=8 * 365 * 24 - 24)).json()
+    assert r["decision"] == "reject" and r["reason_code"] == "IDENTITY_MISMATCH"
+    assert "oudere nummering" in r["message"] and "S01E170" in r["message"]
+    # anime-naam met absoluut nummer '- 57' uit dezelfde tijd
+    r = post(client, "/api/v1/hooks/pre-grab",
+             grab("[Grp] Black Clover - 57 (1080p)", episodes=BC_NEW,
+                  age_hours=8 * 365 * 24 - 24)).json()
+    assert r["decision"] == "reject"
+    # na de uitzending verschenen, of leeftijd onbekend (0): toegestaan
+    for age in (2 * 24, 0):
+        new = grab("[Grp] Black Clover S2 - 06 (1080p)", episodes=BC_NEW, age_hours=age)
+        assert post(client, "/api/v1/hooks/pre-grab", new).json()["decision"] == "accept"
+
+
+@pytest.mark.parametrize("hours_before,decision", [(47, "accept"), (49, "reject")])
+def test_pre_grab_airdate_margin_boundary(client, ctx, hooks, hours_before, decision):
+    # bewijs via scene-nummering (XEM): S01E57 heette S02E06
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime.now(UTC)
+    _ep(ctx, 1057, 1, 57, 57, now - timedelta(days=8 * 365), scene=(2, 6))
+    air = now - timedelta(days=3)
+    _ep(ctx, 2006, 2, 6, 176, air)
+    age = (now - air).total_seconds() / 3600 + hours_before
+    r = post(client, "/api/v1/hooks/pre-grab",
+             grab(OLD_TITLE, episodes=BC_NEW, age_hours=age)).json()
+    assert r["decision"] == decision
+
+
+def test_pre_grab_early_stream_of_later_season_not_rejected(client, ctx, hooks):
+    # proef E: S01 (5 jaar geleden), S02E06 staat bij TVDB over 10 dagen, release 5 dagen oud
+    # (vroege streaming). S01E06 heeft toevallig nummer 6: geen bewijs van hernummering.
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime.now(UTC)
+    _ep(ctx, 1006, 1, 6, 6, now - timedelta(days=5 * 365))
+    _ep(ctx, 2006, 2, 6, 30, now + timedelta(days=10))
+    eps = [{"id": 2006, "season_number": 2, "episode_number": 6, "absolute_episode_number": 30}]
+    r = post(client, "/api/v1/hooks/pre-grab",
+             grab("Show.S02E06.1080p.NF.WEB-DL-GRP", episodes=eps, age_hours=5 * 24)).json()
+    assert r["decision"] == "accept"
+
+
+def test_pre_grab_no_judgement_without_proof_of_renumbering(client, ctx, hooks):
+    # foute/latere TVDB-datum: release ouder dan de uitzending, maar geen eerdere aflevering
+    # met hetzelfde nummer → geen blijvende weigering
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime.now(UTC)
+    _ep(ctx, 501, 1, 1, 1, now - timedelta(days=400))
+    _ep(ctx, 509, 1, 9, 9, now + timedelta(days=30))
+    eps = [{"id": 509, "season_number": 1, "episode_number": 9, "absolute_episode_number": 9}]
+    r = post(client, "/api/v1/hooks/pre-grab",
+             grab("Show.S01E09.1080p.WEB-GRP", episodes=eps, age_hours=10 * 24)).json()
+    assert r["decision"] == "accept"
+    # specials (seizoen 0): nooit een datumoordeel
+    _ep(ctx, 600, 0, 6, None, now + timedelta(days=300))
+    sp = [{"id": 600, "season_number": 0, "episode_number": 6}]
+    assert post(client, "/api/v1/hooks/pre-grab",
+                grab("Show.S00E06.1080p.WEB-GRP", episodes=sp, age_hours=24 * 365)
+                ).json()["decision"] == "accept"
+    # onbekende aflevering (lib_episodes loopt achter): geen oordeel
+    other = [{"id": 2007, "season_number": 2, "episode_number": 7}]
+    assert post(client, "/api/v1/hooks/pre-grab",
+                grab("Black.Clover.S02E07.1080p.WEB-GRP", episodes=other,
+                     age_hours=8 * 365 * 24)).json()["decision"] == "accept"
+
+
+def test_pre_import_rejects_old_release_grabbed_earlier(client, ctx, hooks):
+    # al gegrabd terwijl lib_episodes het nieuwe S02E06 nog niet kende (sync liep achter):
+    # pre-grab gaf geen oordeel maar legde de publicatiedatum vast
+    from mediaguard.downloads.failures import refusal_reason
+
+    accepted = post(client, "/api/v1/hooks/pre-grab",
+                    grab(OLD_TITLE, episodes=BC_NEW, age_hours=8 * 365 * 24 - 24)).json()
+    assert accepted["decision"] == "accept"
+    _black_clover(ctx)
+    body = {"instance_id": "sonarr-anime", "app": "sonarr",
+            "path": "/downloads/Black.Clover.S02E06.1080p.WEB.H264-GRP.mkv",
+            "download_id": "BC-OLD", "release_title": OLD_TITLE,
+            "series": {"id": 12, "tvdb_id": 81189, "series_type": "anime"},
+            "episodes": BC_NEW}
+    r = post(client, "/api/v1/hooks/pre-import", body).json()
+    assert r["decision"] == "reject" and "oudere nummering" in r["message"]
+    # Sonarr toont de weigering in de wachtrij: weg + blocklist, Sonarr zoekt opnieuw
+    assert refusal_reason([f"MediaGuard: {r['message']} [{r['reason_code']}]"])
+    # een release zonder vastgelegde datum: geen oordeel, gewone identiteitscontrole
+    fresh = {**body, "download_id": "BC-NEW", "release_title": "[Grp] Black Clover S2 - 06",
+             "path": "/downloads/[Grp] Black Clover S2 - 06.mkv"}
+    assert post(client, "/api/v1/hooks/pre-import", fresh).json()["decision"] == "accept"
+    # identiteitscontrole uit: ook geen datumweigering bij pre-import
+    ctx.config.set("instance", "sonarr-anime", "hooks.pregrab_identity_check", False, "t")
+    off = {**body, "download_id": "BC-OFF"}
+    assert post(client, "/api/v1/hooks/pre-import", off).json()["decision"] == "accept"

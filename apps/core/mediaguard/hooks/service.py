@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any
 from mediaguard import emergency, jobs
 from mediaguard.audio import inventory
 from mediaguard.audio.evaluate import AudioPolicy, evaluate_inventory, validate_claims
-from mediaguard.db import dumps, utcnow
+from mediaguard.db import dumps, loads, utcnow
 from mediaguard.identity import service as identity
 from mediaguard.identity.engine import EpisodeRef
 from mediaguard.identity.parser import parse_release
@@ -51,6 +51,13 @@ def setting_defs() -> list[SettingDef]:
                    "Check episode number in release name",
                    help_nl="Weigert alleen bij een eenduidig verkeerd SxxEyy (niet bij anime/"
                            "scene-nummering).", scopes=HOOK_SCOPES),
+        SettingDef("hooks.airdate_margin_hours", "int", 48, CATEGORY,
+                   "Release mag zoveel eerder dan de uitzending (uur)",
+                   "Release may precede the air date by (hours)",
+                   help_nl="Ouder dan dit vóór de uitzending én er bestaat al een oudere "
+                           "aflevering met hetzelfde nummer: andere aflevering, niet grabben of "
+                           "importeren.", minimum=0, maximum=24 * 60, unit="uur",
+                   scopes=HOOK_SCOPES, advanced=True),
         SettingDef("hooks.audio_score_step", "int", 1000, CATEGORY,
                    "Scorebijstelling per audiostap", "Score adjustment per audio tier",
                    help_nl="Bijv. anime: Dual Audio +2 stappen, Engels +1, Japans 0.",
@@ -254,6 +261,102 @@ def _recent_same_grab(ctx: AppContext, instance_id: str, title: str,
     return None
 
 
+def _utc(value: Any) -> datetime | None:
+    try:
+        when = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return when if when.tzinfo else when.replace(tzinfo=UTC)
+
+
+def published_at(release: dict[str, Any]) -> datetime | None:
+    """Publicatiemoment uit de leeftijd die de fork meestuurt; None = onbekend."""
+    try:
+        age = float(release.get("age_hours") or 0)
+    except (TypeError, ValueError):
+        return None
+    return datetime.now(UTC) - timedelta(hours=age) if age > 0 else None
+
+
+def released_before_airing(ctx: AppContext, instance_id: str, episodes: list[dict[str, Any]],
+                           published: datetime | None, title: str,
+                           margin: timedelta) -> str | None:
+    """Is de release aantoonbaar een andere aflevering met hetzelfde nummer (hernummering)?
+
+    Bv. een oude 'Black Clover S02E06' (2018, nu S01E57) voor het nieuwe tweede seizoen
+    (2026) na de samenvoeging bij TVDB. Alleen een oordeel als (1) de release meer dan
+    ``margin`` ouder is dan de uitzending van élke gevraagde aflevering én (2) de hernummering
+    aantoonbaar is: een eerder seizoen liep na de publicatie nog (het doelseizoen bestond dus
+    nog niet), of scene-/absolute nummering legt het nummer bij een andere aflevering die
+    toen al was uitgezonden. Een gelijk afleveringsnummer in een ander seizoen telt niet.
+    Specials (seizoen 0), onbekende leeftijd of datum: geen oordeel (een foute TVDB-datum
+    mag een goede release niet blijvend weigeren)."""
+    ids = [int(e["id"]) for e in episodes or [] if str(e.get("id") or "").isdigit()]
+    if published is None or not ids or any(
+            str(e.get("season_number")) == "0" for e in episodes or []):
+        return None
+    marks = ",".join("?" * len(ids))
+    rows = ctx.db.fetch_all(
+        "SELECT series_provider_id, season_number, episode_number, air_date_utc FROM "
+        f"lib_episodes WHERE instance_id=? AND provider_id IN ({marks})", (instance_id, *ids))
+    airs = [a for r in rows if (a := _utc(r["air_date_utc"])) is not None]
+    # shortcut: ontbrekende lib_episodes-rij (sync loopt achter) = geen oordeel
+    if len(airs) != len(ids) or any(int(r["season_number"]) == 0 for r in rows):
+        return None
+    first_air = min(airs)
+    if published >= first_air - margin:
+        return None
+    parsed = parse_release(title)
+    numbers, absolutes = set(parsed.episodes or []), set(parsed.absolute_episodes or [])
+    if not numbers and not absolutes:
+        return None
+    series = sorted({int(r["series_provider_id"]) for r in rows})
+    season = min(int(r["season_number"]) for r in rows)
+    others = ctx.db.fetch_all(
+        "SELECT season_number, episode_number, absolute_episode_number, scene_season_number, "
+        "scene_episode_number, air_date_utc FROM lib_episodes WHERE instance_id=? AND "
+        f"series_provider_id IN ({','.join('?' * len(series))}) AND provider_id NOT IN "
+        f"({marks}) AND season_number>0 AND air_date_utc IS NOT NULL "
+        "ORDER BY air_date_utc", (instance_id, *series, *ids))
+    for o in others:
+        air = _utc(o["air_date_utc"])
+        if air is None:
+            continue
+        label = f"S{int(o['season_number']):02d}E{int(o['episode_number']):02d}"
+        if int(o["season_number"]) < season and air > published + margin:
+            why = f"{label} uit een eerder seizoen kwam pas op {air:%Y-%m-%d}"
+        elif air <= published + margin and (
+                o["absolute_episode_number"] in absolutes
+                or (o["scene_episode_number"] in numbers
+                    and o["scene_season_number"] == parsed.season)):
+            why = f"{label} met hetzelfde nummer was er al op {air:%Y-%m-%d}"
+        else:
+            continue
+        target = ", ".join(f"S{int(r['season_number']):02d}E{int(r['episode_number']):02d}"
+                           for r in rows)
+        return (f"Release is van {published:%Y-%m-%d}, {target} wordt pas op "
+                f"{first_air:%Y-%m-%d} uitgezonden en is dus ouder dan de uitzending; "
+                f"{why}: andere aflevering (oudere nummering). Sonarr zoekt een andere release.")
+    return None
+
+
+def _grab_published(ctx: AppContext, instance_id: str, title: str | None) -> datetime | None:
+    """Publicatiemoment dat pre-grab bij het toestaan van deze release vastlegde."""
+    if not title:
+        return None
+    row = ctx.db.fetch_one(
+        "SELECT details_json FROM hook_decisions WHERE instance_id=? AND ts>=? AND "
+        "hook='pre_grab' AND decision='accept' AND lower(release_title)=lower(?) "
+        "ORDER BY id DESC LIMIT 1",
+        (instance_id, (datetime.now(UTC) - timedelta(days=30)).isoformat(timespec="seconds"),
+         title))
+    return _utc(loads(row["details_json"], {}).get("published")) if row else None
+
+
+def _margin(ctx: AppContext, chain: dict[str, str]) -> timedelta:
+    return timedelta(hours=int(ctx.config.value("hooks.airdate_margin_hours", chain)))
+
+
 def pre_grab(ctx: AppContext, instance_id: str, body: dict[str, Any]) -> dict[str, Any]:
     started = time.perf_counter()
     release = body.get("release") or {}
@@ -302,6 +405,12 @@ def pre_grab(ctx: AppContext, instance_id: str, body: dict[str, Any]) -> dict[st
     cfg = eff["config"]
     expected = _refs(body.get("episodes") or []) \
         if ctx.config.value("hooks.pregrab_identity_check", chain) else []
+    published = published_at(release)
+    too_old = released_before_airing(
+        ctx, instance_id, body.get("episodes") or [], published, title,
+        _margin(ctx, chain)) if expected else None
+    if too_old:
+        return done("reject", "IDENTITY_MISMATCH", too_old)
     false_claims = set()
     row = ctx.db.fetch_one(
         "SELECT 1 FROM audio_claim_failures WHERE instance_id=? AND release_title_norm=?",
@@ -320,6 +429,8 @@ def pre_grab(ctx: AppContext, instance_id: str, body: dict[str, Any]) -> dict[st
                                 is_anime=chain.get("media_type") in ("anime", "anime_movie"))
     details = {"profile_id": eff["profile_id"], "labels": ranked.labels,
                "audio": ranked.audio["tier"]}
+    if published is not None:  # voor de datumcontrole bij de import (pre_import)
+        details["published"] = published.isoformat(timespec="seconds")
     if ranked.rejected:
         first = ranked.rejections[0]
         return done("reject", first.code, first.message_nl, details=details)
@@ -384,6 +495,12 @@ def _pre_import(ctx: AppContext, instance_id: str, body: dict[str, Any]) -> dict
                         f"{movie['id']}", {"grabbed_movie_id": prov["movie_id"]})
     else:
         episodes = body.get("episodes") or []
+        too_old = released_before_airing(
+            ctx, instance_id, episodes, _grab_published(ctx, instance_id, title), str(title or ""),
+            _margin(ctx, chain)) if ctx.config.value("hooks.pregrab_identity_check", chain) \
+            else None
+        if too_old:  # al gegrabd (vóór deze controle, of pre-grab niet bereikt)
+            return done("reject", "IDENTITY_MISMATCH", too_old)
         result = identity.evaluate(
             ctx, instance_id=instance_id, kind="episode_file",
             provider_id=",".join(str(e.get("id")) for e in episodes) or body.get("path", "?"),

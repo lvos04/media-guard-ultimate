@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Native, veilige AV1-pipeline voor één Ubuntu-host"
 requires-python = ">=3.12"
 dependencies = [
-  "fastapi>=0.116,<0.165.1",
+  "fastapi>=0.116,<0.165",
   "uvicorn[standard]>=0.35,<1",
   "pydantic>=2.11,<3",
   "psutil>=7,<8",

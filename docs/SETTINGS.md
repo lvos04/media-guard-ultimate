@@ -123,6 +123,7 @@ Ontbrekende afleveringen en films zoeken, en hoe vaak.
 | `backfill.season_search_threshold` | Seizoenszoekactie vanaf | geavanceerd | fijnafstelling; standaard is goed |
 | `backfill.unavailable_after_attempts` | 'Niet beschikbaar' na pogingen | geavanceerd | fijnafstelling; standaard is goed |
 | `backfill.unavailable_retry_days` | Nieuwe poging na 'niet beschikbaar' | geavanceerd | fijnafstelling; standaard is goed |
+| `hooks.airdate_margin_hours` | Release mag zoveel eerder dan de uitzending (uur) | geavanceerd | fijnafstelling; standaard is goed |
 | `hooks.audio_score_step` | Scorebijstelling per audiostap | geavanceerd | fijnafstelling; standaard is goed |
 | `hooks.post_import_analysis` | Analyse na import (identiteit, audio, AV1) | geavanceerd | fijnafstelling; standaard is goed |
 | `hooks.pregrab_enabled` | Pre-grab-beleid toepassen | geavanceerd | fijnafstelling; standaard is goed |

@@ -370,6 +370,7 @@
   "encoding.min_saving_percent",
   "encoding.poll_interval_seconds",
   "encoding.preset",
+  "hooks.airdate_margin_hours",
   "hooks.audio_score_step",
   "hooks.post_import_analysis",
   "hooks.pregrab_enabled",
