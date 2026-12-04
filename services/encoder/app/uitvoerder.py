@@ -21,7 +21,7 @@ from app.bestandsmetadata import MetadataError, capture_metadata
 from app.bronnen import SourceError, validate_registered_source
 from app.config import Settings
 from app.cpubudget import from_database as cpu_budget_from_database
-from app.db import Database, SchemaTooNew
+from app.db import Busy, Database, SchemaTooNew
 from app.hostlimits import effective_memory, oom_kill_count
 from app.integraties import refresh_after_replacement
 from app.jobstatus import ACTIVE_SQL, STATUS_WACHT_OP_COMMIT
@@ -35,6 +35,8 @@ from app.verificatie import VerificationResult, verify_result
 from app.vervanging import ReplacementError, atomic_replace
 
 LOGGER = logging.getLogger(__name__)
+# Hooguit zo lang opnieuw proberen bij een bezet PostgreSQL-schrijfslot (Busy).
+BUSY_RETRY_S = 30.0
 
 
 class ExecutionError(RuntimeError):
@@ -895,13 +897,22 @@ async def _run_process(
     LAST_PROCESS_FAILURE.pop(job_id, None)
 
     async def schema_checked_call(function: Any, *args: Any) -> Any:
-        try:
-            return await asyncio.to_thread(function, *args)
-        except SchemaTooNew:
-            if process.returncode is None:
-                terminate_process_group(process.pid, signal.SIGKILL)
-                await process.wait()
-            raise
+        # Busy (PostgreSQL-schrijfslot niet binnen de wachttijd, nog niets geschreven): met
+        # oplopende pauze opnieuw, hooguit BUSY_RETRY_S (vervolgpunt MG-140 → S5).
+        delay, deadline = 0.5, loop.time() + BUSY_RETRY_S
+        while True:
+            try:
+                return await asyncio.to_thread(function, *args)
+            except SchemaTooNew:
+                if process.returncode is None:
+                    terminate_process_group(process.pid, signal.SIGKILL)
+                    await process.wait()
+                raise
+            except Busy:
+                if loop.time() + delay > deadline:
+                    raise
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 8.0)
 
     async def db_call(function: Any, *args: Any) -> Any:
         """SQLite buiten de event loop. Onder schijfdruk (zes 4K-bronnen tegelijk) kan

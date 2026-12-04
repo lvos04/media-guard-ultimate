@@ -661,9 +661,11 @@ def test_kern_start_en_is_gezond_terwijl_postgres_faalt(cl, tmp_path, fout, zond
             time.sleep(0.05)
         assert core.proc is not None and core.proc.poll() is None
         assert pogingen == []  # run() start postgres niet opnieuw vóór de kern
-        assert sup.snapshot()["healthy"]  # PostgreSQL telt tot S5 niet mee
+        assert sup.snapshot()["healthy"]  # zonder token draait de kern op SQLite
         pg.next_start = time.monotonic()  # de 30 s zijn om: de bewaker probeert het opnieuw
-        while pg.next_start < time.monotonic() + 20 and time.monotonic() < deadline + 5:
+        # de voorbereiding loopt in een eigen draad (lusblokherstel S5): wacht tot ze klaar is
+        while (not pogingen or pg.preparing or pg.next_start < time.monotonic() + 20) \
+                and time.monotonic() < deadline + 5:
             time.sleep(0.05)
         assert len(pogingen) == 1 and pg.proc is None and pg.next_start > time.monotonic() + 20
     finally:

@@ -355,3 +355,15 @@ def test_gewone_schrijver_deelt_de_mapsloten_met_de_kern(tmp_path: Path) -> None
                 os.close(fd)
         conn.commit()
     assert gezien == ["core", "encode"]
+
+
+def test_open_database_kiest_pg_alleen_met_mg_pg_dsn(monkeypatch: pytest.MonkeyPatch) -> None:
+    """MG-140 S5: de engine draait op PostgreSQL zodra de bewaker MG_PG_DSN meegeeft."""
+    from app import db as db_module
+
+    monkeypatch.setattr(db_module, "PgDatabase", lambda s: ("pg", s))
+    monkeypatch.setattr(db_module, "Database", lambda s: ("sqlite", s))
+    monkeypatch.delenv("MG_PG_DSN", raising=False)
+    assert db_module.open_database(None)[0] == "sqlite"  # type: ignore[arg-type,index]
+    monkeypatch.setenv("MG_PG_DSN", "postgresql://mg_encode@/mediaguard")
+    assert db_module.open_database(None)[0] == "pg"  # type: ignore[arg-type,index]

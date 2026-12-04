@@ -20,7 +20,7 @@ import psutil
 
 from app.config import Settings
 from app.cpubudget import effective_cpu_percent
-from app.db import Database, FolderLockTimeout, folder_busy
+from app.db import Busy, Database, FolderLockTimeout, folder_busy
 from app.hervatpunten import (
     Hervatfout,
     Hervatpunt,
@@ -928,10 +928,23 @@ class Planner:
 
     async def _loop_until_stopped(self, interval: float) -> None:
         assert self._wake is not None
+        busy_rounds, last_busy_log = 0, float("-inf")
         while not self.stopping:
+            wait = interval
             try:
                 if not folder_busy(self.database, "Planner-tick"):
                     await self.tick()
+                busy_rounds = 0
+            except Busy as exc:
+                # PostgreSQL-schrijfslot bezet (vervolgpunt MG-140 → S5): oplopend wachten tot
+                # 60 s en hooguit één melding per minuut, in plaats van elke tick.
+                busy_rounds += 1
+                wait = min(60.0, interval * 2 ** min(busy_rounds, 7))
+                now = monotonic()
+                if now - last_busy_log >= 60:
+                    LOGGER.warning("Planner wacht op het databaseslot (%s); volgende poging over "
+                                   "%.0f s", exc, wait)
+                    last_busy_log = now
             except FolderLockTimeout as exc:
                 # Het slot werd net na de controle bezet: de ronde schuift één interval op.
                 LOGGER.warning("Planner-tick uitgesteld: %s", exc)
@@ -948,7 +961,7 @@ class Planner:
             if self.stopping:
                 break
             with suppress(TimeoutError):
-                await asyncio.wait_for(self._wake.wait(), timeout=interval)
+                await asyncio.wait_for(self._wake.wait(), timeout=wait)
             self._wake.clear()
         request_shutdown()
         try:

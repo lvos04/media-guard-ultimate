@@ -556,27 +556,32 @@ def apply_replan(database: Database, result: dict[str, Any]) -> bool:
     """Leg een ``replan``-uitkomst vast in besluit en job, alleen als de job nog dezelfde
     status heeft (anders is hij intussen gestart). Het commando wordt bij de start opnieuw
     opgebouwd; de oude opbouw (``commando``) en de herkansingsvlaggen vervallen."""
-
-    decision: Besluit = result["decision"]
     with database.connection() as conn:
-        changed = conn.execute(
-            """
-            UPDATE job SET baan=?,mg_policy=?,mg_inst=?,mg_vervangbaar=?,mg_waarschuwingen=?,
-                           commando=NULL,omgeleid=0,kwaliteit_herkansd=0,route_wissel=0
-            WHERE id=? AND status=?
-            """,
-            (decision.baan or "cpu", result["policy"].model_dump_json(),
-             json.dumps(result["plan"]["profile_overrides"], ensure_ascii=False),
-             int(result["replace_eligible"]),
-             json.dumps(result["plan"]["warnings"], ensure_ascii=False),
-             result["job_id"], result["status"]),
-        ).rowcount
-        if changed:
-            conn.execute(
-                "UPDATE besluit SET actie=?,baan=?,encoder=?,reden=?,payload=? WHERE id=?",
-                (decision.actie, decision.baan or None, decision.encoder or None,
-                 decision.reden, decision.model_dump_json(), result["besluit_id"]))
+        changed = apply_replan_in(conn, result)
         conn.commit()
+    return changed
+
+
+def apply_replan_in(conn: Any, result: dict[str, Any]) -> bool:
+    """Als :func:`apply_replan`, binnen de transactie van de aanroeper (geen commit)."""
+    decision: Besluit = result["decision"]
+    changed = conn.execute(
+        """
+        UPDATE job SET baan=?,mg_policy=?,mg_inst=?,mg_vervangbaar=?,mg_waarschuwingen=?,
+                       commando=NULL,omgeleid=0,kwaliteit_herkansd=0,route_wissel=0
+        WHERE id=? AND status=?
+        """,
+        (decision.baan or "cpu", result["policy"].model_dump_json(),
+         json.dumps(result["plan"]["profile_overrides"], ensure_ascii=False),
+         int(result["replace_eligible"]),
+         json.dumps(result["plan"]["warnings"], ensure_ascii=False),
+         result["job_id"], result["status"]),
+    ).rowcount
+    if changed:
+        conn.execute(
+            "UPDATE besluit SET actie=?,baan=?,encoder=?,reden=?,payload=? WHERE id=?",
+            (decision.actie, decision.baan or None, decision.encoder or None,
+             decision.reden, decision.model_dump_json(), result["besluit_id"]))
     return bool(changed)
 
 

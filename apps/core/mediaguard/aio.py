@@ -48,6 +48,8 @@ RECOVERY_SERVICES = frozenset({"postgres", "core", "web", "hookguard"})
 # Diensten waarvan een gemiste levenscontrole niet telt zolang PostgreSQL ongezond is (§2.3);
 # alleen als de kern op PostgreSQL draait (core_uses_pg, vanaf S5)
 DB_DEPENDENT = frozenset({"core", "recovery", "encode"})
+# gezet door pg_fase: de kern draait op PostgreSQL (omzettingstoken in orde)
+PG_FLAG = "MG_AIO_PG"
 # Marge tussen de time-out van de fork en die van de hookwacht: genoeg voor het tijdbudget van
 # de PostgreSQL-controle (hookguard.PG_BUDGET_S = 0,3 s) plus reserve, en voor de drie
 # SQLite-leespogingen van 0,15 s.
@@ -276,6 +278,11 @@ def build_specs(env: dict[str, str]) -> list[Spec]:
         core_env[f"MG_INSTANCE_{key}_URL"] = f"http://{INTERNAL_HOST}:{port}"
         core_env[f"MG_INSTANCE_{key}_PUBLIC_PORT"] = str(port)
 
+    from mediaguard.pg.cluster import Cluster
+
+    cluster = Cluster.from_env(env)
+    if core_uses_pg():
+        core_env["MG_PG_DSN"] = cluster.dsn("mg_core")
     core_specs = [
         Spec("core", [python, "-m", "mediaguard"],
              {**core_env, "MG_ROLE": "core", "MG_PORT": str(CORE_PORT)}, port=CORE_PORT,
@@ -315,6 +322,7 @@ def build_specs(env: dict[str, str]) -> list[Spec]:
                                                 "/opt/ffmpeg-hdr10plus/bin/ffmpeg"),
                  # info-regels naar /config/logs/encoder.log; niveau volgt core ('niveau')
                  "MG_LOG_DIR": str(config / "logs"),
+                 **({"MG_PG_DSN": cluster.dsn("mg_encode")} if core_uses_pg() else {}),
              },
              cwd=env.get("MG_AIO_ENCODER_DIR", "/opt/mediaguard-encode"),
              # /livez doet geen werk (geen ffmpeg/vainfo/DB): onder volle belasting antwoordt
@@ -361,9 +369,6 @@ def build_specs(env: dict[str, str]) -> list[Spec]:
                                         f"-data={config / instance}"], fork_env, port=port,
                              health=f"http://{INTERNAL_HOST}:{port}/ping", grace=600,
                              stop_rank=3))
-    from mediaguard.pg.cluster import Cluster
-
-    cluster = Cluster.from_env(env)
     guard_env = {**base, "HOME": str(config / "core"),
                  "MG_HOOKGUARD_PORT": str(hookguard_port),
                  "MG_HOOKGUARD_CORE": f"{INTERNAL_HOST}:{CORE_PORT}",
@@ -425,11 +430,12 @@ def hookguard_reads_pg(hook_timeout: int) -> bool:
 
 
 def core_uses_pg() -> bool:
-    """Draait de kern op PostgreSQL (vanaf S5)? Tot dan houdt PostgreSQL niets tegen: geen
-    wachten op de database, geen invloed op de gezondheid van de container."""
+    """Draait de kern op PostgreSQL? Zo ja, dan wachten core/recovery/encode op een gezonde
+    database en telt PostgreSQL mee voor de gezondheid. De bewaker zet ``MG_AIO_PG=1`` na een
+    geslaagde toestandscontrole (:func:`pg_fase`); de tests vervangen ``db.Database``."""
     from mediaguard import db
 
-    return db.Database is getattr(db, "PgDatabase", None)
+    return os.environ.get(PG_FLAG) == "1" or db.Database is getattr(db, "PgDatabase", None)
 
 
 def prepare(env: dict[str, str]) -> list[str]:
@@ -1481,7 +1487,11 @@ def _run_services(env: dict[str, str], config: Path, stop: threading.Event,
                        log_path=None if env.get(schema.AIO_RECOVERY_ENV)
                        else config / "logs" / "supervisor.log")
     try:
-        pg = start_postgres(env, early)
+        pg = postgres_tot_gezond(env, config, stop, show, early)
+        if pg is not None and not stop.is_set():
+            pg = pg_fase(env, config, stop, show, early, pg)
+            if pg is not None:
+                env[PG_FLAG] = os.environ[PG_FLAG] = "1"
         if stop.is_set():
             if fallback is not None:
                 fallback.close()
@@ -1494,24 +1504,22 @@ def _run_services(env: dict[str, str], config: Path, stop: threading.Event,
     return code
 
 
-def start_postgres(env: dict[str, str], early: Supervisor) -> Spec | None:
+def start_postgres(env: dict[str, str], early: Supervisor, *,
+                   omzetting: bool = False) -> Spec | None:
     """Start PostgreSQL vóór de kern (ontwerp MG-140 §2.3) en zet rollen en rechten gelijk.
-    ``None``: geen PostgreSQL in dit image. Anders de dienst, ook als de start mislukte.
-
-    shortcut: de kern draait tot S5 op SQLite, dus een PostgreSQL-fout (rechten, passfile,
-    initdb, start, rollen) wordt gemeld en de kern start toch; de bewaker probeert PostgreSQL
-    als gewone dienst opnieuw. Vanaf S5 is elke PostgreSQL-fout een harde fout (wacht met
-    probleempagina), net als ontbrekende binaries."""
+    ``None``: geen PostgreSQL in dit image. Anders de dienst; ``start_error`` is leeg als
+    PostgreSQL gezond is en de rollen kloppen, anders de reden (harde fout: de bewaker wacht met
+    de probleempagina, :func:`postgres_tot_gezond`)."""
     from mediaguard.pg.cluster import Cluster
 
     cluster = Cluster.from_env(env)
     if not cluster.available():
-        # shortcut: het upgradebewijs start de kern van deze commit op de vorige runtime zonder
-        # PostgreSQL; vanaf S5 is dit een harde fout.
         print(f"[mediaguard] PostgreSQL ontbreekt in dit image ({cluster.bin}); niet gestart",
               flush=True)
         return None
     pg = next(spec for spec in build_specs(env) if spec.name == "postgres")
+    if omzetting:
+        pg.before_start = lambda stop: cluster.prepare(stop, omzetting=True)
     early.specs = [pg]
     early.start(pg)
     problem = pg.start_error
@@ -1519,23 +1527,174 @@ def start_postgres(env: dict[str, str], early: Supervisor) -> Spec | None:
         if early.wait_check(pg, pg.ready_wait):
             try:
                 cluster.ensure_roles()
+                pg.start_error = ""
                 return pg
-            except Exception as exc:  # noqa: BLE001 - melden; PostgreSQL zelf is gezond
-                # shortcut: rollen alleen bij de start van de AIO; vanaf S5 na elke herstart
-                early.log(f"LET OP: rollen en rechten in PostgreSQL zetten mislukte: {exc}; "
-                          "nieuwe poging bij de volgende start")
+            except Exception as exc:  # noqa: BLE001 - harde fout met reden
+                pg.start_error = f"rollen en rechten in PostgreSQL zetten mislukte: {exc}"
                 return pg
         if early.shutdown.is_set():
             return pg
         last = (list(pg.recent) or ["geen uitvoer"])[-1].strip()[:300]
         problem = f"PostgreSQL start niet (laatste melding: {last})"
-        if pg.proc.poll() is None:
-            Supervisor._terminate(pg.proc, grace=10.0, sig=pg.stop_signal)
-        pg.proc = None
-        pg.next_start = time.monotonic() + 30
-    early.log(f"LET OP: {problem}; de kern start toch (gebruikt PostgreSQL nog niet), "
-              "nieuwe poging over 30s")
+        stop_postgres(pg)
+    pg.start_error = problem or "PostgreSQL start niet"
+    early.log(f"LET OP: {pg.start_error}; nieuwe poging over 30s")
     return pg
+
+
+def stop_postgres(pg: Spec) -> None:
+    if pg.proc is not None and pg.proc.poll() is None:
+        Supervisor._terminate(pg.proc, grace=60.0, sig=pg.stop_signal)
+    pg.proc = None
+    pg.next_start = time.monotonic() + 30
+
+
+def postgres_tot_gezond(env: dict[str, str], config: Path, stop: threading.Event, show,
+                        early: Supervisor) -> Spec | None:
+    """PostgreSQL gezond, of wachten met de probleempagina (elke 30 s een nieuwe poging).
+    Zonder PostgreSQL in het image: ``None`` als er nog niets is omgezet, anders wachten."""
+    while not stop.is_set():
+        _cluster_bewaren_op_verzoek(env, config)
+        pg = start_postgres(env, early)
+        if pg is None:
+            if not any(map(os.path.lexists, schema.pg_status_files(config / "core"))):
+                # shortcut: het upgradebewijs start de kern van deze commit op de vorige runtime
+                # zonder PostgreSQL; de kern blijft dan op SQLite. Hard vanaf S8.
+                return None
+            problem = ("de gegevens zijn omgezet naar PostgreSQL, maar PostgreSQL ontbreekt in "
+                       "dit image. Gebruik het image van MediaGuard 1.4.0 of nieuwer.")
+        elif not pg.start_error:
+            return pg
+        else:
+            problem = pg.start_error
+            stop_postgres(pg)
+        show(f"PostgreSQL: {problem}")
+        print(f"[mediaguard] LET OP: {problem}; de diensten starten niet, nieuwe poging over "
+              "30s", flush=True)
+        if stop.wait(30):
+            break
+    return None
+
+
+def pg_fase(env: dict[str, str], config: Path, stop: threading.Event, show,
+            early: Supervisor, pg: Spec) -> Spec | None:
+    """De toestandsmachine van §3.3 vóór de diensten. De PostgreSQL-dienst: de kern draait op
+    PostgreSQL; ``None``: gestopt.
+    Probleem of conflict: probleempagina, diensten starten niet, elke 30 s opnieuw (ook een
+    vastgelegde keuze, ``python -m mediaguard.pg.status kies …``)."""
+    from mediaguard.pg import status
+    from mediaguard.pg.cluster import Cluster
+
+    cluster = Cluster.from_env(env)
+    while not stop.is_set():
+        keuze = status.lees_keuze(config)
+        try:
+            besluit = status.beslis(config, cluster, keuze)
+        except Exception as exc:  # noqa: BLE001 - nooit de bewaker laten vallen, niets wissen
+            besluit = status.Besluit("probleem", f"de toestand van de omzetting is niet vast te "
+                                     f"stellen: {type(exc).__name__}: {str(exc)[:300]}")
+        for line in besluit.log:
+            print(f"[mediaguard] {line}", flush=True)
+        if besluit.soort == "pg":
+            return pg
+        if besluit.soort == "omzetten":
+            problem, pg = omzetten(env, config, stop, early, pg)
+            if problem is None:
+                continue  # opnieuw beslissen: nu met token
+            besluit = status.Besluit("probleem", problem)
+        elif besluit.cluster_onleesbaar and keuze == "cluster-weggooien":
+            stop_postgres(pg)
+        show(besluit.reden)
+        print(f"[mediaguard] LET OP: {besluit.reden}", flush=True)
+        if stop.wait(30):
+            break
+        if pg.proc is None or pg.proc.poll() is not None:
+            # na een mislukte omzetting of een gekozen nieuw cluster: eerst weer gezond
+            if (nieuw := postgres_tot_gezond(env, config, stop, show, early)) is None:
+                break
+            pg = nieuw
+    return None
+
+
+def _cluster_bewaren_op_verzoek(env: dict[str, str], config: Path) -> None:
+    """Keuze 'cluster-weggooien' (§3.3): alleen zonder tokenbestanden en met PostgreSQL
+    gestopt. Het cluster wordt niet gewist maar hernoemd naar ``data.bewaard-<tijd>``; daarna
+    maakt initdb een nieuw cluster en volgt een nieuwe omzetting van de onaangeroerde bron."""
+    from mediaguard.pg import status
+    from mediaguard.pg.cluster import Cluster
+
+    if status.lees_keuze(config) != "cluster-weggooien":
+        return
+    status.wis_keuze(config)
+    if any(map(os.path.lexists, schema.pg_status_files(config / "core"))):
+        print("[mediaguard] keuze 'cluster-weggooien' genegeerd: er ligt een omzettingstoken",
+              flush=True)
+        return
+    cluster = Cluster.from_env(env)
+    if os.path.lexists(cluster.data):
+        bewaard = cluster.base / f"data.bewaard-{status.tijdlabel()}"
+        os.rename(cluster.data, bewaard)
+        print(f"[mediaguard] het cluster is bewaard als {bewaard}; opnieuw omzetten", flush=True)
+
+
+def omzetten(env: dict[str, str], config: Path, stop: threading.Event, early: Supervisor,
+             pg: Spec) -> tuple[str | None, Spec]:
+    """De omzetting als subproces (uid van de bewaker, nice/ionice), met PostgreSQL in de
+    omzettingsconfiguratie; daarna weer de normale configuratie en de rollen. Geeft (reden of
+    ``None``, de PostgreSQL-dienst) terug. Bij een reden is er niets gewist en de bron heel."""
+    print("[mediaguard] omzetting naar PostgreSQL begint (eenmalig); de diensten starten "
+          "daarna", flush=True)
+    stop_postgres(pg)
+    omz = start_postgres(env, early, omzetting=True)
+    try:
+        if omz is None or omz.start_error:
+            problem: str | None = ("PostgreSQL start niet in de omzettingsconfiguratie: "
+                                   f"{omz.start_error if omz else 'ontbreekt'}")
+        else:
+            problem = _omzet_subproces(env, config, stop)
+    finally:
+        if omz is not None:
+            stop_postgres(omz)
+    if stop.is_set():
+        return problem or "gestopt", pg
+    normaal = start_postgres(env, early)
+    if normaal is None:
+        return "PostgreSQL ontbreekt na de omzetting", pg
+    if normaal.start_error and problem is None:
+        problem = f"PostgreSQL start niet na de omzetting: {normaal.start_error}"
+    return problem, normaal
+
+
+def _omzet_subproces(env: dict[str, str], config: Path, stop: threading.Event) -> str | None:
+    from mediaguard.maintenance.preupdate import encoder_migrations
+
+    argv = [sys.executable, "-m", "mediaguard.pg.omzetting", "--config", str(config),
+            "--work", env.get("MG_AIO_WORK", "/work"),
+            "--encoder-migrations", str(encoder_migrations(env))]
+    for prefix in (["ionice", "-c2", "-n7"], ["nice", "-n", "10"]):
+        if shutil.which(prefix[0]):
+            argv = prefix + argv
+    child_env = {**os.environ, **{k: v for k, v in env.items() if k.startswith("MG_")}}
+    proc = subprocess.Popen(argv, env=child_env, stderr=subprocess.PIPE, text=True)  # noqa: S603
+    err: list[str] = []
+    reader = threading.Thread(target=lambda: err.append(proc.stderr.read() if proc.stderr
+                                                        else ""), daemon=True)
+    reader.start()
+    while proc.poll() is None:
+        if stop.wait(1):
+            proc.terminate()  # hervatbaar: de volgende start gaat verder
+            try:
+                proc.wait(30)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            return "omzetting onderbroken door een stop"
+    reader.join(5)
+    if not proc.returncode:
+        return None
+    reden = ((err[0] if err else "").strip().splitlines() or [f"code {proc.returncode}"])[-1]
+    return (f"{reden[:500]}. Er is niets gewist; de SQLite-bron is onaangeroerd en 1.3.8 blijft "
+            "bruikbaar. MediaGuard probeert het elke 30 s opnieuw en gaat verder waar het was.")
 
 
 def specs_with_postgres(env: dict[str, str], pg: Spec | None) -> list[Spec]:
@@ -1548,7 +1707,15 @@ def specs_with_postgres(env: dict[str, str], pg: Spec | None) -> list[Spec]:
 def _run_after_postgres(env: dict[str, str], config: Path, stop: threading.Event,
                         web_state: Path, launcher: WebLauncher | None,
                         fallback: _ProblemServer | None, show, pg: Spec | None) -> int:
-    if not env.get(schema.AIO_RECOVERY_ENV):
+    on_pg = env.get(PG_FLAG) == "1"
+    if on_pg:
+        # Na het token opent 1.4.0 de live SQLite nooit meer (§3.1): geen herstelset, geen
+        # SQLite-migratie, geen live lezer en geen SQLite-terugzetting. De kern migreert PG zelf.
+        from mediaguard.arr import dbschema
+
+        for line in dbschema.repair_bundled(config, FORKS):
+            print(f"[mediaguard] {line}", flush=True)
+    elif not env.get(schema.AIO_RECOVERY_ENV):
         try:
             lines = start_core(env, config, stop, show)
         except RuntimeError as exc:
@@ -1585,7 +1752,7 @@ def _run_after_postgres(env: dict[str, str], config: Path, stop: threading.Event
         web = next(spec for spec in specs if spec.name == "web")
         threading.Thread(target=sup._pump, args=(web, launcher.worker.stdout), daemon=True).start()
     with contextlib.ExitStack() as active:
-        if not recovering:
+        if not recovering and not on_pg:
             try:
                 active.enter_context(live_core_reader(config / "core"))
             except (OSError, sqlite3.Error) as exc:
@@ -1595,8 +1762,9 @@ def _run_after_postgres(env: dict[str, str], config: Path, stop: threading.Event
     # alle diensten zijn nu gestopt: een in de app klaargezette terugzetting omwisselen
     from mediaguard.maintenance.preupdate import config_locks, encoder_migrations
 
-    if env.get(schema.AIO_RECOVERY_ENV) == "pg":
-        return code  # omgezet naar 1.4.0: 1.3.8 zet niets terug
+    if env.get(schema.AIO_RECOVERY_ENV) == "pg" or on_pg:
+        # shortcut: terugzetten op PostgreSQL volgt in S7b; op PG nooit een SQLite-omwisseling
+        return code
     with config_locks(config):
         for line in apply_staged_restore(config, None, encoder_migrations(env)):
             print(f"[mediaguard] {line}", flush=True)
@@ -1703,7 +1871,15 @@ def prepare_start(env: dict[str, str], config: Path,
         try:
             core = config / "core"
             if any(map(os.path.lexists, schema.pg_status_files(core))):
-                _preupdate("pg-guard", config, migrations, owner)  # vóór elk herstel
+                from mediaguard.pg.cluster import Cluster
+
+                if Cluster.from_env(env).available():
+                    # 1.4.0: omgezet. De SQLite wordt niet meer geopend; de toestandsmachine
+                    # (pg_fase) beslist na de start van PostgreSQL.
+                    env.pop("MG_AIO_SCHEMA_CHECK_FAILED", None)
+                    return [*out, *prepare(env)]
+                raise RuntimeError("de gegevens zijn omgezet naar PostgreSQL, maar PostgreSQL "
+                                   "ontbreekt in dit image")
             if any((core / name).exists() for name in (preupdate.STAGE_MARKER,
                                                        preupdate.COMMIT_ORIGIN)):
                 out = apply_staged_restore(config, owner, migrations)

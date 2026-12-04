@@ -1,0 +1,777 @@
+"""MG-140 S5: omzetting SQLite → PostgreSQL, toestandsmachine §3.3 en tokencontract §3.5,
+tegen een echt PostgreSQL 18-cluster (``MG_PG_BIN``; in de CI verplicht met MG_PG_VERPLICHT=1).
+
+Eén cluster per module; elke test begint met een lege database ``mediaguard`` en een eigen
+appdata-inhoud (SQLite-bron, tokenbestanden).
+"""
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import os
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import pytest
+
+from mediaguard import aio, bootstrap, schema
+from mediaguard.pg import cluster as pgc
+from mediaguard.pg import legacy_sqlite, omzetting, status, vergelijk
+
+REPO = Path(__file__).resolve().parents[3]
+FIXTURES = REPO / "tests" / "fixtures" / "aio"
+ENCODER_MIGRATIES = REPO / "services" / "encoder" / "app" / "migrations"
+# tabellen waarin een migratie rijen met de toepassingstijd of randomblob() schrijft (de
+# onafhankelijke kopie is later gemigreerd dan de werkkopie)
+MIGRATIETIJD = {"core.offsite_target_generation", "core.connector_evidence_origin",
+                "core.outbox_generation", "core.outbox_cursor_history", "encode.functie"}
+VERSIES = ["1.2.1", "1.2.2", "1.3.0", "1.3.1", "1.3.2", "1.3.3", "1.3.5", "1.3.6", "1.3.7"]
+
+
+class Kill(BaseException):  # noqa: N818 - nabootsing van een harde stop
+    """Een harde stop op een vast punt: er draait daarna niets meer van deze poging."""
+
+
+def _bin() -> Path:
+    for kandidaat in (os.environ.get("MG_PG_BIN"), "/usr/lib/postgresql/18/bin"):
+        if kandidaat and (Path(kandidaat) / "initdb").is_file():
+            return Path(kandidaat)
+    if os.environ.get("MG_PG_VERPLICHT") == "1":
+        pytest.fail("PostgreSQL verplicht (MG_PG_VERPLICHT=1): initdb niet gevonden")
+    pytest.skip("geen PostgreSQL 18-binaries (zet MG_PG_BIN)")
+
+
+@pytest.fixture(scope="module")
+def cluster():
+    pytest.importorskip("psycopg")
+    basis = Path(tempfile.mkdtemp(prefix="mgs5-"))  # kort pad: Unix-socket
+    os.environ.setdefault("MG_UID", str(os.getuid()))
+    os.environ.setdefault("MG_GID", str(os.getgid()))
+    config = basis / "config"
+    (config / "core").mkdir(parents=True)
+    bootstrap.run(config / "secrets", [], [])
+    cl = pgc.Cluster(config, bin=_bin(), socket_dir=basis / "pg")
+    spec = aio.Spec("postgres", cl.argv(), {"PATH": os.environ["PATH"], "LC_ALL": "C.UTF-8"},
+                    check=cl.ping, before_start=cl.prepare, ready_wait=60, stop_rank=10,
+                    stop_signal=signal.SIGINT, probe_timeout=2.0)
+    sup = aio.Supervisor([spec], None, None, stop_budget=20)
+    sup.start(spec)
+    assert spec.proc is not None, spec.start_error
+    assert sup.wait_check(spec, 60), list(spec.recent)
+    cl.ensure_roles()
+    try:
+        yield cl
+    finally:
+        sup.stop(budget=20)
+        shutil.rmtree(basis, ignore_errors=True)
+
+
+def _reset(cl: pgc.Cluster) -> None:
+    with status.verbind(cl, "postgres") as conn:
+        for (naam,) in conn.execute("SELECT datname FROM pg_database WHERE datname LIKE "
+                                    "'mediaguard%'").fetchall():
+            conn.execute(f'DROP DATABASE "{naam}" WITH (FORCE)')
+    cl.ensure_roles()
+    config = cl.config
+    for sub in ("encode", "core/backups", "core/postgres/export-controle"):
+        shutil.rmtree(config / sub, ignore_errors=True)
+    for path in [*config.joinpath("core").glob("mediaguard.db*"),
+                 *status.bestanden(config), config / "core" / status.KEUZE_BESTAND]:
+        with contextlib.suppress(FileNotFoundError):
+            path.unlink()
+
+
+@pytest.fixture
+def omg(cluster, tmp_path):
+    _reset(cluster)
+    status.na_stap = lambda _s: None
+    omzetting.na_tabel = lambda _t: None
+    werk = tmp_path / "work"
+    werk.mkdir()
+    yield cluster, cluster.config, werk
+    status.na_stap = lambda _s: None
+    omzetting.na_tabel = lambda _t: None
+
+
+# -- bronnen ------------------------------------------------------------------------------------
+def maak_kern(config: Path, versie: str) -> None:
+    (config / "core").mkdir(parents=True, exist_ok=True)
+    with contextlib.closing(sqlite3.connect(config / "core" / "mediaguard.db")) as conn:
+        conn.executescript((FIXTURES / f"core-{versie}.sql").read_text("utf-8"))
+        conn.execute("PRAGMA journal_mode=WAL")
+
+
+def maak_av1(config: Path) -> None:
+    """AV1-engine (app.db) op schema 027 met rijen in elke tabel die een generieke rij
+    accepteert, plus randwaarden (unicode, grote getallen, float, blob)."""
+    (config / "encode").mkdir(parents=True, exist_ok=True)
+    with contextlib.closing(sqlite3.connect(config / "encode" / "app.db")) as conn:
+        legacy_sqlite.migreer_encoder(conn, ENCODER_MIGRATIES)
+        conn.isolation_level = None
+        conn.execute("PRAGMA foreign_keys=ON")  # zoals de engine: alleen geldige verwijzingen
+        waarden = {"INTEGER": [7, 2**62, -3], "TEXT": ["é☃ tekst", "x" * 3000, "b"],
+                   "REAL": [1.5, 1e300, -0.0], "BLOB": [b"\x00\x01", b"", b"\xff"]}
+        tabellen = [r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' "
+            "AND name <> 'schema_versie'")]
+        for _ronde in range(3):  # ouders vóór kinderen, in welke volgorde dan ook
+            for tabel in tabellen:
+                kolommen = conn.execute(f'PRAGMA table_info("{tabel}")').fetchall()
+                for i in range(3):
+                    # eerst een rij met randwaarden in elke kolom; lukt dat niet (CHECK, FK),
+                    # dan alleen sleutel en verplichte kolommen, met id-achtige getallen
+                    vol = {k[1]: waarden.get((k[2] or "TEXT").upper().split("(")[0],
+                                             waarden["TEXT"])[i] for k in kolommen}
+                    minimaal = {k[1]: (1000 + i if (k[2] or "").upper() == "INTEGER"
+                                       else vol[k[1]])
+                                for k in kolommen if k[5] or (k[3] and k[4] is None)}
+                    for k in kolommen:
+                        if k[5] and (k[2] or "").upper() == "INTEGER":
+                            vol[k[1]] = 1000 + i
+                    for rij in (vol, minimaal):
+                        try:
+                            conn.execute(f'INSERT INTO "{tabel}" ({", ".join(rij)}) VALUES '
+                                         f'({", ".join("?" * len(rij))})', list(rij.values()))
+                            break
+                        except sqlite3.Error:
+                            pass
+
+
+def schrijf_state(config: Path, key: str, value: str) -> None:
+    """Een schrijvende oude versie (1.3.6 of 1.3.8) op de live SQLite."""
+    with contextlib.closing(sqlite3.connect(config / "core" / "mediaguard.db")) as conn:
+        conn.execute("INSERT INTO system_state(key, value_json, updated_at) VALUES (?, ?, 'nu')",
+                     (key, value))
+        conn.commit()
+
+
+def bron_afdruk(config: Path) -> dict[str, tuple]:
+    """Inhoud en stat van alle live SQLite-bestanden (ook of er een -shm bij kwam)."""
+    uit = {}
+    for map_ in ("core", "encode"):
+        for path in sorted((config / map_).glob("*.db*")):
+            info = path.stat()
+            uit[str(path)] = (hashlib.sha256(path.read_bytes()).hexdigest(), info.st_size,
+                              info.st_mtime_ns, info.st_ino)
+    return uit
+
+
+def zet_om(cl, config: Path, werk: Path, **kw) -> str:
+    return omzetting.omzetten(config, werk, ENCODER_MIGRATIES, cl, log=lambda _m: None, **kw)
+
+
+def _q(cl, sql: str, *args, db: str | None = None):
+    with status.verbind(cl, db) as conn:
+        cur = conn.execute(sql, args or None)
+        return cur.fetchall() if cur.description else None
+
+
+def _meta(cl) -> dict | None:
+    with status.verbind(cl) as conn:
+        return status.lees_meta(conn)
+
+
+def _token_1_3_8(config: Path):
+    """Wat 1.3.8 (regel 1-5) van de tokenbestanden vindt: (reden, verwacht)."""
+    return schema.pg_status(config / "core")
+
+
+# -- omzetting van elke fixture ------------------------------------------------------------------
+@pytest.mark.parametrize("versie", VERSIES)
+def test_omzetting_van_elke_fixture_telling_en_hash_gelijk(omg, versie):
+    cl, config, werk = omg
+    maak_kern(config, versie)
+    if versie == "1.3.7":
+        maak_av1(config)
+    voor = bron_afdruk(config)
+    database_id = zet_om(cl, config, werk)
+    assert bron_afdruk(config) == voor  # de live SQLite is nooit aangeraakt
+    meta = _meta(cl)
+    assert meta["klaar"] and meta["database_id"] == database_id
+    assert meta["sqlite"] == status.sqlite_identiteit(config) and meta["export"] is None
+    for path in status.bestanden(config):
+        assert json.loads(path.read_bytes()) == {k: meta[k] for k in status.TOKENVELDEN}
+        assert path.stat().st_mode & 0o777 == 0o600
+    assert _token_1_3_8(config) == ("geen export", None)  # 1.3.8: alleen-lezen
+    # 1) elke doeltabel heeft precies de telling en hash die tijdens het kopiëren van de
+    #    werkkopie zijn vastgelegd; 2) onafhankelijk nagerekend op een verse, gemigreerde kopie
+    #    van dezelfde bron: tellingen gelijk, hash gelijk behalve rijen die een migratie met de
+    #    toepassingstijd maakt
+    k = omzetting.kaart()
+    kopie = Path(tempfile.mkdtemp(dir=werk))
+    paden = omzetting.werkkopie(config, kopie, ENCODER_MIGRATIES, {"nieuw": versie})
+    vastgelegd = {r[0]: (r[1], r[2]) for r in _q(
+        cl, "SELECT tabel, doel_rijen, bron_hash FROM core.pg_omzetting WHERE tabel <> %s",
+        omzetting.AFRONDEN)}
+    afwijkend = set()
+    with status.verbind(cl) as conn:
+        conn.autocommit = False
+        doel = omzetting.doeltabellen(conn)
+        assert set(vastgelegd) == set(doel)
+        gevuld = 0
+        for tabel, kols in doel.items():
+            with contextlib.closing(sqlite3.connect(paden[tabel.split(".")[0]])) as bron:
+                kolommen = omzetting.kolommen(tabel, kols, bron, k)
+                b = omzetting.bronhash(bron, tabel, kolommen)
+            d = vergelijk.pg_tabel(conn, tabel, [c.naam for c in kolommen])
+            extra = tabel in ("core.schema_migrations", "encode.schema_versie")
+            if not extra:
+                assert d == vastgelegd[tabel], tabel
+            assert d[0] == b[0] + extra, tabel  # + 200_basis / 100
+            if d[1] != b[1] and not extra:
+                afwijkend.add(tabel)
+            gevuld += bool(d[0])
+        conn.rollback()
+    assert afwijkend <= MIGRATIETIJD, afwijkend
+    assert gevuld >= (20 if versie != "1.2.1" else 5)
+    # identity: de volgende waarde ligt boven max(id), ook voor AUTOINCREMENT-tabellen
+    with status.verbind(cl) as conn:
+        omzetting.verifieer(conn, sorted(doel))
+    if versie == "1.3.7":
+        assert _q(cl, "SELECT count(*) FROM encode.job")[0][0] >= 1
+        assert len([t for t, (n, _h) in vastgelegd.items() if t.startswith("encode.") and n]) >= 25
+
+
+def test_outbox_reeks_volgt_sqlite_sequence_na_gewiste_hoogste_rij(omg):
+    cl, config, werk = omg
+    maak_kern(config, "1.3.7")
+    with contextlib.closing(sqlite3.connect(config / "core" / "mediaguard.db")) as conn:
+        hoogste = conn.execute("SELECT max(id) FROM outbox_events").fetchone()[0] or 0
+        conn.execute("INSERT OR REPLACE INTO sqlite_sequence(name, seq) VALUES "
+                     "('outbox_events', ?)", (hoogste + 50,))
+        conn.commit()
+    zet_om(cl, config, werk)
+    laatste, geroepen = _q(cl, "SELECT last_value, is_called FROM "
+                               "core.outbox_events_id_seq")[0]
+    assert geroepen and laatste == hoogste + 50
+
+
+# -- live SQLite ongewijzigd over tien starts ----------------------------------------------------
+def test_live_sqlite_ongewijzigd_over_tien_starts(omg, monkeypatch):
+    cl, config, werk = omg
+    maak_kern(config, "1.3.7")
+    maak_av1(config)
+    zet_om(cl, config, werk)
+    voor = bron_afdruk(config)
+    env = {"MG_AIO_CONFIG": str(config), "MG_AIO_WORK": str(werk),
+           "MG_AIO_DATA": str(werk / "data"), "MG_PG_BIN": str(cl.bin),
+           "MG_PG_SOCKET_DIR": str(cl.socket_dir)}
+    monkeypatch.setattr(aio, "prepare", lambda _env: [])
+    from mediaguard.db import Database
+
+    for _ in range(10):
+        start_env = dict(env)
+        assert aio.prepare_start(start_env, config, None) == []
+        assert not start_env.get(schema.AIO_RECOVERY_ENV)
+        assert status.beslis(config, cl).soort == "pg"
+        db = Database(config / "core" / "mediaguard.db")
+        assert db.check_schema() is True  # alleen-lezen, zonder de SQLite te openen
+    assert bron_afdruk(config) == voor
+    assert not (config / "core" / "mediaguard.db-shm").exists()
+
+
+# -- hervatten ----------------------------------------------------------------------------------
+_KILL_NA = """
+import os, signal, sys
+from mediaguard.pg import omzetting
+n = int(sys.argv[1]); gezien = []
+def na(tabel):
+    gezien.append(tabel)
+    if len(gezien) == n:
+        os.kill(os.getpid(), signal.SIGKILL)
+omzetting.na_tabel = na
+sys.exit(omzetting.main(sys.argv[2:]))
+"""
+
+
+def _omzet_proces(cl, config: Path, werk: Path, kill_na: int | None = None):
+    env = {**os.environ, "MG_AIO_CONFIG": str(config), "MG_PG_BIN": str(cl.bin),
+           "MG_PG_SOCKET_DIR": str(cl.socket_dir),
+           "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
+    args = ["--config", str(config), "--work", str(werk), "--encoder-migrations",
+            str(ENCODER_MIGRATIES)]
+    argv = ([sys.executable, "-c", _KILL_NA, str(kill_na), *args] if kill_na
+            else [sys.executable, "-m", "mediaguard.pg.omzetting", *args])
+    return subprocess.run(argv, env=env, capture_output=True, text=True, timeout=600,
+                          check=False)
+
+
+def test_kill_na_n_tabellen_en_daarna_hervatten(omg):
+    cl, config, werk = omg
+    maak_kern(config, "1.3.7")
+    maak_av1(config)
+    voor = bron_afdruk(config)
+    proc = _omzet_proces(cl, config, werk, kill_na=12)
+    assert proc.returncode == -signal.SIGKILL, proc.stderr
+    assert not any(map(os.path.lexists, status.bestanden(config)))  # geen token
+    klaar = _q(cl, "SELECT tabel, bron_hash FROM core.pg_omzetting WHERE status = 'klaar'")
+    assert len(klaar) == 12
+    assert status.beslis(config, cl).soort == "omzetten"  # zelfde bron: hervatten
+    proc = _omzet_proces(cl, config, werk)
+    assert proc.returncode == 0, proc.stderr
+    regels = [r for r in proc.stdout.splitlines() if " rijen" in r]
+    gekopieerd = {r.split(": ")[1] for r in regels}
+    assert not gekopieerd & {t for t, _h in klaar}  # de klare tabellen zijn overgeslagen
+    assert _meta(cl)["klaar"]
+    assert status.beslis(config, cl).soort == "pg"
+    assert bron_afdruk(config) == voor
+
+
+def test_half_cluster_van_een_gewijzigde_bron_wordt_opgeruimd(omg):
+    cl, config, werk = omg
+    maak_kern(config, "1.3.6")
+    assert _omzet_proces(cl, config, werk, kill_na=5).returncode == -signal.SIGKILL
+    # 1.3.8 heeft intussen gedraaid (de bron schreef: geen token, dus mocht dat)
+    schrijf_state(config, "tussendoor", "1")
+    besluit = status.beslis(config, cl)
+    assert besluit.soort == "omzetten" and "opgeruimd" in besluit.log[0]
+    assert _q(cl, "SELECT to_regclass('core.pg_meta')")[0][0] is None
+    zet_om(cl, config, werk)
+    assert _q(cl, "SELECT value_json FROM core.system_state WHERE key = 'tussendoor'") == [("1",)]
+
+
+# -- stap B --------------------------------------------------------------------------------------
+def test_geen_token_geen_cluster_wordt_omzetten_en_verse_installatie_zonder_bron(omg):
+    cl, config, werk = omg
+    assert status.beslis(config, cl).soort == "omzetten"
+    zet_om(cl, config, werk)  # verse installatie: lege, gemigreerde werkkopie
+    assert status.beslis(config, cl).soort == "pg"
+    assert not (config / "core" / "mediaguard.db").exists()
+    assert _q(cl, "SELECT count(*) FROM core.offsite_target_generation")[0][0] == 1
+    assert _q(cl, "SELECT version FROM core.schema_migrations WHERE version = '200_basis'")
+
+
+def test_token_en_gelijke_identiteit_start_op_pg_zonder_sqlite_te_openen(omg):
+    cl, config, werk = omg
+    maak_kern(config, "1.3.7")
+    zet_om(cl, config, werk)
+    voor = bron_afdruk(config)
+    assert status.beslis(config, cl).soort == "pg"
+    assert bron_afdruk(config) == voor
+
+
+def test_n1_oude_versie_schrijft_na_de_omzetting_geeft_conflict(omg):
+    """N1: 1.3.6 (zonder wacht op het token) schrijft na de omzetting op SQLite."""
+    cl, config, werk = omg
+    maak_kern(config, "1.3.6")
+    zet_om(cl, config, werk)
+    schrijf_state(config, "door-1.3.6", "1")
+    voor = bron_afdruk(config)
+    besluit = status.beslis(config, cl)
+    assert besluit.soort == "conflict" and "kiest niet zelf" in besluit.reden
+    assert bron_afdruk(config) == voor and _meta(cl)["klaar"]  # niets aangeraakt
+
+
+def test_conflictkeuze_pg_verplaatst_sqlite_en_start_op_pg(omg):
+    cl, config, werk = omg
+    maak_kern(config, "1.3.6")
+    zet_om(cl, config, werk)
+    database_id = _meta(cl)["database_id"]
+    (config / "core" / "mediaguard.db-wal").write_bytes(b"")  # 'gewijzigd'
+    assert status.main(["--config", str(config), "kies", "pg"]) == 2  # zonder --bevestig niets
+    assert status.lees_keuze(config) is None
+    assert status.main(["--config", str(config), "kies", "pg", "--bevestig"]) == 0
+    besluit = status.beslis(config, cl, status.lees_keuze(config))
+    assert besluit.soort == "pg"
+    bewaard = list((config / "core" / "backups" / "voor-terugzetten").glob("*/core/*"))
+    assert {p.name for p in bewaard} >= {"mediaguard.db", "mediaguard.db-wal"}
+    assert not (config / "core" / "mediaguard.db").exists()
+    assert _meta(cl)["database_id"] == database_id
+    assert status.lees_keuze(config) is None
+    assert status.beslis(config, cl).soort == "pg"
+
+
+def test_conflictkeuze_sqlite_bewaart_pg_en_zet_opnieuw_om(omg):
+    cl, config, werk = omg
+    maak_kern(config, "1.3.6")
+    zet_om(cl, config, werk)
+    oud = _meta(cl)["database_id"]
+    schrijf_state(config, "na", "2")
+    status.main(["--config", str(config), "kies", "sqlite", "--bevestig"])
+    besluit = status.beslis(config, cl, status.lees_keuze(config))
+    assert besluit.soort == "omzetten"
+    assert not any(map(os.path.lexists, status.bestanden(config)))
+    bewaard = [r[0] for r in _q(cl, "SELECT datname FROM pg_database WHERE datname LIKE "
+                                    "'mediaguard_voor_%'", db="postgres")]
+    assert len(bewaard) == 1
+    assert _q(cl, "SELECT database_id::text FROM core.pg_meta", db=bewaard[0]) == [(oud,)]
+    cl.ensure_roles()  # zoals de bewaker na de herstart: een nieuwe, lege database
+    zet_om(cl, config, werk)
+    assert _meta(cl)["database_id"] != oud
+    assert _q(cl, "SELECT value_json FROM core.system_state WHERE key = 'na'") == [("2",)]
+
+
+def _met_export(cl, config: Path, *, rij_in_sqlite: bool) -> dict:
+    """Bootst een export (S6) na: token met export, en eventueel de rij in de SQLite."""
+    meta = _meta(cl)
+    export = {"export_id": status.nieuw_database_id(), "geexporteerd_op": status.nu(),
+              "door": "1.4.0"}
+    if rij_in_sqlite:
+        with contextlib.closing(sqlite3.connect(config / "core" / "mediaguard.db")) as conn:
+            conn.execute("INSERT OR REPLACE INTO system_state(key, value_json, updated_at) VALUES "
+                         "('pg_export', ?, 'nu')", (json.dumps({
+                             "formaat": 1, "database_id": meta["database_id"],
+                             "export_id": export["export_id"],
+                             "geexporteerd_op": export["geexporteerd_op"]}),))
+            conn.commit()
+    nieuw = {**meta, "export": export, "sqlite": status.sqlite_identiteit(config)}
+    with status.verbind(cl) as conn:
+        status.schrijf_meta(conn, export=export, sqlite=nieuw["sqlite"])
+    status.schrijf_bestanden_uit_meta(config, nieuw)
+    return nieuw
+
+
+def test_export_zonder_latere_wijziging_wordt_ingetrokken(omg):
+    cl, config, werk = omg
+    maak_kern(config, "1.3.7")
+    zet_om(cl, config, werk)
+    _met_export(cl, config, rij_in_sqlite=True)
+    assert _token_1_3_8(config)[1] is not None  # 1.3.8 zou nu mogen schrijven
+    besluit = status.beslis(config, cl)
+    assert besluit.soort == "pg" and "ingetrokken" in besluit.log[0]
+    assert _meta(cl)["export"] is None
+    assert _token_1_3_8(config) == ("geen export", None)
+
+
+def test_export_waarop_1_3_8_schreef_wordt_opnieuw_omgezet(omg):
+    cl, config, werk = omg
+    maak_kern(config, "1.3.7")
+    zet_om(cl, config, werk)
+    _met_export(cl, config, rij_in_sqlite=True)
+    schrijf_state(config, "door-1.3.8", "1")
+    besluit = status.beslis(config, cl)
+    assert besluit.soort == "omzetten" and "bewaard als mediaguard_voor_" in besluit.log[0]
+    assert not any(map(os.path.lexists, status.bestanden(config)))
+    cl.ensure_roles()
+    zet_om(cl, config, werk)
+    assert _q(cl, "SELECT value_json FROM core.system_state WHERE key = 'door-1.3.8'") == [
+        ("1",)]
+
+
+def test_export_gewijzigd_zonder_eigen_exporttoken_geeft_conflict(omg):
+    cl, config, werk = omg
+    maak_kern(config, "1.3.7")
+    zet_om(cl, config, werk)
+    _met_export(cl, config, rij_in_sqlite=False)
+    schrijf_state(config, "vreemd", "1")
+    assert status.beslis(config, cl).soort == "conflict"
+    assert _meta(cl)["klaar"]
+
+
+def test_onleesbaar_cluster_geeft_probleem_en_wist_niets(omg, monkeypatch):
+    cl, config, werk = omg
+    maak_kern(config, "1.3.7")
+    voor = bron_afdruk(config)
+    elders = pgc.Cluster(config, bin=cl.bin, socket_dir=cl.socket_dir.with_name("weg"))
+    besluit = status.beslis(config, elders)
+    assert besluit.soort == "probleem" and besluit.cluster_onleesbaar
+    assert "niets gewist" in besluit.reden and bron_afdruk(config) == voor
+    assert (cl.data / "PG_VERSION").exists()
+    zet_om(cl, config, werk)
+    besluit = status.beslis(config, elders)  # met token: geen 'cluster weggooien'
+    assert besluit.soort == "probleem" and not besluit.cluster_onleesbaar
+
+
+# -- stap A --------------------------------------------------------------------------------------
+@pytest.mark.parametrize("bestand", ["hoofdbestand", "kopie"])
+@pytest.mark.parametrize("schade", ["weg", "kapot"])
+def test_n2_een_tokenbestand_weg_of_kapot_wordt_hersteld_uit_pg_meta(omg, bestand, schade):
+    cl, config, werk = omg
+    maak_kern(config, "1.3.7")
+    zet_om(cl, config, werk)
+    path = dict(zip(("hoofdbestand", "kopie"), status.bestanden(config), strict=True))[bestand]
+    goed = path.read_bytes()
+    if schade == "weg":
+        path.unlink()
+    else:
+        path.write_text("{kapot")
+    assert _token_1_3_8(config)[0] is not None  # 1.3.8 blijft intussen alleen-lezen
+    besluit = status.beslis(config, cl)
+    assert besluit.soort == "pg" and "hersteld" in besluit.log[0]
+    assert path.read_bytes() == goed and _meta(cl)["klaar"]
+
+
+def test_beide_tokenbestanden_weg_en_bron_gelijk_worden_herschreven(omg):
+    cl, config, werk = omg
+    maak_kern(config, "1.3.7")
+    zet_om(cl, config, werk)
+    for path in status.bestanden(config):
+        path.unlink()
+    assert status.beslis(config, cl).soort == "pg"
+    assert all(path.exists() for path in status.bestanden(config))
+
+
+def test_beide_tokenbestanden_weg_en_bron_gewijzigd_geeft_conflict(omg):
+    cl, config, werk = omg
+    maak_kern(config, "1.3.7")
+    zet_om(cl, config, werk)
+    for path in status.bestanden(config):
+        path.unlink()
+    schrijf_state(config, "schreef", "1")
+    assert status.beslis(config, cl).soort == "conflict"
+    assert not any(path.exists() for path in status.bestanden(config))
+
+
+def test_beide_tokenbestanden_onleesbaar_probleem_daarna_herstellen_via_keuze(omg):
+    cl, config, werk = omg
+    maak_kern(config, "1.3.7")
+    zet_om(cl, config, werk)
+    for path in status.bestanden(config):
+        path.write_text("niet-json")
+    besluit = status.beslis(config, cl)
+    assert besluit.soort == "probleem" and "onleesbaar" in besluit.reden
+    assert _meta(cl)["klaar"]  # niets gewist
+    status.main(["--config", str(config), "kies", "tokenbestanden-herstellen", "--bevestig"])
+    assert status.beslis(config, cl, status.lees_keuze(config)).soort == "pg"
+    assert status.lees_keuze(config) is None
+
+
+def test_tokenbestand_van_een_andere_database_geeft_probleem(omg):
+    cl, config, werk = omg
+    maak_kern(config, "1.3.7")
+    zet_om(cl, config, werk)
+    hoofd = status.bestanden(config)[0]
+    vreemd = {**json.loads(hoofd.read_bytes()), "database_id": status.nieuw_database_id()}
+    status.schrijf_bestand(hoofd, vreemd)
+    besluit = status.beslis(config, cl)
+    assert besluit.soort == "probleem" and "andere database" in besluit.reden
+    assert json.loads(hoofd.read_bytes()) == vreemd
+
+
+def test_tokenbestanden_zonder_voltooide_database_geven_probleem(omg):
+    cl, config, werk = omg
+    maak_kern(config, "1.3.7")
+    zet_om(cl, config, werk)
+    _q(cl, "UPDATE core.pg_meta SET klaar = false")
+    besluit = status.beslis(config, cl)
+    assert besluit.soort == "probleem"
+    assert all(path.exists() for path in status.bestanden(config))
+
+
+def test_onderbroken_export_in_de_bestanden_wordt_afgemaakt_volgens_pg_meta(omg):
+    cl, config, werk = omg
+    maak_kern(config, "1.3.7")
+    zet_om(cl, config, werk)
+    meta = _meta(cl)
+    export = {"export_id": status.nieuw_database_id(), "geexporteerd_op": status.nu(),
+              "door": "1.4.0"}
+    with status.verbind(cl) as conn:  # export: pg_meta gezet, daarna gestopt
+        status.schrijf_meta(conn, export=export)
+    assert _token_1_3_8(config) == ("geen export", None)
+    besluit = status.beslis(config, cl)
+    # afgemaakt volgens pg_meta, daarna (zelfde identiteit) weer ingetrokken
+    assert besluit.soort == "pg" and "hersteld" in besluit.log[0]
+    assert _meta(cl)["export"] is None and meta["database_id"] == _meta(cl)["database_id"]
+
+
+# -- kill tussen elke schrijfstap van §3.5 ------------------------------------------------------
+def _kill_na(stap: str):
+    def na(gezien: str) -> None:
+        if gezien == stap:
+            raise Kill(stap)
+    return na
+
+
+@pytest.mark.parametrize("stap", ["pg_meta", "kopie", "hoofdbestand"])
+def test_kill_tijdens_het_vastleggen_van_het_token(omg, stap):
+    cl, config, werk = omg
+    maak_kern(config, "1.3.7")
+    status.na_stap = _kill_na(stap)
+    with pytest.raises(Kill):
+        zet_om(cl, config, werk)
+    status.na_stap = lambda _s: None
+    reden, verwacht = _token_1_3_8(config)
+    assert verwacht is None  # 1.3.8 schrijft in geen enkele tussentoestand
+    assert reden is not None or not any(map(os.path.lexists, status.bestanden(config)))
+    assert status.beslis(config, cl).soort == "pg"
+    assert all(path.exists() for path in status.bestanden(config))
+
+
+@pytest.mark.parametrize("stap", ["hoofdbestand", "kopie", "pg_meta"])
+def test_kill_tijdens_het_intrekken_van_een_export(omg, stap):
+    cl, config, werk = omg
+    maak_kern(config, "1.3.7")
+    zet_om(cl, config, werk)
+    _met_export(cl, config, rij_in_sqlite=True)
+    status.na_stap = _kill_na(stap)
+    with pytest.raises(Kill):
+        status.beslis(config, cl)
+    status.na_stap = lambda _s: None
+    assert _token_1_3_8(config)[1] is None  # na de eerste stap al alleen-lezen voor 1.3.8
+    assert status.beslis(config, cl).soort == "pg"
+    assert _meta(cl)["export"] is None and _token_1_3_8(config) == ("geen export", None)
+
+
+@pytest.mark.parametrize("stap", ["hernoemd", "hoofdbestand"])
+def test_kill_tijdens_hernoemen_na_conflictkeuze_sqlite(omg, stap):
+    cl, config, werk = omg
+    maak_kern(config, "1.3.6")
+    zet_om(cl, config, werk)
+    (config / "core" / "mediaguard.db-wal").write_bytes(b"")
+    status.main(["--config", str(config), "kies", "sqlite", "--bevestig"])
+    status.na_stap = _kill_na(stap)
+    with pytest.raises(Kill):
+        status.beslis(config, cl, status.lees_keuze(config))
+    status.na_stap = lambda _s: None
+    cl.ensure_roles()  # de bewaker start PostgreSQL opnieuw: een lege database mediaguard
+    besluit = status.beslis(config, cl, status.lees_keuze(config))
+    assert besluit.soort == "omzetten", besluit.reden
+    assert not any(map(os.path.lexists, status.bestanden(config)))
+
+
+# -- nette stop: type, NUL, ruimte, disk-full ---------------------------------------------------
+@pytest.mark.parametrize("geval", ["tekst-in-integer", "nul-in-tekst", "blob-in-tekst",
+                                   "null-in-sleutel"])
+def test_onverwacht_type_of_nul_stopt_netjes(omg, geval):
+    cl, config, werk = omg
+    maak_kern(config, "1.3.7")
+    with contextlib.closing(sqlite3.connect(config / "core" / "mediaguard.db")) as conn:
+        if geval == "tekst-in-integer":
+            conn.execute("UPDATE users SET disabled = 'ja'")
+        elif geval == "nul-in-tekst":
+            conn.execute("INSERT INTO system_state VALUES ('nul', ?, 'nu')", ("a\x00b",))
+        elif geval == "blob-in-tekst":
+            conn.execute("INSERT INTO system_state VALUES ('blob', ?, 'nu')", (b"\x01\x02",))
+        else:
+            conn.execute("INSERT INTO locks VALUES (NULL, 'o', 'p', 'nu', 'later')")
+        conn.commit()
+    voor = bron_afdruk(config)
+    with pytest.raises(omzetting.OmzetFout) as fout:
+        zet_om(cl, config, werk)
+    assert "niets gegokt" in str(fout.value) or "NUL" in str(fout.value), fout.value
+    assert bron_afdruk(config) == voor
+    assert not any(map(os.path.lexists, status.bestanden(config)))
+    assert not _meta(cl)["klaar"]
+    assert _q(cl, "SELECT count(*) FROM core.pg_omzetting WHERE status = 'mislukt'")[0][0] == 1
+
+
+def test_te_weinig_ruimte_stopt_voor_er_iets_gebeurt(omg):
+    cl, config, werk = omg
+    maak_kern(config, "1.3.7")
+    voor = bron_afdruk(config)
+    with pytest.raises(omzetting.OmzetFout, match="te weinig vrije ruimte"):
+        zet_om(cl, config, werk, vrij=lambda _p: 10 * 2**20)
+    assert bron_afdruk(config) == voor
+    assert not (werk / omzetting.WERKMAP).exists()
+    assert _meta(cl) is None  # niets aangemaakt
+
+
+def test_disk_full_tijdens_kopieren_probleem_niets_gewist_bron_heel(omg, monkeypatch):
+    cl, config, werk = omg
+    maak_kern(config, "1.3.7")
+    voor = bron_afdruk(config)
+    import psycopg
+
+    echt = omzetting.kopieer
+    teller = []
+
+    def vol(conn, bron, tabel, kols, ident):
+        teller.append(tabel)
+        if len(teller) == 3:
+            conn.execute("SELECT 1")
+            raise psycopg.errors.DiskFull("could not extend file: No space left on device")
+        return echt(conn, bron, tabel, kols, ident)
+
+    monkeypatch.setattr(omzetting, "kopieer", vol)
+    with pytest.raises(psycopg.errors.DiskFull):
+        zet_om(cl, config, werk)
+    assert bron_afdruk(config) == voor
+    assert not any(map(os.path.lexists, status.bestanden(config)))
+    assert len(_q(cl, "SELECT tabel FROM core.pg_omzetting WHERE status = 'klaar'")) == 2
+    assert status.beslis(config, cl).soort == "omzetten"  # hervatten, niets weggegooid
+    monkeypatch.setattr(omzetting, "kopieer", echt)
+    zet_om(cl, config, werk)
+    assert status.beslis(config, cl).soort == "pg"
+
+
+def test_disk_full_in_het_subproces_geeft_probleempagina_met_reden(omg, monkeypatch):
+    """Het subproces stopt met exitcode 3 en de reden; de bewaker toont die en wist niets."""
+    cl, config, werk = omg
+    maak_kern(config, "1.3.7")
+    voor = bron_afdruk(config)
+    env = {"MG_AIO_CONFIG": str(config), "MG_AIO_WORK": str(werk), "MG_PG_BIN": str(cl.bin),
+           "MG_PG_SOCKET_DIR": str(cl.socket_dir)}
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[1]))
+    monkeypatch.setattr(omzetting, "MAX_WAL", 2**62)  # alleen in dit proces: geen invloed
+    import threading
+
+    # ruimtetekort in het subproces: werkmap op een niet-bestaand pad
+    reden = aio._omzet_subproces({**env, "MG_AIO_WORK": str(werk / "bestaat-niet")}, config,
+                                 threading.Event())
+    assert reden is not None and "niets gewist" in reden
+    assert bron_afdruk(config) == voor
+    assert not any(map(os.path.lexists, status.bestanden(config)))
+
+
+# -- de fase vóór de diensten (aio.pg_fase) ------------------------------------------------------
+class _Pg:
+    """De PostgreSQL-dienst zoals pg_fase hem doorgeeft (draait: proc.poll() is None)."""
+
+    class proc:  # noqa: N801
+        @staticmethod
+        def poll():
+            return None
+
+
+def _fase(cl, config: Path, werk: Path, monkeypatch, stop=None):
+    import threading
+
+    getoond: list[str] = []
+    stop = stop or threading.Event()
+    env = {"MG_AIO_CONFIG": str(config), "MG_AIO_WORK": str(werk), "MG_PG_BIN": str(cl.bin),
+           "MG_PG_SOCKET_DIR": str(cl.socket_dir)}
+
+    def omzetten_hier(_env, _config, _stop, _early, pg):
+        try:
+            zet_om(cl, config, werk)
+        except omzetting.OmzetFout as exc:
+            return f"omzetting gestopt: {exc}. Er is niets gewist", pg
+        return None, pg
+
+    monkeypatch.setattr(aio, "omzetten", omzetten_hier)
+
+    def toon(reden: str) -> None:
+        getoond.append(reden)
+        stop.set()  # na de eerste probleempagina: de container stopt
+
+    uit = aio.pg_fase(env, config, stop, toon, None, _Pg())
+    return uit, getoond
+
+
+def test_fase_zonder_token_zet_om_en_start_daarna_op_pg(omg, monkeypatch):
+    cl, config, werk = omg
+    maak_kern(config, "1.3.7")
+    voor = bron_afdruk(config)
+    uit, getoond = _fase(cl, config, werk, monkeypatch)
+    assert isinstance(uit, _Pg) and getoond == []
+    assert all(path.exists() for path in status.bestanden(config))
+    assert bron_afdruk(config) == voor
+
+
+def test_fase_conflict_toont_probleempagina_en_start_geen_diensten(omg, monkeypatch):
+    cl, config, werk = omg
+    maak_kern(config, "1.3.6")
+    zet_om(cl, config, werk)
+    schrijf_state(config, "door-1.3.6", "1")
+    voor = bron_afdruk(config)
+    uit, getoond = _fase(cl, config, werk, monkeypatch)
+    assert uit is None and len(getoond) == 1 and "kiest niet zelf" in getoond[0]
+    assert bron_afdruk(config) == voor and _meta(cl)["klaar"]
+
+
+def test_fase_mislukte_omzetting_toont_reden_en_wist_niets(omg, monkeypatch):
+    cl, config, werk = omg
+    maak_kern(config, "1.3.7")
+    schrijf_state(config, "nul", "a\x00b")
+    voor = bron_afdruk(config)
+    uit, getoond = _fase(cl, config, werk, monkeypatch)
+    assert uit is None and len(getoond) == 1
+    assert "NUL" in getoond[0] and "niets gewist" in getoond[0]
+    assert bron_afdruk(config) == voor
+    assert not any(map(os.path.lexists, status.bestanden(config)))

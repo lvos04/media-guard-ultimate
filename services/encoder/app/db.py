@@ -28,7 +28,7 @@ from contextvars import ContextVar
 from datetime import UTC, datetime
 from importlib.util import find_spec
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from app.config import Settings
 
@@ -1327,3 +1327,11 @@ class PgDatabase:
         finally:
             with suppress(Exception):
                 session.raw.close()
+
+
+def open_database(settings: Settings) -> Database:
+    """De database van de engine: PostgreSQL zodra de bewaker ``MG_PG_DSN`` meegeeft (alleen na
+    een bevestigde omzetting, MG-140 S5), anders SQLite. PgDatabase is de facade van Database."""
+    if os.environ.get("MG_PG_DSN"):
+        return cast(Database, PgDatabase(settings))
+    return Database(settings)

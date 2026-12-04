@@ -29,6 +29,7 @@ from app.db import (
     Database,
     FolderLockTimeout,
     SchemaTooNew,
+    open_database,
 )
 from app.health import dependency_report
 from app.integraties import IntegrationMonitor
@@ -137,7 +138,8 @@ def create_app(
     start_planner: bool = True,
     validate_storage: bool = True,
 ) -> FastAPI:
-    database = app_database or Database(app_settings)
+    # MG_PG_DSN: de bewaker heeft de omzetting naar PostgreSQL bevestigd (pg_fase)
+    database = app_database or open_database(app_settings)
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:

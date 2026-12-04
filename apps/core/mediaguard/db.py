@@ -114,6 +114,14 @@ def stale_migrations(folder: Path) -> list[dict[str, Any]]:
     return out
 
 
+def _owner_of(folder: Path) -> tuple[int, int] | None:
+    """Als root (losse CLI-aanroep): de sleutel krijgt de eigenaar van de kernmap, niet root."""
+    if os.geteuid() != 0:
+        return None
+    info = folder.stat()
+    return info.st_uid, info.st_gid
+
+
 def utcnow() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
@@ -233,18 +241,11 @@ class Database:
         return self.read_only
 
     def _converted_to_pg(self) -> bool:
-        """Ook een losse core zonder bewaker leest het omzettingstoken. Eenmalig: de bestanden
-        veranderen niet terwijl 1.3.8 draait."""
+        """1.4.0: ligt er een omzettingstokenbestand, dan is PostgreSQL de waarheid en blijft
+        deze SQLite alleen-lezen. Alleen ``lstat``: de 1.3.8-lezer (``preupdate.check_pg``, die bij
+        een export de SQLite opent) draait hier niet (vervolgpunt MG-140 → S5)."""
         if self._converted is None:
-            from mediaguard.maintenance import preupdate
-
-            try:
-                preupdate.check_pg(self.path.parent)
-                self._converted = False
-            except schema.ConvertedToPg as exc:
-                if not exc.fixed:
-                    raise  # alleen een vaste uitkomst onthouden
-                self._converted = True
+            self._converted = any(map(os.path.lexists, schema.pg_status_files(self.path.parent)))
         return self._converted
 
     def require_writable(self) -> None:
@@ -1359,7 +1360,7 @@ class PgDatabase:
                     if file.stem in schema.pg_applied_versions(conn):
                         continue
                     if file.stem == "200_basis":  # cursor_key 'core/outbox.key', als SQLite 156
-                        event_keys.ensure_key(event_keys.key_path(folder))
+                        event_keys.ensure_key(event_keys.key_path(folder), _owner_of(folder))
                     conn.execute_script(file.read_text(encoding="utf-8"))
                     conn.execute(f"CREATE TABLE IF NOT EXISTS {schema.PG_SCHEMA}.schema_migrations("
                                  "version text PRIMARY KEY, applied_at text NOT NULL)")
