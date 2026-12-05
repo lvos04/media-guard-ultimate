@@ -278,8 +278,10 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          bestanden=(release/digests.json release/aio.spdx.json release/upgradebewijs-1.2.2.md
-            release/upgradebewijs-1.3.6.md release/upgradebewijs-1.3.8.md)
+          # één bijlage zoals voorheen: de drie poortrapporten achter elkaar
+          cat release/upgradebewijs-1.2.2.md release/upgradebewijs-1.3.6.md \
+            release/upgradebewijs-1.3.8.md > release/upgradebewijs.md
+          bestanden=(release/digests.json release/aio.spdx.json release/upgradebewijs.md)
           if gh release view "$GITHUB_REF_NAME" --json assets,isDraft > "$RUNNER_TEMP/bijlagen.json"; then
             for bestand in "${bestanden[@]}"; do
               naam="${bestand##*/}"
