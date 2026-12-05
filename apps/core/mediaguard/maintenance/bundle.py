@@ -591,7 +591,7 @@ def herstel_database(cl: Any, target: Path, vul: Callable[[str], None],
         for (naam,) in conn.execute("SELECT datname FROM pg_database WHERE datname LIKE %s",
                                     (f"{pgc.DATABASE}_herstel_%",)).fetchall():
             conn.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(naam)))
-    label = status.tijdlabel().replace("-", "_")
+    label = status.db_label()
     db = sql.Identifier(pgc.DATABASE)
     herstel = f"{pgc.DATABASE}_herstel_{label}"
     oud = f"{pgc.DATABASE}_voor_{label}"

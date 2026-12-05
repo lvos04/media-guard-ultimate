@@ -144,6 +144,8 @@ def dood(s):
     if s == stap:
         os.kill(os.getpid(), 9)
 bundle.na_stap = dood
+if os.environ.get("MG_TEST_TIJDLABEL"):  # S7d: herhaalpoging binnen dezelfde seconde
+    status.tijdlabel = lambda *_a: os.environ["MG_TEST_TIJDLABEL"]
 if not stap.startswith("omzet-"):
     status.na_stap = dood
 echt = subprocess.run
@@ -196,6 +198,49 @@ def test_kill_op_elke_stap_van_de_dump_terugzetting(live, tmp_path, stap):
     regels = preupdate.apply_staged_pg(config, live, tmp_path, ENCODER_MIGRATIES)
     assert "is teruggezet" in regels[0], regels
     assert not _heeft(live, "na.de.dump") and status.beslis(config, live).soort == "pg"
+
+
+def test_herhaalpoging_binnen_dezelfde_seconde_na_kill_botst_niet(live, tmp_path, monkeypatch):
+    """S7d (blokkerend): een harde stop direct na het omwisselen en de volgende poging binnen
+    dezelfde seconde: de bewaarde naam is uniek (geen DuplicateDatabase), beide pogingen
+    slagen, en een bewaarde database met een naam in het oude formaat blijft herkend."""
+    config = live.config
+    seconde = "20000101-000000"  # vóór de echte namen: andere tests nemen de nieuwste ([-1])
+    monkeypatch.setattr(status, "tijdlabel", lambda *_a: seconde)
+    monkeypatch.setenv("MG_TEST_TIJDLABEL", seconde)
+    _zet(live, "voor.de.kill.s7d")
+    dump = _dump(live, config)
+    _zet(live, "na.de.dump.s7d")
+    voor = set(_databases(live, "mediaguard_voor_%"))
+    preupdate.stage_pg(config / "core", dump, actor="test")
+    _kill_en_controleer(live, "omgewisseld", tmp_path)
+    regels = preupdate.apply_staged_pg(config, live, tmp_path, ENCODER_MIGRATIES)
+    assert "is teruggezet" in regels[0], regels
+    preupdate.stage_pg(config / "core", dump, actor="test")  # en nog eens, zelfde seconde
+    regels = preupdate.apply_staged_pg(config, live, tmp_path, ENCODER_MIGRATIES)
+    assert "is teruggezet" in regels[0], regels
+    nieuw = sorted(set(_databases(live, "mediaguard_voor_%")) - voor)
+    # de gekilde poging, de herhaling en de tweede terugzetting: drie unieke namen
+    assert len(nieuw) == 3 and all(n.startswith("mediaguard_voor_20000101_000000_")
+                                   for n in nieuw), nieuw
+    assert any(_heeft(live, "na.de.dump.s7d", db=n) for n in nieuw)  # stand van vóór de kill
+    assert _heeft(live, "voor.de.kill.s7d") and not _heeft(live, "na.de.dump.s7d")
+    assert status.beslis(config, live).soort == "pg"
+    # oude namen (zonder toevoeging) sorteren vóór de nieuwe en blijven herkend
+    oud_formaat = "mediaguard_voor_20000101_000000"
+    _q(live, f'ALTER DATABASE "{nieuw[0]}" RENAME TO "{oud_formaat}"', db="postgres")
+    assert sorted([oud_formaat, nieuw[1]]) == [oud_formaat, nieuw[1]]
+    id_oud = _q(live, "SELECT database_id::text FROM core.pg_meta", db=oud_formaat)[0][0]
+    assert status._bewaarde_met_id(live, id_oud) == oud_formaat
+
+
+def test_db_label_uniek_en_oplopend_binnen_een_seconde(monkeypatch):
+    monkeypatch.setattr(status, "tijdlabel", lambda *_a: "20261205-101010")
+    labels = [status.db_label() for _ in range(3)]
+    time.sleep(0.002)
+    labels.append(status.db_label())
+    assert all(lab.startswith("20261205_101010_") and len(lab) == 22 for lab in labels), labels
+    assert labels[-1] != labels[0]  # 2 ms later, zelfde (bevroren) seconde
 
 
 def test_kill_na_omwisselen_met_gewijzigde_sqlite_wordt_probleem_nooit_omzetten(live, tmp_path):
