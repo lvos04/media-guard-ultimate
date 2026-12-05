@@ -878,9 +878,10 @@ def rapport(titel: str, fouten: list[str], toegepast: list[str], overzicht: list
 
 
 # ------------------------------------------------------------------------------------- docker-poort
-def _docker(*args: str, check: bool = True, timeout: float | None = None) -> str:
+def _docker(*args: str, check: bool = True, timeout: float | None = None,
+            invoer: str | None = None) -> str:
     out = subprocess.run(["docker", *args], capture_output=True, text=True, check=False,
-                         timeout=timeout)
+                         timeout=timeout, input=invoer)
     if check and out.returncode != 0:
         raise RuntimeError(f"docker {' '.join(args[:3])}…: {out.stderr.strip()[-800:]}")
     return out.stdout.strip()
@@ -1128,6 +1129,18 @@ print(json.dumps(controleer_bestanden(Path("/mnt"), sys.argv[1])))
         meting: dict[str, Any] = json.loads(tekst)
         return meting
 
+    def stil_na(self, tekst: str, uit: str) -> tuple[dict[str, Any], list[str]]:
+        """De probleempagina met ``tekst`` blijft staan en PostgreSQL blijft gelijk over meer dan
+        één bewakingsronde (elke 30 s): de diensten blijven gestopt (§5.3 stap 4). Geeft de eerste
+        meting en de fouten."""
+        self.wacht("probleem:" + tekst)
+        a = self.meet_pg(f"{uit}-a.json")
+        time.sleep(35)  # een volgende controle van de bewaker (elke 30 s)
+        self.wacht("probleem:" + tekst)
+        verschil = gewijzigde_tabellen(alleen_mg(a), alleen_mg(self.meet_pg(f"{uit}-b.json")))
+        return a, ([f"PostgreSQL veranderde na '{tekst}' (35 s later): {', '.join(verschil)}"]
+                   if verschil else [])
+
     def op_pg(self) -> bool:
         return self.shell(f"test -e /mnt/config/{TOKEN_HOOFD} && echo pg || true") == "pg"
 
@@ -1364,11 +1377,11 @@ print(json.dumps(controleer_bestanden(Path("/mnt"), sys.argv[1])))
                     regels.append(f"  Probleempagina: 503, diensten gestart: nee; schemamelding: "
                                   f"{'ja' if SCHEMA_TE_NIEUW in melding else 'nee'}; nieuwe "
                                   f"PostgreSQL-paden (cluster, rollen, werkmap): {len(nieuw_pg)}.")
-                    if SCHEMA_TE_NIEUW not in melding:
-                        # Geen verlies: niets veranderd en de diensten starten niet. Alleen de
-                        # tekst klopt niet (open punt in de kern, buiten het upgradebewijs).
-                        regels.append(f"  LET OP: de pagina toont niet de schemamelding maar: "
-                                      f"{eerste[:300]}")
+                    # S7d: bij een te nieuw SQLite-schema vóór de omzetting start PostgreSQL niet;
+                    # alleen de schemamelding, nooit een PG-fout of de keuze 'cluster-weggooien'.
+                    if SCHEMA_TE_NIEUW not in melding or "cluster-weggooien" in melding:
+                        fouten.append(f"schemabescherming {proef}: de probleempagina toont niet "
+                                      f"(alleen) de schemamelding maar: {eerste[:300]}")
                     goed = "html" in body and "MediaGuard kan nog niet starten" in melding
                 else:
                     goed = body.get("reason_code") == "schema_nieuwer"
@@ -1396,12 +1409,13 @@ print(json.dumps(controleer_bestanden(Path("/mnt"), sys.argv[1])))
     def herstel_bundel(self, bestand: str, code: str) -> None:
         """De herstelbundel terugzetten met de CLI van de kandidaat, met de app gestopt."""
         map_ = "/config/core/backups/herstelbundel"
-        _docker("run", "--rm", "--user", str(APP_UID), "--network", "none",
+        # De herstelcode via stdin (de CLI vraagt erom zonder --code): niet op de commandoregel.
+        _docker("run", "--rm", "-i", "--user", str(APP_UID), "--network", "none",
                 "--entrypoint", "/opt/venv/bin/python", "-e", "MG_AIO_CONFIG=/config",
                 "-v", f"{self.werk / 'config'}:/config", self.a.nieuw,
-                "-m", "mediaguard.maintenance.bundle", "restore", "--bundel", f"{map_}/{bestand}",
-                "--sleutel", f"{map_}/herstelsleutel.json", "--naar", "/config", "--code", code,
-                timeout=900)
+                "-m", "mediaguard.maintenance.bundle", "restore", "--bundel",
+                f"{map_}/{bestand}", "--sleutel", f"{map_}/herstelsleutel.json", "--naar", "/config",
+                timeout=900, invoer=code + "\n")
 
     def pg_upgrade(self, fixture: dict[str, Any],
                    sqlite_voor: dict[str, Any]) -> tuple[list[str], list[str], dict[str, Any]]:
@@ -1555,6 +1569,7 @@ print(json.dumps(controleer_bestanden(Path("/mnt"), sys.argv[1])))
             f, r = [], []
             self.shell("set -e; for d in config work data; do rm -rf \"/mnt/$d-kill\"; "
                        "cp -a \"/mnt/herstelpunt/$d\" \"/mnt/$d-kill\"; done")
+            sqlite_kill = self.token_buiten("config-kill")["sqlite"]
             self.start(self.a.nieuw, "config-kill", wacht=None, extra=("--cpus", "0.5"))
             try:
                 moment = self.binnen("wacht-op", "--soort", soort, "--timeout", "600", timeout=660)
@@ -1572,6 +1587,10 @@ print(json.dumps(controleer_bestanden(Path("/mnt"), sys.argv[1])))
             f += fb
             r.append(regel)
             self.stop()
+            if self.token_buiten("config-kill")["sqlite"] != sqlite_kill:
+                f.append(f"SQLite-bestanden veranderd na de onderbroken {soort}")
+            r.append("- SQLite-bron na de herstart onaangeroerd (inode, grootte, mtime en SHA-256 "
+                     "gelijk aan de kopie vóór de start).")
             sectie(f"Deelproef 7: harde stop tijdens {soort}", f, r)
         return alle, "\n".join(tekst) + "\n"
 
@@ -1605,8 +1624,8 @@ print(json.dumps(controleer_bestanden(Path("/mnt"), sys.argv[1])))
         if code != 200 or code_3b != 200:
             f.append(f"verzoek HTTP {code}, wijziging direct erna {code_3b}")
         markers[WIJZIGING_3B[0]] = WIJZIGING_3B[1]
-        self.wacht("probleem:" + EXPORT_KLAAR)
-        m_pg = self.meet_pg("meting-pg-export.json")
+        m_pg, f_stil = self.stil_na(EXPORT_KLAAR, "meting-pg-export")
+        f += f_stil
         self.stop()
         f_t, tok = token_controle(self.token_buiten(), export=True)
         f += [f"token: {x}" for x in f_t]
@@ -1621,8 +1640,9 @@ print(json.dumps(controleer_bestanden(Path("/mnt"), sys.argv[1])))
                                bewijs(m_exp, "export tegen de nulmeting")):
             f += regel_f
             r.append(regel)
-        r.append("- Export klaar (probleempagina), token met export en de token-rij pg_export "
-                 "in de SQLite.")
+        r.append("- Export klaar (probleempagina); 35 s later (na een volgende bewakingsronde) "
+                 "nog steeds de probleempagina en PostgreSQL ongewijzigd: de diensten bleven "
+                 "gestopt. Token met export en de token-rij pg_export in de SQLite.")
         sectie("Deelproef 3b: verzoek tot export, daarna nog een wijziging", f, r)
 
         # -- 4: terugweg (b): 1.3.8 schrijft op de export; /config/core/postgres blijft
@@ -1669,7 +1689,7 @@ print(json.dumps(controleer_bestanden(Path("/mnt"), sys.argv[1])))
         code = self.export_verzoek(self.sessie(fixture))
         if code != 200:
             f.append(f"verzoek tot export: HTTP {code}")
-        self.wacht("probleem:" + EXPORT_KLAAR)
+        f += self.stil_na(EXPORT_KLAAR, "meting-pg-export-2")[1]
         self.stop()
         f_t, _tokx = token_controle(self.token_buiten(), export=True)
         f += [f"token na de export: {x}" for x in f_t]
@@ -1694,6 +1714,12 @@ print(json.dumps(controleer_bestanden(Path("/mnt"), sys.argv[1])))
         r.append("- Export ingetrokken (token export null), zelfde database_id, geen nieuwe "
                  "omzetting of bewaarde database; daarna 1.3.8 weer alleen-lezen, SQLite "
                  "onaangeroerd.")
+        # §5.3 stap 5 'na een ongewijzigde 1.3.8': een gezonde 1.3.8 schrijft zelf al bij de start
+        # (gezondheidscontrole van Sonarr/Radarr, zie de uitzondering op instances), en dat is de
+        # schrijvende 1.3.8 van deelproef 5. Ongewijzigd = de export zonder start van 1.3.8.
+        r.append("- 'Ongewijzigde 1.3.8' (§5.3 stap 5) is hier de export zonder start van 1.3.8: "
+                 "een gezonde 1.3.8 schrijft bij elke start zelf (gezondheidscontrole van "
+                 "Sonarr/Radarr) en is dan de schrijvende 1.3.8 van deelproef 5.")
         sectie("Deelproef 5 en 4b: export ingetrokken, 1.3.8 weer alleen-lezen", f, r)
 
         # -- 6b: tokenbestanden weg of beschadigd, en een herstelbundel
@@ -1762,11 +1788,8 @@ print(json.dumps(controleer_bestanden(Path("/mnt"), sys.argv[1])))
         self.stop()
         m136 = self.meet("config", "meting-136.json")
         self.start(self.a.nieuw, wacht="probleem:" + CONFLICT)
-        a = self.meet_pg("meting-pg-5b-a.json")
-        time.sleep(35)  # een volgende controle van de bewaker (elke 30 s)
-        b = self.meet_pg("meting-pg-5b-b.json")
-        if gewijzigde_tabellen(alleen_mg(a), alleen_mg(b)):
-            f.append("PostgreSQL veranderde tijdens het conflict")
+        a, f_stil = self.stil_na(CONFLICT, "meting-pg-5b")
+        f += f_stil
         fb, regel = bewijs(a, "PostgreSQL tijdens het conflict",
                            merk={**markers, WIJZIGING_136[0]: None})
         f += fb
@@ -1880,6 +1903,10 @@ print(json.dumps(controleer_bestanden(Path("/mnt"), sys.argv[1])))
         fouten += [f"nieuwe release: {p}" for p in self.readback(fixture, self.a.versie)]
         pg = self.op_pg()
         f_pg: list[str] = []
+        if not pg and _versie(self.a.versie) >= (1, 4, 0):
+            # Zonder PostgreSQL slaat de poort de omzetting en alle deelproeven over (§5.3).
+            fouten.append(f"nieuwe release: kandidaat {self.a.versie} draait niet op PostgreSQL "
+                          f"(geen {TOKEN_HOOFD} na de eerste start)")
         regels_pg: list[str] = []
         if pg:  # 1.4.0: de kern draait op PostgreSQL (MG-140)
             f_pg, regels_pg, na_pg = self.pg_upgrade(fixture, sqlite_voor)

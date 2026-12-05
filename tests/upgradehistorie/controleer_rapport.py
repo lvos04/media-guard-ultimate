@@ -4,11 +4,53 @@ import re
 import sys
 from pathlib import Path
 
+#: MG-140 (ONTWERP-PG §5.3): de deelproeven die elke poort op PostgreSQL draait, en per vorige
+#: versie de extra deelproeven (1.3.8 kent het token; 1.3.6 niet en geeft het conflict).
+DEELPROEVEN = [
+    "Deelproef 3: wijziging na de upgrade",
+    "Deelproef 7: harde stop tijdens de export",
+    "Deelproef 7: harde stop tijdens initdb",
+    "Deelproef 7: harde stop tijdens omzetting",
+]
+DEELPROEVEN_PER_POORT = {
+    "1.3.8": [
+        "Deelproef 4b: 1.3.8 wacht zonder export",
+        "Deelproef 3b: verzoek tot export, daarna nog een wijziging",
+        "Deelproef 4: terug naar 1.3.8 via de export",
+        "Deelproef 5: opnieuw vooruit na een schrijvende 1.3.8",
+        "Deelproef 5 en 4b: export ingetrokken, 1.3.8 weer alleen-lezen",
+        "Deelproef 6b: hoofdbestand weg",
+        "Deelproef 6b: hoofdbestand beschadigd",
+        "Deelproef 6b: herstelbundel terugzetten",
+    ],
+    "1.3.6": [
+        "Deelproef 5b: conflict na een schrijvende 1.3.6",
+        "Deelproef 5b: keuze pg",
+        "Deelproef 5b: keuze sqlite",
+    ],
+}
+
+
+def pg_bewijs(tekst: str) -> None:
+    """Een kandidaat vanaf 1.4.0, of een die omzet, moet op PostgreSQL draaien en elke deelproef
+    van zijn poort groen tonen, met de schemamelding in beide schemaproeven."""
+    (vorige, versie), = re.findall(r"^## Upgradebewijs (\S+) → (\S+)$", tekst, re.MULTILINE)
+    omgezet = tekst.count("\nPostgreSQL: omgezet (database ")
+    if not omgezet and tuple(map(int, versie.split("."))) < (1, 4, 0):
+        return
+    assert omgezet == 1, f"kandidaat {versie} zette niet (één keer) om naar PostgreSQL"
+    for titel in DEELPROEVEN + DEELPROEVEN_PER_POORT.get(vorige, []):
+        kop = f"\n## {titel}\n\n**Uitkomst:** ✅ niets verloren, verwachte toestand\n"
+        assert tekst.count(kop) == 1, f"deelproef ontbreekt of is niet groen: {titel}"
+    assert tekst.count("; schemamelding: ja;") == 2 and "schemamelding: nee" not in tekst, (
+        "schemaproef op PostgreSQL zonder de schemamelding")
+
 
 def vulling(pad: Path) -> dict:
     tekst = pad.read_text()
     assert "❌" not in tekst, "het upgradebewijs bevat een fout of een afgebroken proef"
     (vorige,) = re.findall(r"^## Upgradebewijs (\S+) → \S+$", tekst, re.MULTILINE)
+    pg_bewijs(tekst)
     # Exact geteld: de MediaGuard-databases (kern en AV1). De 1.3.0-fixture vult veertien extra
     # kerntabellen en de scanbijdragen van de encoder.
     aantal_tabellen = {"1.2.2": 134, "1.3.0": 149, "1.3.1": 149, "1.3.2": 149, "1.3.3": 149,

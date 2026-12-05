@@ -10,8 +10,10 @@ FROM scratch AS release
 FROM ${VORIGE}
 USER root
 # MG-140 S8: de kern van deze commit draait op PostgreSQL. Dezelfde PostgreSQL 18 als deploy/aio/Dockerfile
-# (zelfde vastgezette versie, geen standaardcluster) en de psycopg-pakketten van pyproject.toml (vast, met hash;
-# puur Python, libpq5 komt uit het archief). Zonder PostgreSQL zou de kandidaat op SQLite blijven en niets bewijzen.
+# (zelfde vastgezette versie, geen standaardcluster). psycopg en psycopg-pool staan hier vast met hash, binnen de
+# bereiken van apps/core/pyproject.toml (>=3.2,<4; puur Python, libpq5 komt uit het archief). Let op: de AIO
+# installeert ze uit pyproject.toml zonder pin, dus de release kan een andere versie binnen dat bereik krijgen.
+# Zonder PostgreSQL zou de kandidaat op SQLite blijven en niets bewijzen.
 ARG POSTGRESQL_VERSION=18.6-0ubuntu0.26.04.1
 RUN set -eu; \
     mkdir -p /etc/postgresql-common; \

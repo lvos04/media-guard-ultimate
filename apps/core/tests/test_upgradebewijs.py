@@ -831,7 +831,7 @@ def _nep_poort(tmp_path: Path, wijzig: dict[str, Any] | None = None) -> tuple[li
 
     args = argparse.Namespace(
         vorige="ghcr.io/x/y:1-aio@sha256:" + "a" * 64, vorige_versie=VORIGE["versie"],
-        nieuw="kandidaat", versie="9.9.9", fixtures=str(FIXTURES),
+        nieuw="kandidaat", versie="1.3.9", fixtures=str(FIXTURES),
         uitzonderingen=str(FIXTURES / "upgradebewijs-uitzonderingen.json"),
         werkmap=str(tmp_path / "werk"), poort=1, timeout=1, stop_timeout=1, rapport=None,
         bewaar=False)
@@ -908,7 +908,7 @@ def test_poort_toont_bij_terugzetten_de_vergelijking_per_tabel(tmp_path: Path) -
     gevulde tabel er met vóór en na, net als bij de upgrade, plus de toegepaste uitzonderingen."""
     fouten, tekst = _nep_poort(tmp_path)
     assert fouten == [], fouten
-    upgrade = _sectie(tekst, f"Upgradebewijs {VORIGE['versie']} → 9.9.9")
+    upgrade = _sectie(tekst, f"Upgradebewijs {VORIGE['versie']} → 1.3.9")
     terug = _sectie(tekst, "Terugzetten (vorige image + snapshot)")
     for sectie in (upgrade, terug):
         assert "**Uitkomst:** ✅ niets verloren" in sectie
@@ -927,7 +927,7 @@ def test_poort_meldt_het_open_werk_na_upgrade_en_terugzetten(tmp_path: Path) -> 
     fouten, tekst = _nep_poort(tmp_path)
     assert fouten == [], fouten
     regel = f"Open overdrachten (mediaserver_pending zonder done_at): vóór {n}, na {n}."
-    assert regel in _sectie(tekst, f"Upgradebewijs {VORIGE['versie']} → 9.9.9")
+    assert regel in _sectie(tekst, f"Upgradebewijs {VORIGE['versie']} → 1.3.9")
     assert regel in _sectie(tekst, "Terugzetten (vorige image + snapshot)")
 
 

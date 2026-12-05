@@ -21,7 +21,7 @@ import pytest
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_upgradebewijs import FIXTURES, ROOT, UITZ, _NepPoort, ub  # noqa: E402
+from test_upgradebewijs import FIXTURES, ROOT, UITZ, VORIGE, _NepPoort, ub  # noqa: E402
 
 DB_ID = "0b6f3a7e-2c1d-4e5f-8a9b-1c2d3e4f5a6b"
 
@@ -246,3 +246,183 @@ def test_kandidaat_draait_op_dezelfde_postgresql_als_de_aio() -> None:
         pin = re.search(rf"'{pakket}==(\d+)\.\S+ --hash=sha256:[0-9a-f]{{64}}'", kandidaat)
         assert pin and pin[1] == "3", pakket  # binnen pyproject: >=3.2,<4
     assert "--require-hashes" in kandidaat
+
+
+# --------------------------------------------------------------------- S8 ronde 2 (herstel)
+def _args(tmp_path: Path, **extra: Any) -> Any:
+    import argparse
+
+    waarden = dict(
+        vorige="ghcr.io/x/y:1-aio@sha256:" + "a" * 64, vorige_versie="1.3.8",
+        nieuw="kandidaat", versie="1.4.0", fixtures=str(FIXTURES),
+        uitzonderingen=str(FIXTURES / "upgradebewijs-uitzonderingen.json"),
+        werkmap=str(tmp_path / "werk"), poort=1, timeout=1, stop_timeout=1, rapport=None,
+        bewaar=False)
+    waarden.update(extra)
+    return argparse.Namespace(**waarden)
+
+
+class _SchemaNep(ub.Poort):
+    """De schemaproef op PostgreSQL zonder Docker; ``pagina`` is de HTML van de probleempagina."""
+
+    def __init__(self, args: Any, pagina: str) -> None:
+        super().__init__(args)
+        self.pg = True
+        self.pagina = pagina
+
+    def shell(self, script: str) -> str:
+        return ""
+
+    def hulp(self, *cmd: str, als: str = "0") -> str:
+        return ""
+
+    def meet(self, config: str, uit: str, intern: bool = False) -> dict[str, Any]:
+        return {"databases": {"core/mediaguard.db": {"integriteit": "ok", "tabellen": {}}}}
+
+    def schema_mapboom(self) -> dict[str, Any]:
+        return {}
+
+    def schema_probe(self, image: str, schema: str) -> tuple[str, dict[str, Any], int]:
+        return "unhealthy", {"html": self.pagina}, 0
+
+
+_PAGINA = "<h1>MediaGuard kan nog niet starten</h1><ul><li>{}</li></ul>"
+
+
+def test_schemaproef_op_postgresql_eist_de_schemamelding(tmp_path: Path) -> None:
+    pg_fout = ("PostgreSQL: wacht op rechtenherstel: wachtwoordbestand "
+               "/config/secrets/core/pg-admin ontbreekt. Keuze: cluster-weggooien")
+    fouten, tekst = _SchemaNep(_args(tmp_path), _PAGINA.format(pg_fout)).schema_proeven()
+    assert len(fouten) == 2 and all("schemamelding" in f for f in fouten), fouten
+    assert "schemamelding: nee" in tekst and "LET OP" not in tekst
+    fouten, tekst = _SchemaNep(_args(tmp_path), _PAGINA.format(
+        ub.SCHEMA_TE_NIEUW + "; zet de bijpassende versie terug")).schema_proeven()
+    assert fouten == [] and tekst.count("schemamelding: ja;") == 2
+
+
+def test_kandidaat_vanaf_140_niet_op_postgresql_is_een_fout(tmp_path: Path) -> None:
+    class _Sqlite(_NepPoort):
+        def pg_proeven(self, *a: Any) -> Any:
+            raise AssertionError("zonder PostgreSQL geen deelproeven")
+
+    fouten, tekst = _Sqlite(_args(tmp_path, vorige_versie=VORIGE["versie"])).run()
+    assert any("niet op PostgreSQL" in f for f in fouten), fouten
+    # vóór 1.4.0 (historische kandidaten) blijft de SQLite-route geldig
+    fouten, _ = _Sqlite(_args(tmp_path / "b", vorige_versie=VORIGE["versie"], versie="1.3.9")).run()
+    assert not any("niet op PostgreSQL" in f for f in fouten), fouten
+
+
+def _controleer() -> Any:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "controleer_rapport", ROOT / "tests/upgradehistorie/controleer_rapport.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _pg_rapport(vorige: str, versie: str = "1.4.0", *, weg: str = "", omgezet: bool = True,
+                melding: str = "ja") -> str:
+    cr = _controleer()
+    delen = [f"## Upgradebewijs {vorige} → {versie}", ""]
+    if omgezet:
+        delen.append("PostgreSQL: omgezet (database x); tokenbestanden volgens het contract: ja.")
+    for titel in cr.DEELPROEVEN + cr.DEELPROEVEN_PER_POORT.get(vorige, []):
+        if titel != weg:
+            delen += ["", f"## {titel}", "", "**Uitkomst:** ✅ niets verloren, verwachte toestand",
+                      ""]
+    delen += ["## Schemaproeven op afzonderlijke kopieën", ""]
+    for schema in ("core", "encode"):
+        delen.append(f"- {schema}: x\n  Probleempagina: 503, diensten gestart: nee; schemamelding: "
+                     f"{melding}; nieuwe PostgreSQL-paden (cluster, rollen, werkmap): 0.")
+    return "\n".join(delen) + "\n"
+
+
+@pytest.mark.parametrize("vorige", ["1.2.2", "1.3.6", "1.3.8"])
+def test_controleer_rapport_eist_de_deelproeven_per_poort(vorige: str) -> None:
+    cr = _controleer()
+    cr.pg_bewijs(_pg_rapport(vorige))
+    verplicht = cr.DEELPROEVEN + cr.DEELPROEVEN_PER_POORT.get(vorige, [])
+    assert {"Deelproef 3: wijziging na de upgrade", "Deelproef 7: harde stop tijdens initdb",
+            "Deelproef 7: harde stop tijdens omzetting",
+            "Deelproef 7: harde stop tijdens de export"} <= set(verplicht)
+    for titel in verplicht:
+        with pytest.raises(AssertionError, match="deelproef"):
+            cr.pg_bewijs(_pg_rapport(vorige, weg=titel))
+    with pytest.raises(AssertionError, match="PostgreSQL"):
+        cr.pg_bewijs(_pg_rapport(vorige, omgezet=False))
+    with pytest.raises(AssertionError, match="schemamelding"):
+        cr.pg_bewijs(_pg_rapport(vorige, melding="nee"))
+    # ook een kandidaat met een lager versienummer die toch omzet, moet alles laten zien
+    with pytest.raises(AssertionError, match="deelproef"):
+        cr.pg_bewijs(_pg_rapport(vorige, "1.3.8", weg=verplicht[-1]))
+    # een historisch rapport (kandidaat < 1.4.0, SQLite) hoeft geen deelproeven te hebben
+    cr.pg_bewijs(f"## Upgradebewijs {vorige} → 1.3.8\n")
+
+
+def test_controleer_rapport_kent_de_deelproeven_van_de_poort() -> None:
+    cr = _controleer()
+    bron = (ROOT / "scripts" / "upgradebewijs.py").read_text("utf-8")
+    for titel in cr.DEELPROEVEN + [t for ts in cr.DEELPROEVEN_PER_POORT.values() for t in ts]:
+        # 6b en 7 maken hun titel met f"... {soort}"
+        assert titel in bron or titel.rsplit(" ", 1)[0] + " {soort}" in bron, titel
+    assert set(cr.DEELPROEVEN_PER_POORT) == {"1.3.6", "1.3.8"}
+    assert {"Deelproef 3b: verzoek tot export, daarna nog een wijziging",
+            "Deelproef 4b: 1.3.8 wacht zonder export",
+            "Deelproef 4: terug naar 1.3.8 via de export",
+            "Deelproef 5: opnieuw vooruit na een schrijvende 1.3.8",
+            "Deelproef 6b: herstelbundel terugzetten"} <= set(cr.DEELPROEVEN_PER_POORT["1.3.8"])
+    assert "Deelproef 5b: conflict na een schrijvende 1.3.6" in cr.DEELPROEVEN_PER_POORT["1.3.6"]
+
+
+class _StilNep(ub.Poort):
+    def __init__(self, args: Any, metingen: list[dict[str, Any]]) -> None:
+        super().__init__(args)
+        self.metingen = metingen
+        self.gewacht: list[str] = []
+
+    def wacht(self, verwacht: str = "gezond") -> None:
+        self.gewacht.append(verwacht)
+
+    def meet_pg(self, uit: str) -> dict[str, Any]:
+        return self.metingen.pop(0)
+
+
+def test_na_export_klaar_blijft_postgresql_een_bewakingsronde_stil(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import inspect
+
+    slaap: list[float] = []
+    monkeypatch.setattr(ub.time, "sleep", slaap.append)
+    a = _meting_met_instellingen({"x": 1})
+    poort = _StilNep(_args(tmp_path), [a, copy.deepcopy(a)])
+    meting, fouten = poort.stil_na(ub.EXPORT_KLAAR, "meting-pg-export")
+    assert meting == a and fouten == []
+    assert sum(slaap) > 30 and poort.gewacht == ["probleem:" + ub.EXPORT_KLAAR] * 2
+    poort = _StilNep(_args(tmp_path), [a, _meting_met_instellingen({"x": 2})])
+    assert poort.stil_na(ub.EXPORT_KLAAR, "m")[1]
+    # 3b gebruikt dit (§5.3 stap 4: de diensten blijven na de export gestopt)
+    bron = inspect.getsource(ub.Poort._proeven_138)
+    deel_3b = bron.split("deelproef 3b")[1].split("deelproef 4:")[0]
+    assert "self.stil_na(EXPORT_KLAAR" in deel_3b
+
+
+def test_herstelcode_gaat_niet_over_de_commandoregel(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    aanroepen: list[tuple[tuple[str, ...], dict[str, Any]]] = []
+    monkeypatch.setattr(ub, "_docker", lambda *a, **k: aanroepen.append((a, k)) or "")
+    ub.Poort(_args(tmp_path)).herstel_bundel("b.mgbundle", "GEHEIM-1234")
+    (args, kw), = aanroepen
+    assert not any("GEHEIM-1234" in a for a in args) and "--code" not in args
+    assert "GEHEIM-1234" in kw.get("invoer", "")
+
+
+def test_deelproef_7_controleert_de_sqlite_bron_na_de_herstart() -> None:
+    import inspect
+
+    bron = inspect.getsource(ub.Poort.pg_proeven)
+    deel = bron.split("# -- 7 (initdb, omzetting)")[1]
+    assert 'self.token_buiten("config-kill")["sqlite"]' in deel
+    assert deel.count('token_buiten("config-kill")') >= 2  # vóór de start en na de herstart
