@@ -263,12 +263,15 @@ def _args(tmp_path: Path, **extra: Any) -> Any:
 
 
 class _SchemaNep(ub.Poort):
-    """De schemaproef op PostgreSQL zonder Docker; ``pagina`` is de HTML van de probleempagina."""
+    """De schemaproef op PostgreSQL zonder Docker; ``body`` is wat /api/v1/health antwoordt (JSON,
+    of ``{"html": ...}`` voor een probleempagina) en ``nieuw`` de paden die de kandidaat maakt."""
 
-    def __init__(self, args: Any, pagina: str) -> None:
+    def __init__(self, args: Any, body: dict[str, Any], nieuw: tuple[str, ...] = ()) -> None:
         super().__init__(args)
         self.pg = True
-        self.pagina = pagina
+        self.body = body
+        self.nieuw = nieuw
+        self.bomen = 0
 
     def shell(self, script: str) -> str:
         return ""
@@ -280,24 +283,38 @@ class _SchemaNep(ub.Poort):
         return {"databases": {"core/mediaguard.db": {"integriteit": "ok", "tabellen": {}}}}
 
     def schema_mapboom(self) -> dict[str, Any]:
-        return {}
+        self.bomen += 1  # vóór (oneven) en na (even) de proef
+        return {p: "nieuw" for p in self.nieuw} if self.bomen % 2 == 0 else {}
 
     def schema_probe(self, image: str, schema: str) -> tuple[str, dict[str, Any], int]:
-        return "unhealthy", {"html": self.pagina}, 0
+        return "unhealthy", self.body, 0
 
 
 _PAGINA = "<h1>MediaGuard kan nog niet starten</h1><ul><li>{}</li></ul>"
+#: zo antwoordt de kandidaat in herstelmodus "1" (S7d; gemeten in ronde 2b, s8/tmp/diag)
+_SCHEMA_JSON = {"status": "down", "reason_code": "schema_nieuwer",
+                "message": ub.SCHEMA_TE_NIEUW + "; zet de bijpassende versie of de set van "
+                "vóór de update terug"}
 
 
 def test_schemaproef_op_postgresql_eist_de_schemamelding(tmp_path: Path) -> None:
+    # de gezonde uitkomst: core antwoordt alleen-lezen met de schemamelding (JSON, 503)
+    fouten, tekst = _SchemaNep(_args(tmp_path), dict(_SCHEMA_JSON)).schema_proeven()
+    assert fouten == [], fouten
+    assert tekst.count("schemamelding: ja;") == 2 and "LET OP" not in tekst
     pg_fout = ("PostgreSQL: wacht op rechtenherstel: wachtwoordbestand "
                "/config/secrets/core/pg-admin ontbreekt. Keuze: cluster-weggooien")
-    fouten, tekst = _SchemaNep(_args(tmp_path), _PAGINA.format(pg_fout)).schema_proeven()
-    assert len(fouten) == 2 and all("schemamelding" in f for f in fouten), fouten
-    assert "schemamelding: nee" in tekst and "LET OP" not in tekst
-    fouten, tekst = _SchemaNep(_args(tmp_path), _PAGINA.format(
-        ub.SCHEMA_TE_NIEUW + "; zet de bijpassende versie terug")).schema_proeven()
-    assert fouten == [] and tekst.count("schemamelding: ja;") == 2
+    for body in ({"html": _PAGINA.format(pg_fout)},
+                 {"html": _PAGINA.format(ub.SCHEMA_TE_NIEUW + " " + pg_fout)},
+                 {**_SCHEMA_JSON, "reason_code": "anders"},
+                 {**_SCHEMA_JSON, "message": "iets anders"}):
+        fouten, tekst = _SchemaNep(_args(tmp_path), body).schema_proeven()
+        assert len(fouten) == 2 and all("schemamelding" in f for f in fouten), (body, fouten)
+        assert "schemamelding: nee" in tekst
+    # een te nieuw schema mag geen cluster of wachtwoorden aanmaken
+    fouten, _ = _SchemaNep(_args(tmp_path), dict(_SCHEMA_JSON),
+                           ("config/core/postgres/18",)).schema_proeven()
+    assert len(fouten) == 2 and all("config/core/postgres/18" in f for f in fouten), fouten
 
 
 def test_kandidaat_vanaf_140_niet_op_postgresql_is_een_fout(tmp_path: Path) -> None:

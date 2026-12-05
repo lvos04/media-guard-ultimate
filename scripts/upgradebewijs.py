@@ -1369,28 +1369,23 @@ print(json.dumps(controleer_bestanden(Path("/mnt"), sys.argv[1])))
                 boom_na = self.schema_mapboom()
                 veranderd, sqlite = boomverschillen(boom_voor, boom_na, set(voor["databases"]))
                 regels.append(f"  SQLite-hulpbestanden gewijzigd: {', '.join(sqlite) or 'geen'}.")
+                # Zoals vóór PostgreSQL: core draait alleen-lezen en health geeft 503 met
+                # reason_code schema_nieuwer en de schemamelding (S7d: in herstelmodus "1" start
+                # PostgreSQL niet). Een probleempagina (HTML) of een PG-fout is hier fout.
+                melding = str(body.get("message", "")) + html.unescape(body.get("html", ""))
+                goed = (body.get("reason_code") == "schema_nieuwer"
+                        and SCHEMA_TE_NIEUW in melding and "cluster-weggooien" not in melding)
                 if self.pg:
                     nieuw_pg = [p for p in veranderd if p not in boom_voor and p.startswith(PG_PADEN)]
-                    veranderd = [p for p in veranderd if p not in nieuw_pg]
-                    melding = html.unescape(body.get("html", ""))
-                    eerste = re.sub(r"<[^>]+>", "", melding.split("<li>", 1)[-1].split("</li>")[0])
-                    regels.append(f"  Probleempagina: 503, diensten gestart: nee; schemamelding: "
-                                  f"{'ja' if SCHEMA_TE_NIEUW in melding else 'nee'}; nieuwe "
+                    regels.append(f"  Health: 503 met reason_code {body.get('reason_code')}; "
+                                  f"schemamelding: {'ja' if goed else 'nee'}; nieuwe "
                                   f"PostgreSQL-paden (cluster, rollen, werkmap): {len(nieuw_pg)}.")
-                    # S7d: bij een te nieuw SQLite-schema vóór de omzetting start PostgreSQL niet;
-                    # alleen de schemamelding, nooit een PG-fout of de keuze 'cluster-weggooien'.
-                    if SCHEMA_TE_NIEUW not in melding or "cluster-weggooien" in melding:
-                        fouten.append(f"schemabescherming {proef}: de probleempagina toont niet "
-                                      f"(alleen) de schemamelding maar: {eerste[:300]}")
-                    goed = "html" in body and "MediaGuard kan nog niet starten" in melding
-                else:
-                    goed = body.get("reason_code") == "schema_nieuwer"
                 if veranderd:
                     fouten.append(f"schemabescherming {proef}: gewijzigde paden: "
                                   + ", ".join(veranderd))
                 if not goed or voor != na:
-                    fouten.append(f"schemabescherming {proef}: onjuiste health of tabelinhoud "
-                                  f"({str(body)[:300]})")
+                    fouten.append(f"schemabescherming {proef}: geen schemamelding (schema_nieuwer) "
+                                  f"of gewijzigde tabelinhoud ({str(body)[:300]})")
         return fouten, "\n".join(regels) + "\n"
 
     # ------------------------------------------------------------- PostgreSQL (ONTWERP-PG §5.3)
