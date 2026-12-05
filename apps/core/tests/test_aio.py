@@ -761,3 +761,34 @@ def test_forks_stoppen_bij_schemaherstel_netjes_en_pas_daarna_hard(tmp_path):
     assert netjes.read_text() == "dicht" and procs[0].returncode == 0
     assert procs[1].returncode == -signal.SIGKILL
     assert time.monotonic() - started < 5
+
+
+@pytest.mark.parametrize("herstel", ["1", "pg"])
+def test_te_nieuw_sqlite_schema_start_geen_postgresql_en_biedt_geen_weggooien(
+        tmp_path, monkeypatch, herstel):
+    """S7d: herstelmodus "1" (te nieuw SQLite-schema vóór de omzetting): geen PostgreSQL-start,
+    dus geen 'wachtwoordbestand … ontbreekt' en geen keuze 'cluster-weggooien' op de
+    probleempagina; de diensten starten met de schemamelding. "pg" start PostgreSQL wel."""
+    from mediaguard import schema
+
+    env = _env(tmp_path, **{schema.AIO_RECOVERY_ENV: herstel})
+    config = Path(env["MG_AIO_CONFIG"])
+    getoond: list[str] = []
+    tot_gezond = Mock(side_effect=lambda *_a: _a[3]("PostgreSQL: wachtwoordbestand ontbreekt; "
+                                                    "kies 'cluster-weggooien'"))
+    na = Mock(return_value=0)
+    monkeypatch.setattr(aio, "postgres_tot_gezond", tot_gezond)
+    monkeypatch.setattr(aio, "_run_after_postgres", na)
+    monkeypatch.setattr(aio, "problem_page", lambda regels: getoond.extend(regels) or b"")
+    monkeypatch.setattr(aio, "_ProblemServer", lambda _port: SimpleNamespace(close=Mock()))
+    monkeypatch.setattr(aio.subprocess, "run", Mock(return_value=SimpleNamespace(returncode=0)))
+
+    code = aio._run_services(env, config, aio.threading.Event(), tmp_path / "web.json", None,
+                             [schema.MESSAGE])
+    assert code == 0
+    if herstel == "1":
+        tot_gezond.assert_not_called()
+        assert na.call_args.args[-1] is None  # geen PostgreSQL-dienst
+        assert not any("cluster-weggooien" in r or "wachtwoordbestand" in r for r in getoond)
+    else:
+        tot_gezond.assert_called_once()

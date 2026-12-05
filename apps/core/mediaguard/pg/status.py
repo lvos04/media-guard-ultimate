@@ -205,8 +205,17 @@ def nu() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
-def tijdlabel() -> str:
-    return time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+def tijdlabel(t: float | None = None) -> str:
+    return time.strftime("%Y%m%d-%H%M%S", time.gmtime(t))
+
+
+def db_label() -> str:
+    """Tijdlabel met microseconden voor databasenamen (``mediaguard_voor_…``, ``…_herstel_…``):
+    een herhaalpoging binnen dezelfde seconde na een harde stop botst niet meer
+    (DuplicateDatabase, MG-140 S7d). Sorteert oplopend, ook naast oude namen zonder toevoeging;
+    herkennen gaat op het voorvoegsel."""
+    t = time.time()
+    return f"{tijdlabel(t)}_{int(t % 1 * 1_000_000):06d}".replace("-", "_")
 
 
 # -- export (S6 maakt haar; hier alleen herkennen en intrekken) -----------------------------------
@@ -247,7 +256,7 @@ def hernoem_database(cluster, config: Path) -> str:  # type: ignore[no-untyped-d
 
     from mediaguard.pg.cluster import DATABASE
 
-    naam = f"{DATABASE}_voor_{tijdlabel()}".replace("-", "_")
+    naam = f"{DATABASE}_voor_{db_label()}"
     with verbind(cluster, "postgres") as conn:
         conn.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
                      "WHERE datname = %s AND pid <> pg_backend_pid()", (DATABASE,))

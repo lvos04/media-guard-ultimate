@@ -1534,7 +1534,11 @@ def _run_services(env: dict[str, str], config: Path, stop: threading.Event,
                        log_path=None if env.get(schema.AIO_RECOVERY_ENV)
                        else config / "logs" / "supervisor.log")
     try:
-        pg = postgres_tot_gezond(env, config, stop, show, early)
+        # S7d: te nieuw SQLite-schema vóór de omzetting (geen token, herstelmodus "1"): PostgreSQL
+        # is dan niet nodig en niet voorbereid (geen wachtwoorden). Alleen de schemamelding, nooit
+        # een PG-fout met de keuze 'cluster-weggooien'.
+        pg = (None if env.get(schema.AIO_RECOVERY_ENV) == "1"
+              else postgres_tot_gezond(env, config, stop, show, early))
         if pg is not None and not stop.is_set():
             pg = pg_fase(env, config, stop, show, early, pg)
             if pg is not None:
