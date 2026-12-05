@@ -790,6 +790,8 @@ class _NepPoort(ub.Poort):
             assert als == str(ub.APP_UID)
             self.mediaserver_ingesteld = True
             return ""
+        if "pg-info" in cmd:  # SQLite-identiteit vóór de kandidaat (MG-140)
+            return json.dumps(ub.token_info(self.werk / "config"))
         assert "vul" in cmd, cmd
         return json.dumps({"profiel": "encode", "toegevoegd": {"job": 2}, "niet_gevuld": {}})
 

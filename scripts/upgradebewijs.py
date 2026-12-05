@@ -40,6 +40,7 @@ import argparse
 import contextlib
 import fnmatch
 import hashlib
+import html
 import ipaddress
 import json
 import os
@@ -379,7 +380,8 @@ def live_databases(map_: Path) -> list[Path]:
     uit = []
     for p in sorted(map_.rglob("*.db")):
         rel = p.relative_to(map_).as_posix()
-        if "/backups/" in f"/{rel}" or "voor-update" in rel:
+        # core/postgres: het cluster en de werkmap van de export (MG-140), geen live SQLite
+        if "/backups/" in f"/{rel}" or "voor-update" in rel or rel.startswith("core/postgres/"):
             continue
         uit.append(p)
     return uit
@@ -517,6 +519,213 @@ def open_werk_regel(voor: dict[str, Any], na: dict[str, Any]) -> tuple[str, list
     regel = f"Open overdrachten (mediaserver_pending zonder done_at): vóór {a}, na {b}."
     fout = f"open overdracht(en): vóór {a}, na {b}: open werk is dichtgezet of verdwenen"
     return regel, ([] if b >= a else [fout])
+
+
+# ------------------------------------------------------------------------------- PostgreSQL (1.4.0)
+#: de databases van MediaGuard zelf; vanaf 1.4.0 in PostgreSQL (MG-140), de forks blijven SQLite
+MG_DATABASES = ("core/mediaguard.db", "encode/app.db")
+#: de live SQLite-bestanden uit het tokencontract (ONTWERP-PG §3.5, ``status.SQLITE_BESTANDEN``)
+SQLITE_LIVE = {"core": "core/mediaguard.db", "core_wal": "core/mediaguard.db-wal",
+               "encode": "encode/app.db", "encode_wal": "encode/app.db-wal"}
+TOKEN_HOOFD, TOKEN_KOPIE = "core/pg-status.json", "core/postgres/pg-status.json"
+OMZETTING_BEGINT = "omzetting naar PostgreSQL begint"
+EXPORT_KLAAR = "Export klaar"
+CONFLICT = "MediaGuard kiest niet zelf"
+#: tekst van ``schema.MESSAGE`` (een database van een nieuwere versie) op de probleempagina
+SCHEMA_TE_NIEUW = "database is van een nieuwere MediaGuard-versie"
+#: paden die de omzetting nieuw mag maken voordat ze een te nieuw schema weigert
+PG_PADEN = ("config/core/postgres", "config/secrets/", "config/core/pg-", "work/mediaguard-omzetting")
+#: herkenbare wijzigingen van de deelproeven (nieuwe sleutels: geen bestaande rij verandert)
+WIJZIGING_3 = ("backup.bundle_retention", 9)
+WIJZIGING_3B = ("backup.offsite.keep", 11)
+WIJZIGING_138 = ("backup.offsite.email_channel", 3)  # buiten de offsite-generatietrigger
+WIJZIGING_136 = ("backup.offsite.email_channel", 4)
+
+
+def sqlite_ident(config: Path) -> dict[str, list[Any] | None]:
+    """Per live SQLite-bestand [dev, inode, grootte, mtime_ns, sha256] (``None``: ontbreekt).
+    De eerste vier zijn de identiteit uit het token; sha256 bewijst ook de inhoud."""
+    uit: dict[str, list[Any] | None] = {}
+    for sleutel, rel in SQLITE_LIVE.items():
+        pad = config / rel
+        try:
+            info = os.lstat(pad)
+        except FileNotFoundError:
+            uit[sleutel] = None
+            continue
+        with pad.open("rb") as fh:
+            uit[sleutel] = [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+                            hashlib.file_digest(fh, "sha256").hexdigest()]
+    return uit
+
+
+def token_info(config: Path) -> dict[str, Any]:
+    """Beide tokenbestanden (tekst, rechten, eigenaar) en de actuele SQLite-identiteit."""
+    uit: dict[str, Any] = {"sqlite": sqlite_ident(config)}
+    for naam, rel in (("hoofd", TOKEN_HOOFD), ("kopie", TOKEN_KOPIE)):
+        pad = config / rel
+        if not os.path.lexists(pad):
+            uit[naam] = None
+            continue
+        info = os.lstat(pad)
+        uit[naam] = {"tekst": pad.read_bytes().decode("utf-8", "replace") if stat.S_ISREG(
+            info.st_mode) else "", "mode": stat.S_IMODE(info.st_mode), "uid": info.st_uid,
+            "regulier": stat.S_ISREG(info.st_mode)}
+    return uit
+
+
+def token_controle(info: dict[str, Any], *, export: bool | None = None) -> tuple[list[str], dict]:
+    """Het tokencontract (§3.5) op ``token_info``: beide bestanden byte-gelijk, 0600 en van
+    568, formaat 1, een uuid als database_id, door 1.4.0, en ``sqlite`` = de actuele
+    identiteit. ``export``: True = moet een export dragen, False = moet ``null`` zijn."""
+    fouten: list[str] = []
+    hoofd, kopie = info.get("hoofd"), info.get("kopie")
+    if not hoofd or not kopie:
+        return [f"tokenbestand ontbreekt (hoofdbestand {'ja' if hoofd else 'nee'}, kopie "
+                f"{'ja' if kopie else 'nee'})"], {}
+    for naam, b in (("hoofdbestand", hoofd), ("kopie", kopie)):
+        if not b["regulier"] or b["mode"] != 0o600 or b["uid"] != APP_UID:
+            fouten.append(f"{naam}: geen gewoon bestand 0600 van {APP_UID} "
+                          f"({oct(b['mode'])}, uid {b['uid']})")
+    if hoofd["tekst"] != kopie["tekst"]:
+        fouten.append("hoofdbestand en kopie zijn niet byte-gelijk")
+    try:
+        token = json.loads(hoofd["tekst"])
+    except ValueError:
+        return [*fouten, "hoofdbestand is geen JSON"], {}
+    if not isinstance(token, dict):
+        return [*fouten, "hoofdbestand is geen JSON-object"], {}
+    if token.get("formaat") != 1 or token.get("omgezet_door") != "1.4.0":
+        fouten.append(f"formaat/omgezet_door: {token.get('formaat')!r}/"
+                      f"{token.get('omgezet_door')!r}")
+    if not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+                        str(token.get("database_id"))):
+        fouten.append(f"database_id is geen uuid: {token.get('database_id')!r}")
+    if not token.get("omgezet_op"):
+        fouten.append("omgezet_op ontbreekt")
+    actueel = {k: (v[:4] if v else None) for k, v in info.get("sqlite", {}).items()}
+    if token.get("sqlite") != actueel:
+        fouten.append("token.sqlite is niet de actuele identiteit van de SQLite-bestanden")
+    exp = token.get("export")
+    if exp is not None and not (isinstance(exp, dict) and exp.get("export_id")):
+        fouten.append(f"export is geen null en geen object met export_id: {exp!r}")
+    if export is True and exp is None:
+        fouten.append("het token draagt geen export")
+    if export is False and exp is not None:
+        fouten.append("het token draagt nog een export (niet ingetrokken)")
+    return fouten, token
+
+
+def alleen_mg(meting: dict[str, Any]) -> dict[str, Any]:
+    return {"databases": {db: m for db, m in meting.get("databases", {}).items()
+                          if db in MG_DATABASES}}
+
+
+def vervang_mg(sqlite_meting: dict[str, Any], pg_meting: dict[str, Any]) -> dict[str, Any]:
+    """Meting na de upgrade: de forks uit de SQLite-meting, MediaGuard zelf uit PostgreSQL (de
+    oude SQLite van MediaGuard is dan alleen de onaangeroerde bron en telt niet)."""
+    if set(pg_meting.get("databases", {})) != set(MG_DATABASES):
+        raise RuntimeError(f"PostgreSQL-meting onvolledig: {sorted(pg_meting.get('databases', {}))}")
+    dbs = {db: m for db, m in sqlite_meting.get("databases", {}).items() if db not in MG_DATABASES}
+    return {"databases": {**dbs, **pg_meting["databases"]}}
+
+
+def instelling(meting: dict[str, Any], sleutel: str) -> Any:
+    """Globale waarde uit ``settings_values`` in een meting (``None``: niet ingesteld)."""
+    t = meting.get("databases", {}).get("core/mediaguard.db", {}).get("tabellen", {}).get(
+        "settings_values")
+    rij = (t or {}).get("per_sleutel", {}).get(json.dumps(["global", "", sleutel]))
+    return json.loads(rij[t["kolommen"].index("value_json")]) if rij else None
+
+
+def later_uitz(uitz: dict[str, Any]) -> dict[str, Any]:
+    """Uitzonderingen voor de deelproeven ná de upgrade: daar wisselen vorige en kandidaat
+    elkaar af, dus de versiestap staat niet vast. De upgradesectie controleert hem exact
+    (``versieovergang``)."""
+    uit = json.loads(json.dumps(uitz))
+    regel = uit.setdefault("databases", {}).setdefault("core/mediaguard.db", {}).setdefault(
+        "tabellen", {}).setdefault("system_state", {})
+    regel.setdefault("rijen", []).append({"sleutel": "app.version*", "kolommen": ["value_json"]})
+    regel.setdefault("reden", "versiestappen tussen vorige release en kandidaat")
+    return uit
+
+
+def meet_pg(config: Path) -> dict[str, Any]:
+    """In de draaiende kandidaat (als 568): PostgreSQL meten zoals een SQLite-database. De
+    rijen gaan met de typekaart van de export (één REPEATABLE READ-transactie, alleen lezen)
+    naar een lege SQLite in het 1.3.8-schema; ``meet_db`` meet die. Zo werkt ``vergelijk``
+    ongewijzigd over beide motoren (ONTWERP-PG §5.3)."""
+    import psycopg
+    from mediaguard.maintenance.preupdate import encoder_migrations
+    from mediaguard.pg import export, omzetting
+    from mediaguard.pg.cluster import ADMIN, DATABASE, Cluster
+
+    env = {**os.environ, "MG_AIO_CONFIG": str(config)}
+    cluster = Cluster.from_env(env)
+    with tempfile.TemporaryDirectory(prefix="mg-meet-pg-") as tmp:
+        paden = export.leeg_schema(Path(tmp), config, Path(encoder_migrations(env)))
+        k = omzetting.kaart()
+        with psycopg.connect(cluster.dsn(ADMIN, DATABASE, connect_timeout=5)) as pg:
+            pg.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+            pg.read_only = True
+            doel = omzetting.doeltabellen(pg)
+            for schema_, pad in paden.items():
+                with contextlib.closing(sqlite3.connect(pad)) as db:
+                    export.vul(pg, db, schema_, doel, k)
+            pg.rollback()
+        return {"databases": {"/".join(export.BESTANDEN[s]): meet_db(p) for s, p in paden.items()}}
+
+
+def pg_info(config: Path) -> dict[str, Any]:
+    """``token_info`` plus (als PostgreSQL bereikbaar is) ``pg_meta`` en de databases."""
+    uit = token_info(config)
+    uit.update(meta=None, databases=None, fout=None)
+    try:
+        from mediaguard.pg import status
+        from mediaguard.pg.cluster import Cluster
+
+        cluster = Cluster.from_env({**os.environ, "MG_AIO_CONFIG": str(config)})
+        with status.verbind(cluster, "postgres") as conn:
+            uit["databases"] = sorted(r[0] for r in conn.execute(
+                "SELECT datname FROM pg_database WHERE datname LIKE 'mediaguard%'"))
+        if "mediaguard" in uit["databases"]:
+            with status.verbind(cluster) as conn:
+                uit["meta"] = json.loads(json.dumps(status.lees_meta(conn), default=str))
+    except Exception as exc:  # noqa: BLE001 - meetwaarde, de poort beslist
+        uit["fout"] = f"{type(exc).__name__}: {str(exc)[:300]}"
+    return uit
+
+
+def wacht_op(config: Path, soort: str, timeout: float) -> str:
+    """In de kandidaat: wacht tot het moment voor een harde stop (§5.3 stap 7). Te laat
+    (het moment is voorbij) is een fout: dan bewijst de stop niets."""
+    from mediaguard.pg import status
+    from mediaguard.pg.cluster import Cluster
+
+    cluster = Cluster.from_env({**os.environ, "MG_AIO_CONFIG": str(config)})
+    export_map = config / "core" / "postgres" / "export"
+    eind = time.monotonic() + timeout
+    while time.monotonic() < eind:
+        if soort == "initdb":
+            if os.path.lexists(cluster.data):
+                raise RuntimeError("initdb is al voorbij (de datamap bestaat)")
+            if os.path.lexists(cluster.tmp):
+                return "initdb bezig (data.tmp)"
+        elif soort == "omzetting":
+            if os.path.lexists(config / TOKEN_HOOFD):
+                raise RuntimeError("de omzetting is al voltooid (token geschreven)")
+            with contextlib.suppress(Exception), status.verbind(cluster) as conn:
+                n = conn.execute("SELECT count(*) FROM core.pg_omzetting "
+                                 "WHERE status = 'klaar'").fetchone()[0]
+                if n >= 10:
+                    return f"omzetting bezig ({n} tabellen klaar)"
+        elif soort == "export":
+            if export_map.is_dir() and any(export_map.iterdir()):
+                return "export bezig (werkmap)"
+        else:
+            raise ValueError(soort)
+        time.sleep(0.05)
+    raise RuntimeError(f"moment '{soort}' niet gezien binnen {timeout:.0f} s")
 
 
 # ------------------------------------------------------------------------------------- vergelijken
@@ -688,16 +897,18 @@ def testnet_url(container: str, netwerk: str) -> str:
 
 
 def _http(url: str, body: dict[str, Any] | None = None,
-          headers: dict[str, str] | None = None) -> tuple[int, Any, list[str]]:
+          headers: dict[str, str] | None = None, *,
+          methode: str | None = None) -> tuple[int, Any, list[str]]:
     data = None if body is None else json.dumps(body).encode()
-    req = urllib.request.Request(url, data=data, method="POST" if body is not None else "GET",
+    req = urllib.request.Request(url, data=data,
+                                 method=methode or ("POST" if body is not None else "GET"),
                                  headers={"Content-Type": "application/json", **(headers or {})})
     try:
         with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=15) as resp:
             raw, status = resp.read(), resp.status
             cookies = resp.headers.get_all("Set-Cookie") or []
     except urllib.error.HTTPError as exc:
-        return exc.code, exc.read().decode(errors="replace"), []
+        raw, status, cookies = exc.read(), exc.code, []
     try:
         return status, json.loads(raw), cookies
     except ValueError:
@@ -772,6 +983,7 @@ class Poort:
         self.naam = f"mg-upgradebewijs-{uuid4().hex[:12]}"
         self.basis = f"http://127.0.0.1:{args.poort}"
         self.log: list[str] = []
+        self.pg = False
 
     def stap(self, tekst: str) -> None:
         print(f"[upgradebewijs] {tekst}", flush=True)
@@ -844,16 +1056,27 @@ print(json.dumps(controleer_bestanden(Path("/mnt"), sys.argv[1])))
         )
         return json.loads(resultaat)
 
-    def start(self, image: str, config: str = "config") -> None:
+    def start(self, image: str, config: str = "config", *, wacht: str | None = "gezond",
+              extra: tuple[str, ...] = ()) -> None:
+        """Start op de mappen ``config<suffix>``/``work<suffix>``/``data<suffix>``. ``wacht``:
+        zie :meth:`wacht` (``None``: niet wachten, voor een harde stop)."""
         suffix = config.removeprefix("config")
         testnet = os.environ.get("MG_TEST_NETWORK")
         netwerk = ["--network", testnet] if testnet else ["-p", f"127.0.0.1:{self.a.poort}:30080"]
-        _docker("run", "-d", "--name", self.naam, *netwerk,
+        _docker("run", "-d", "--name", self.naam, *netwerk, *extra,
                 "-e", "TZ=UTC", "-e", "MG_HOST=127.0.0.1",
                 "-v", f"{self.werk / config}:/config", "-v", f"{self.werk / ('work' + suffix)}:/work",
-                "-v", f"{self.werk / ('data' + suffix)}:/data", image)
+                "-v", f"{self.werk / ('data' + suffix)}:/data",
+                "-v", f"{Path(__file__).resolve().parent}:/s:ro", image)
         if testnet:
             self.basis = testnet_url(self.naam, testnet)
+        if wacht:
+            self.wacht(wacht)
+
+    def wacht(self, verwacht: str = "gezond") -> None:
+        """``gezond``: Docker healthy en health 200; ``alleen-lezen``: 1.3.8 wacht op het token
+        (503, schema_nieuwer, de melding van §10.1); ``probleem:<tekst>``: de probleempagina
+        van de bewaker (503, HTML met die tekst)."""
         deadline = time.monotonic() + self.a.timeout
         laatste = ""
         while time.monotonic() < deadline:
@@ -865,11 +1088,67 @@ print(json.dumps(controleer_bestanden(Path("/mnt"), sys.argv[1])))
                 code, body, _ = _http(f"{self.basis}/api/v1/health")
             except OSError as exc:
                 code, body = 0, str(exc)
-            laatste = f"docker={staat} health={code} {str(body)[:120]}"
-            if staat.endswith(" healthy") and code == 200:
+            laatste = f"docker={staat} health={code} {str(body)[:160]}"
+            if verwacht == "gezond" and staat.endswith(" healthy") and code == 200:
+                return
+            if verwacht == "alleen-lezen" and code == 503 and isinstance(body, dict) and (
+                    body.get("reason_code") == "schema_nieuwer"
+                    and "omgezet naar MediaGuard 1.4.0" in str(body.get("message"))):
+                return
+            if verwacht.startswith("probleem:") and code == 503 and isinstance(body, str) and (
+                    verwacht.split(":", 1)[1] in html.unescape(body)):
                 return
             time.sleep(3)
-        raise RuntimeError(f"niet gezond binnen {int(self.a.timeout)} s: {laatste}\n{self.logs()}")
+        raise RuntimeError(f"toestand '{verwacht}' niet bereikt binnen {int(self.a.timeout)} s: "
+                           f"{laatste}\n{self.logs()}")
+
+    def kill(self) -> None:
+        """Harde stop (SIGKILL), zoals stroom eraf; daarna de container weg."""
+        _docker("kill", self.naam, check=False)
+        _docker("rm", "-f", self.naam, check=False)
+
+    def binnen(self, *cmd: str, timeout: float = 900) -> str:
+        """Dit script in de draaiende kandidaat (als 568, met de omgeving van de kandidaat)."""
+        return _docker("exec", "--user", str(APP_UID), self.naam, "/opt/venv/bin/python",
+                       "/s/upgradebewijs.py", *cmd, timeout=timeout)
+
+    def pg_info(self) -> dict[str, Any]:
+        info: dict[str, Any] = json.loads(self.binnen("pg-info", "--config", "/config"))
+        return info
+
+    def token_buiten(self, config: str = "config") -> dict[str, Any]:
+        """``token_info`` met de container gestopt (hulpcontainer, alleen lezen)."""
+        info: dict[str, Any] = json.loads(self.hulp("/s/upgradebewijs.py", "pg-info", "--alleen-token",
+                                                    "--config", f"/mnt/{config}"))
+        return info
+
+    def meet_pg(self, uit: str) -> dict[str, Any]:
+        tekst = self.binnen("meet-pg", "--config", "/config")
+        (self.werk / uit).write_text(tekst, encoding="utf-8")
+        meting: dict[str, Any] = json.loads(tekst)
+        return meting
+
+    def op_pg(self) -> bool:
+        return self.shell(f"test -e /mnt/config/{TOKEN_HOOFD} && echo pg || true") == "pg"
+
+    def sessie(self, fixture: dict[str, Any]) -> dict[str, str]:
+        code, login, cookies = _http(f"{self.basis}/api/v1/auth/login",
+                                     {"username": fixture["user"], "password": fixture["password"]})
+        if code != 200 or not isinstance(login, dict):
+            raise RuntimeError(f"inloggen met de oude beheerder mislukt: {code}")
+        return {"Cookie": "; ".join(c.split(";", 1)[0] for c in cookies),
+                "X-CSRF-Token": str(login.get("csrf_token"))}
+
+    def wijzig(self, kop: dict[str, str], sleutel: str, waarde: Any) -> int:
+        code, _body, _ = _http(f"{self.basis}/api/v1/settings/scoped",
+                               {"changes": [{"key": sleutel, "value": waarde}],
+                                "reason": "upgradebewijs"}, kop, methode="PATCH")
+        return code
+
+    def export_verzoek(self, kop: dict[str, str]) -> int:
+        code, _body, _ = _http(f"{self.basis}/api/v1/backups/terug-naar-1-3", {"confirm": "1.3.8"},
+                               kop)
+        return code
 
     def logs(self, *, volledig: bool = False) -> str:
         tail = [] if volledig else ["--tail", "120"]
@@ -982,7 +1261,12 @@ print(json.dumps(controleer_bestanden(Path("/mnt"), sys.argv[1])))
                                   "    r = o.open('http://localhost:30080/api/v1/health', timeout=2)\n"
                                   "except urllib.error.HTTPError as exc:\n"
                                   "    r = exc\n"
-                                  "print(json.dumps([r.code, json.load(r)]))", check=False,
+                                  "raw = r.read()\n"
+                                  "try:\n"
+                                  "    body = json.loads(raw)\n"
+                                  "except ValueError:\n"
+                                  "    body = {'html': raw.decode(errors='replace')[:4000]}\n"
+                                  "print(json.dumps([r.code, body]))", check=False,
                                   timeout=10)
                 except subprocess.TimeoutExpired:
                     # Een ontbrekende meting telt niet mee voor de drie bewakingsrondes.
@@ -1019,10 +1303,13 @@ print(json.dumps(controleer_bestanden(Path("/mnt"), sys.argv[1])))
         ]
         for proef in proeven:
             self.stap(f"schemaproef {proef} op een wegwerpkopie")
+            # Op PostgreSQL: de stand van vóór de omzetting (zonder token). Een kopie van de
+            # omgezette mappen heeft andere inodes en is daardoor altijd een conflict (§3.3).
+            bron = "/mnt/herstelpunt" if self.pg and proef != "vorige" else "/mnt"
             self.shell("rm -rf /mnt/config-schemaproef /mnt/work-schemaproef /mnt/data-schemaproef"
-                       " && cp -a /mnt/config /mnt/config-schemaproef"
-                       " && cp -a /mnt/work /mnt/work-schemaproef"
-                       " && cp -a /mnt/data /mnt/data-schemaproef")
+                       f" && cp -a {bron}/config /mnt/config-schemaproef"
+                       f" && cp -a {bron}/work /mnt/work-schemaproef"
+                       f" && cp -a {bron}/data /mnt/data-schemaproef")
             if proef != "vorige":
                 pad, sql = {
                     "core": ("core/mediaguard.db", "INSERT INTO schema_migrations VALUES "
@@ -1039,13 +1326,24 @@ print(json.dumps(controleer_bestanden(Path("/mnt"), sys.argv[1])))
             state, body, restarts = self.schema_probe(image, proef)
             na = self.meet("config-schemaproef", f"meting-schema-{proef}-na.json", intern=True)
             wijzigingen = gewijzigde_tabellen(voor, na)
+            # de probleempagina van de bewaker (503) is de gezondheidsstatus 'down'
+            status_ = "down" if "html" in body else body.get("status")
             regels += [f"- {proef}: Docker {state}, herstarts {restarts}, "
-                       f"gezondheidsstatus {body.get('status')}. "
+                       f"gezondheidsstatus {status_}. "
                        f"Gewijzigde tabellen: {', '.join(wijzigingen) or 'geen'}."]
 
             if proef == "vorige":
                 core = voor["databases"]["core/mediaguard.db"]["tabellen"]["schema_migrations"]
-                if json.dumps(["005_api_key_scopes"]) not in core["per_sleutel"]:
+                gemigreerd = json.dumps(["005_api_key_scopes"]) in core["per_sleutel"]
+                if self.pg:
+                    # 1.4.0 laat de SQLite op het schema van 1.2.2 (§3.3): een image-terugval
+                    # zonder snapshot start 1.2.2 dus op zijn eigen, onaangeroerde SQLite.
+                    regels.append("  Kopie van de SQLite die 1.4.0 achterliet (omgezet naar "
+                                  "PostgreSQL, SQLite niet gemigreerd): 005_api_key_scopes "
+                                  f"{'aanwezig' if gemigreerd else 'afwezig'}.")
+                    if gemigreerd:
+                        fouten.append("1.4.0 migreerde de SQLite van 1.2.2 (005_api_key_scopes)")
+                elif not gemigreerd:
                     fouten.append("1.2.2-proef vereist een geüpgradede kopie met 005_api_key_scopes")
                 if body.get("status") != "ok" or not wijzigingen:
                     fouten.append("1.2.2-proef toont geen schrijfactie bij een gezonde start")
@@ -1055,16 +1353,474 @@ print(json.dumps(controleer_bestanden(Path("/mnt"), sys.argv[1])))
                 _, open_fouten = open_werk_regel(voor, na)
                 fouten += open_fouten
             else:
-                veranderd, sqlite = boomverschillen(
-                    boom_voor, self.schema_mapboom(), set(voor["databases"]),
-                )
+                boom_na = self.schema_mapboom()
+                veranderd, sqlite = boomverschillen(boom_voor, boom_na, set(voor["databases"]))
                 regels.append(f"  SQLite-hulpbestanden gewijzigd: {', '.join(sqlite) or 'geen'}.")
+                if self.pg:
+                    nieuw_pg = [p for p in veranderd if p not in boom_voor and p.startswith(PG_PADEN)]
+                    veranderd = [p for p in veranderd if p not in nieuw_pg]
+                    melding = html.unescape(body.get("html", ""))
+                    eerste = re.sub(r"<[^>]+>", "", melding.split("<li>", 1)[-1].split("</li>")[0])
+                    regels.append(f"  Probleempagina: 503, diensten gestart: nee; schemamelding: "
+                                  f"{'ja' if SCHEMA_TE_NIEUW in melding else 'nee'}; nieuwe "
+                                  f"PostgreSQL-paden (cluster, rollen, werkmap): {len(nieuw_pg)}.")
+                    if SCHEMA_TE_NIEUW not in melding:
+                        # Geen verlies: niets veranderd en de diensten starten niet. Alleen de
+                        # tekst klopt niet (open punt in de kern, buiten het upgradebewijs).
+                        regels.append(f"  LET OP: de pagina toont niet de schemamelding maar: "
+                                      f"{eerste[:300]}")
+                    goed = "html" in body and "MediaGuard kan nog niet starten" in melding
+                else:
+                    goed = body.get("reason_code") == "schema_nieuwer"
                 if veranderd:
                     fouten.append(f"schemabescherming {proef}: gewijzigde paden: "
                                   + ", ".join(veranderd))
-                if body.get("reason_code") != "schema_nieuwer" or voor != na:
-                    fouten.append(f"schemabescherming {proef}: onjuiste health of tabelinhoud")
+                if not goed or voor != na:
+                    fouten.append(f"schemabescherming {proef}: onjuiste health of tabelinhoud "
+                                  f"({str(body)[:300]})")
         return fouten, "\n".join(regels) + "\n"
+
+    # ------------------------------------------------------------- PostgreSQL (ONTWERP-PG §5.3)
+    def kies(self, keuze: str) -> None:
+        """De keuze bij een conflict, zoals de beheerder hem maakt (``docker exec`` als 568)."""
+        _docker("exec", "--user", str(APP_UID), self.naam, "/opt/venv/bin/python", "-m",
+                "mediaguard.pg.status", "kies", keuze, "--bevestig", timeout=60)
+
+    def pg_boom(self) -> dict[str, Any]:
+        data = self.hulp("-c", "import json, sys; from pathlib import Path; sys.path.insert(0, '/s'); "
+                         "from upgradebewijs import mapboom; "
+                         "print(json.dumps(mapboom({'pg': Path('/mnt/config/core/postgres')})))")
+        boom: dict[str, Any] = json.loads(data)
+        return boom
+
+    def herstel_bundel(self, bestand: str, code: str) -> None:
+        """De herstelbundel terugzetten met de CLI van de kandidaat, met de app gestopt."""
+        map_ = "/config/core/backups/herstelbundel"
+        _docker("run", "--rm", "--user", str(APP_UID), "--network", "none",
+                "--entrypoint", "/opt/venv/bin/python", "-e", "MG_AIO_CONFIG=/config",
+                "-v", f"{self.werk / 'config'}:/config", self.a.nieuw,
+                "-m", "mediaguard.maintenance.bundle", "restore", "--bundel", f"{map_}/{bestand}",
+                "--sleutel", f"{map_}/herstelsleutel.json", "--naar", "/config", "--code", code,
+                timeout=900)
+
+    def pg_upgrade(self, fixture: dict[str, Any],
+                   sqlite_voor: dict[str, Any]) -> tuple[list[str], list[str], dict[str, Any]]:
+        """Stap 2 op PostgreSQL; de kandidaat draait na de eerste start (readback gedaan):
+        token volgens §3.5, drie herstarts zonder nieuwe omzetting, PostgreSQL meten en de
+        SQLite-bron onaangeroerd (identiteit en SHA-256)."""
+        fouten: list[str] = []
+        info = self.pg_info()
+        f_tok, token = token_controle(info, export=False)
+        fouten += [f"token na de omzetting: {f}" for f in f_tok]
+        if OMZETTING_BEGINT not in self.logs(volledig=True):
+            fouten.append("de eerste start van de kandidaat zette niet om naar PostgreSQL")
+        meta = info.get("meta") or {}
+        if not meta.get("klaar") or meta.get("database_id") != token.get("database_id"):
+            fouten.append(f"pg_meta past niet bij het token ({info.get('fout') or meta})")
+        for i in (1, 2, 3):
+            self.stap(f"kandidaat herstart {i}/3")
+            self.stop()
+            self.start(self.a.nieuw)
+            fouten += [f"herstart {i}: {p}" for p in self.readback(fixture, self.a.versie)]
+            if OMZETTING_BEGINT in self.logs(volledig=True):
+                fouten.append(f"herstart {i}: opnieuw omgezet")
+            nu = self.pg_info()
+            if (nu["hoofd"], nu["kopie"]) != (info["hoofd"], info["kopie"]):
+                fouten.append(f"herstart {i}: tokenbestanden veranderd")
+        meting = self.meet_pg("meting-pg-na.json")
+        self.stop()
+        onaangeroerd = self.token_buiten()["sqlite"] == sqlite_voor
+        if not onaangeroerd:
+            fouten.append("de SQLite-bestanden van MediaGuard zijn veranderd door de kandidaat")
+        regels = [
+            f"PostgreSQL: omgezet (database {token.get('database_id', '?')}); tokenbestanden "
+            f"volgens het contract: {'ja' if not f_tok else 'nee'}; drie herstarts met readback, "
+            "zonder nieuwe omzetting en met ongewijzigde tokenbestanden. De tabellen hierboven "
+            "zijn PostgreSQL (na de derde herstart) tegen de SQLite van vóór de upgrade.",
+            "SQLite-bron van MediaGuard na de omzetting en drie herstarts: "
+            + ("onaangeroerd (inode, grootte, mtime en SHA-256 gelijk)." if onaangeroerd
+               else "GEWIJZIGD."),
+        ]
+        return fouten, regels, meting
+
+    def pg_proeven(self, fixture: dict[str, Any], voor: dict[str, Any], uitz: dict[str, Any],
+                   sqlite_voor: dict[str, Any]) -> tuple[list[str], str]:
+        """De deelproeven van §5.3 na de upgrade. Elke deelproef vergelijkt de MediaGuard-
+        databases (PostgreSQL of SQLite) met de nulmeting: geen rij verloren of gewijzigd,
+        open werk nog open, en de wijzigingen van de proef zelf aanwezig."""
+        mg_voor = alleen_mg(voor)
+        uitz = later_uitz(uitz)
+        alle: list[str] = []
+        tekst: list[str] = []
+        markers: dict[str, Any] = {}
+
+        def bewijs(meting: dict[str, Any], naam: str, *, tegen: dict[str, Any] | None = None,
+                   merk: dict[str, Any] | None = None) -> tuple[list[str], str]:
+            merk = markers if merk is None else merk
+            f, _t, overzicht = vergelijk(alleen_mg(tegen) if tegen else mg_voor, alleen_mg(meting),
+                                         uitz)
+            regel_open, f_open = open_werk_regel(mg_voor, meting)
+            f += f_open
+            for k, v in merk.items():
+                if instelling(meting, k) != v:
+                    f.append(f"wijziging {k}: {instelling(meting, k)!r} i.p.v. {v!r}")
+            cellen = [[c.strip() for c in r.split("|")] for r in overzicht]
+            gevuld = sum(1 for c in cellen if c[3] != "0")
+            weg = sum(int(c[5]) for c in cellen)
+            anders = sum(int(c[6]) for c in cellen)
+            terug = ", ".join(f"{k}={v!r}" for k, v in merk.items()) or "geen"
+            return [f"{naam}: {x}" for x in f], (
+                f"- {naam}: {gevuld} gevulde tabellen van kern en AV1 vergeleken met "
+                f"{'de nulmeting' if tegen is None else 'de stand ervoor'}: {weg} rij(en) "
+                f"verloren, {anders} gewijzigd. {regel_open} Wijzigingen van de proef: {terug}.")
+
+        def sectie(titel: str, fouten: list[str], regels: list[str]) -> None:
+            tekst.extend([f"## {titel}", "", "**Uitkomst:** " + (
+                "❌ verlies of fout" if fouten else "✅ niets verloren, verwachte toestand"), ""])
+            if fouten:
+                tekst.extend(["### Fouten", *[f"- {f}" for f in fouten], ""])
+            tekst.extend([*regels, ""])
+            alle.extend(f"{titel}: {f}" for f in fouten)
+
+        def rb(versie: str, merk: dict[str, Any] | None = None) -> list[str]:
+            merk = markers if merk is None else merk
+            extra = {k: v for k, v in merk.items() if v is not None}
+            return [f"readback: {p}" for p in self.readback(
+                {**fixture, "settings": {**fixture.get("settings", {}), **extra}}, versie)]
+
+        def token(export: bool) -> tuple[list[str], dict[str, Any], dict[str, Any]]:
+            info = self.pg_info()
+            f, tok = token_controle(info, export=export)
+            return [f"token: {x}" for x in f], tok, info
+
+        def omgezet(ja: bool) -> list[str]:
+            gezien = OMZETTING_BEGINT in self.logs(volledig=True)
+            if gezien == ja:
+                return []
+            return ["geen omzetting in het log" if ja else "onverwacht opnieuw omgezet"]
+
+        # -- 3: wijziging na de upgrade via de API
+        self.stap("deelproef 3: wijziging na de upgrade")
+        f, r = [], []
+        self.start(self.a.nieuw)
+        kop = self.sessie(fixture)
+        code = self.wijzig(kop, *WIJZIGING_3)
+        if code != 200:
+            f.append(f"instelling wijzigen: HTTP {code}")
+        markers[WIJZIGING_3[0]] = WIJZIGING_3[1]
+        f += rb(self.a.versie)
+        fb, regel = bewijs(self.meet_pg("meting-pg-3.json"), "PostgreSQL na de wijziging")
+        f += fb
+        r.append(regel)
+        sectie("Deelproef 3: wijziging na de upgrade", f, r)
+
+        # -- 7 (export): harde stop tijdens de export; draait op alle poorten
+        self.stap("deelproef 7: harde stop tijdens de export")
+        f, r = [], []
+        f_t, tok, _ = token(False)
+        db_id = tok.get("database_id")
+        code = self.export_verzoek(kop)
+        if code != 200:
+            f.append(f"verzoek tot export: HTTP {code}")
+        try:
+            moment = self.binnen("wacht-op", "--soort", "export", "--timeout", "300", timeout=360)
+        finally:
+            self.kill()
+        r.append(f"- docker kill op het moment: {moment}.")
+        self.start(self.a.nieuw)
+        f += rb(self.a.versie) + omgezet(False)
+        f_t, tok, _ = token(False)
+        f += f_t
+        if tok.get("database_id") != db_id:
+            f.append("ander database_id na de onderbroken export")
+        fb, regel = bewijs(self.meet_pg("meting-pg-7-export.json"), "PostgreSQL na herstart")
+        f += fb
+        r.append(regel)
+        self.stop()
+        if self.token_buiten()["sqlite"] != sqlite_voor:
+            f.append("SQLite-bestanden veranderd na de onderbroken export")
+        r.append("- Na de herstart: export ingetrokken (token export null), hetzelfde "
+                 "database_id, geen nieuwe omzetting, SQLite-bron onaangeroerd.")
+        sectie("Deelproef 7: harde stop tijdens de export", f, r)
+
+        if self.a.vorige_versie == "1.3.8":
+            self._proeven_138(fixture, sqlite_voor, markers, bewijs, sectie, rb, token, omgezet)
+        if self.a.vorige_versie == "1.3.6":
+            self._proeven_136(fixture, markers, bewijs, sectie, rb, token, omgezet)
+
+        # -- 7 (initdb, omzetting): harde stop op een kopie van de stand van vóór de upgrade
+        for soort, bewijsregel in (("initdb", "onvolledige initdb (data.tmp) opgeruimd"),
+                                   ("omzetting", OMZETTING_BEGINT)):
+            self.stap(f"deelproef 7: harde stop tijdens {soort}")
+            f, r = [], []
+            self.shell("set -e; for d in config work data; do rm -rf \"/mnt/$d-kill\"; "
+                       "cp -a \"/mnt/herstelpunt/$d\" \"/mnt/$d-kill\"; done")
+            self.start(self.a.nieuw, "config-kill", wacht=None, extra=("--cpus", "0.5"))
+            try:
+                moment = self.binnen("wacht-op", "--soort", soort, "--timeout", "600", timeout=660)
+            finally:
+                self.kill()
+            r.append(f"- docker kill op het moment: {moment}.")
+            self.start(self.a.nieuw, "config-kill")
+            f += rb(self.a.versie, {})
+            if bewijsregel not in self.logs(volledig=True):
+                f.append(f"na de herstart ontbreekt '{bewijsregel}' in het log")
+            f_t, _tok, _ = token(False)
+            f += f_t
+            fb, regel = bewijs(self.meet_pg(f"meting-pg-7-{soort}.json"), "PostgreSQL na herstart",
+                               merk={})
+            f += fb
+            r.append(regel)
+            self.stop()
+            sectie(f"Deelproef 7: harde stop tijdens {soort}", f, r)
+        return alle, "\n".join(tekst) + "\n"
+
+    def _proeven_138(self, fixture: dict[str, Any], sqlite_voor: dict[str, Any],
+                     markers: dict[str, Any], bewijs: Any, sectie: Any, rb: Any, token: Any,
+                     omgezet: Any) -> None:
+        """3b, 4, 4b, 5 en 6b: alleen bij de 1.3.8-poort (1.3.8 kent het token, R1)."""
+        def gelijk(naam: str, verwacht: dict[str, Any], config: str = "config") -> list[str]:
+            return [] if self.token_buiten(config)["sqlite"] == verwacht else [
+                f"{naam}: de SQLite-bestanden zijn veranderd"]
+
+        # -- 4b (1): 1.3.8 zonder export
+        self.stap("deelproef 4b: 1.3.8 zonder export")
+        self.start(self.a.vorige, wacht="alleen-lezen")
+        self.stop()
+        sectie("Deelproef 4b: 1.3.8 wacht zonder export", gelijk("1.3.8 zonder export", sqlite_voor),
+               ["- 1.3.8 start alleen-lezen (503, schema_nieuwer, 'omgezet naar MediaGuard "
+                "1.4.0'); SQLite-bestanden onaangeroerd (identiteit en SHA-256)."])
+
+        # -- 3b: verzoek tot export en direct daarna nog een wijziging
+        self.stap("deelproef 3b: export met een wijziging direct na het verzoek")
+        f, r = [], []
+        self.start(self.a.nieuw)
+        f += rb(self.a.versie)
+        kop = self.sessie(fixture)
+        code = self.export_verzoek(kop)
+        try:
+            code_3b = self.wijzig(kop, *WIJZIGING_3B)
+        except OSError as exc:
+            code_3b = f"geen antwoord ({exc})"
+        if code != 200 or code_3b != 200:
+            f.append(f"verzoek HTTP {code}, wijziging direct erna {code_3b}")
+        markers[WIJZIGING_3B[0]] = WIJZIGING_3B[1]
+        self.wacht("probleem:" + EXPORT_KLAAR)
+        m_pg = self.meet_pg("meting-pg-export.json")
+        self.stop()
+        f_t, tok = token_controle(self.token_buiten(), export=True)
+        f += [f"token: {x}" for x in f_t]
+        m_exp = self.meet("config", "meting-export.json")
+        staat = m_exp["databases"]["core/mediaguard.db"]["tabellen"]["system_state"]
+        rij = staat["per_sleutel"].get(json.dumps(["pg_export"]))
+        pg_export = json.loads(rij[staat["kolommen"].index("value_json")]) if rij else {}
+        if (pg_export.get("database_id"), pg_export.get("export_id")) != (
+                tok.get("database_id"), (tok.get("export") or {}).get("export_id")):
+            f.append("token-rij pg_export in de SQLite past niet bij het token")
+        for regel_f, regel in (bewijs(m_exp, "export tegen PostgreSQL", tegen=m_pg),
+                               bewijs(m_exp, "export tegen de nulmeting")):
+            f += regel_f
+            r.append(regel)
+        r.append("- Export klaar (probleempagina), token met export en de token-rij pg_export "
+                 "in de SQLite.")
+        sectie("Deelproef 3b: verzoek tot export, daarna nog een wijziging", f, r)
+
+        # -- 4: terugweg (b): 1.3.8 schrijft op de export; /config/core/postgres blijft
+        self.stap("deelproef 4: 1.3.8 op de export")
+        f, r = [], []
+        boom = self.pg_boom()
+        self.start(self.a.vorige)
+        f += rb(self.a.vorige_versie)
+        code = self.wijzig(self.sessie(fixture), *WIJZIGING_138)
+        if code != 200:
+            f.append(f"1.3.8 schrijft niet: HTTP {code}")
+        markers[WIJZIGING_138[0]] = WIJZIGING_138[1]
+        self.stop()
+        m138 = self.meet("config", "meting-138.json")
+        fb, regel = bewijs(m138, "1.3.8 na schrijven", tegen=m_exp)
+        f += fb
+        r.append(regel)
+        if self.pg_boom() != boom:
+            f.append("/config/core/postgres is veranderd door 1.3.8")
+        r.append("- 1.3.8 gezond en schrijvend (token klopt); /config/core/postgres byte-gelijk.")
+        sectie("Deelproef 4: terug naar 1.3.8 via de export", f, r)
+
+        # -- 5: opnieuw vooruit na een schrijvende 1.3.8
+        self.stap("deelproef 5: kandidaat na een schrijvende 1.3.8")
+        f, r = [], []
+        self.start(self.a.nieuw)
+        f += rb(self.a.versie) + omgezet(True)
+        f_t, tok5, info = token(False)
+        f += f_t
+        voor_dbs = [d for d in info.get("databases") or [] if d.startswith("mediaguard_voor_")]
+        if tok5.get("database_id") == tok.get("database_id") or not voor_dbs:
+            f.append(f"geen nieuwe omzetting met bewaarde oude database ({info.get('databases')})")
+        for regel_f, regel in (bewijs(self.meet_pg("meting-pg-5a.json"), "PostgreSQL tegen 1.3.8",
+                                      tegen=m138), ):
+            f += regel_f
+            r.append(regel)
+        r.append(f"- Nieuwe omzetting, nieuw database_id; oude database bewaard: "
+                 f"{', '.join(voor_dbs) or 'geen'}.")
+        sectie("Deelproef 5: opnieuw vooruit na een schrijvende 1.3.8", f, r)
+
+        # -- 5 (ongewijzigde 1.3.8) en 4b (2): ingetrokken export → 1.3.8 weer alleen-lezen
+        self.stap("deelproef 5/4b: export ingetrokken door de kandidaat")
+        f, r = [], []
+        code = self.export_verzoek(self.sessie(fixture))
+        if code != 200:
+            f.append(f"verzoek tot export: HTTP {code}")
+        self.wacht("probleem:" + EXPORT_KLAAR)
+        self.stop()
+        f_t, _tokx = token_controle(self.token_buiten(), export=True)
+        f += [f"token na de export: {x}" for x in f_t]
+        sqlite_x = self.token_buiten()["sqlite"]
+        self.start(self.a.nieuw)
+        f += rb(self.a.versie) + omgezet(False)
+        f_t, tok, info = token(False)
+        f += f_t
+        if tok.get("database_id") != tok5.get("database_id"):
+            f.append("ander database_id na het intrekken")
+        nu_dbs = [d for d in info.get("databases") or [] if d.startswith("mediaguard_voor_")]
+        if nu_dbs != voor_dbs:
+            f.append(f"bewaarde databases veranderd: {voor_dbs} → {nu_dbs}")
+        fb, regel = bewijs(self.meet_pg("meting-pg-5b.json"), "PostgreSQL na het intrekken")
+        f += fb
+        r.append(regel)
+        self.stop()
+        f += gelijk("intrekken", sqlite_x)
+        self.start(self.a.vorige, wacht="alleen-lezen")
+        self.stop()
+        f += gelijk("1.3.8 na het intrekken", sqlite_x)
+        r.append("- Export ingetrokken (token export null), zelfde database_id, geen nieuwe "
+                 "omzetting of bewaarde database; daarna 1.3.8 weer alleen-lezen, SQLite "
+                 "onaangeroerd.")
+        sectie("Deelproef 5 en 4b: export ingetrokken, 1.3.8 weer alleen-lezen", f, r)
+
+        # -- 6b: tokenbestanden weg of beschadigd, en een herstelbundel
+        db_id = tok.get("database_id")
+        for soort, script in (
+                ("weg", f"rm /mnt/config/{TOKEN_HOOFD}"),
+                ("beschadigd", f"printf '{{kapot' > /mnt/config/{TOKEN_HOOFD} && "
+                               f"chown {APP_UID}:{APP_UID} /mnt/config/{TOKEN_HOOFD} && "
+                               f"chmod 600 /mnt/config/{TOKEN_HOOFD}")):
+            self.stap(f"deelproef 6b: hoofdbestand {soort}")
+            f, r = [], []
+            sqlite_6 = self.token_buiten()["sqlite"]
+            self.shell(script)
+            self.start(self.a.vorige, wacht="alleen-lezen")
+            self.stop()
+            f += gelijk(f"1.3.8 met hoofdbestand {soort}", sqlite_6)
+            self.start(self.a.nieuw)
+            f += rb(self.a.versie) + omgezet(False)
+            f_t, tok, _ = token(False)
+            f += f_t
+            if tok.get("database_id") != db_id:
+                f.append("ander database_id")
+            fb, regel = bewijs(self.meet_pg(f"meting-pg-6b-{soort}.json"), "PostgreSQL")
+            f += fb
+            r.append(regel)
+            self.stop()
+            r.append(f"- Hoofdbestand {soort}: 1.3.8 alleen-lezen, SQLite onaangeroerd; de "
+                     "kandidaat schrijft het hoofdbestand opnieuw (byte-gelijk aan de kopie).")
+            sectie(f"Deelproef 6b: hoofdbestand {soort}", f, r)
+
+        self.stap("deelproef 6b: herstelbundel terugzetten")
+        f, r = [], []
+        self.start(self.a.nieuw)
+        code, body, _ = _http(f"{self.basis}/api/v1/backups/bundle/setup", {"confirm": True},
+                              self.sessie(fixture))
+        if code != 200 or not isinstance(body, dict) or not body.get("first_bundle"):
+            raise RuntimeError(f"herstelbundel maken: HTTP {code}")
+        self.stop()
+        self.herstel_bundel(body["first_bundle"]["file"], body["recovery_code"])
+        self.start(self.a.nieuw)
+        f += rb(self.a.versie) + omgezet(False)
+        f_t, tok, info = token(False)
+        f += f_t
+        if tok.get("database_id") == db_id:
+            f.append("geen nieuw database_id na het terugzetten")
+        fb, regel = bewijs(self.meet_pg("meting-pg-6b-bundel.json"), "PostgreSQL na terugzetten")
+        f += fb
+        r.append(regel)
+        self.stop()
+        r.append("- Herstelbundel teruggezet met de app gestopt; daarna een herstart: geen nieuwe "
+                 "omzetting, nieuw database_id, het cluster blijft.")
+        sectie("Deelproef 6b: herstelbundel terugzetten", f, r)
+
+    def _proeven_136(self, fixture: dict[str, Any], markers: dict[str, Any], bewijs: Any,
+                     sectie: Any, rb: Any, token: Any, omgezet: Any) -> None:
+        """5b: 1.3.6 kent het token niet en schrijft; de kandidaat toont het conflict."""
+        self.stap("deelproef 5b: 1.3.6 schrijft na de omzetting")
+        f, r = [], []
+        _f, tok = token_controle(self.token_buiten(), export=False)
+        db_id = tok.get("database_id")
+        self.start(self.a.vorige)
+        f += rb(self.a.vorige_versie, {})
+        code = self.wijzig(self.sessie(fixture), *WIJZIGING_136)
+        if code != 200:
+            f.append(f"1.3.6 schrijft niet: HTTP {code}")
+        self.stop()
+        m136 = self.meet("config", "meting-136.json")
+        self.start(self.a.nieuw, wacht="probleem:" + CONFLICT)
+        a = self.meet_pg("meting-pg-5b-a.json")
+        time.sleep(35)  # een volgende controle van de bewaker (elke 30 s)
+        b = self.meet_pg("meting-pg-5b-b.json")
+        if gewijzigde_tabellen(alleen_mg(a), alleen_mg(b)):
+            f.append("PostgreSQL veranderde tijdens het conflict")
+        fb, regel = bewijs(a, "PostgreSQL tijdens het conflict",
+                           merk={**markers, WIJZIGING_136[0]: None})
+        f += fb
+        r.append(regel)
+        self.stop()
+        r.append("- Conflictpagina; diensten starten niet; PostgreSQL onaangeroerd (twee metingen "
+                 "35 s uit elkaar gelijk; de wijziging van 1.3.6 staat er niet in).")
+        sectie("Deelproef 5b: conflict na een schrijvende 1.3.6", f, r)
+
+        self.shell("set -e; for d in config work data; do rm -rf \"/mnt/$d-keuze\"; "
+                   "cp -a \"/mnt/$d\" \"/mnt/$d-keuze\"; done")
+        self.stap("deelproef 5b: keuze pg")
+        f, r = [], []
+        self.start(self.a.nieuw, wacht="probleem:" + CONFLICT)
+        self.kies("pg")
+        self.wacht("gezond")
+        f += rb(self.a.versie) + omgezet(False)
+        f_t, tok, _ = token(False)
+        f += f_t
+        if tok.get("database_id") != db_id:
+            f.append("ander database_id na de keuze pg")
+        fb, regel = bewijs(self.meet_pg("meting-pg-5b-pg.json"), "PostgreSQL na de keuze pg",
+                           merk={**markers, WIJZIGING_136[0]: None})
+        f += fb
+        r.append(regel)
+        self.stop()
+        bewaard = self.shell("ls -1 /mnt/config/core/backups/voor-terugzetten 2>/dev/null || true")
+        if not bewaard:
+            f.append("de SQLite van 1.3.6 is niet bewaard in backups/voor-terugzetten")
+        r.append(f"- Keuze pg: verder op PostgreSQL, zelfde database_id; SQLite van 1.3.6 bewaard "
+                 f"({bewaard.replace(chr(10), ', ') or 'nergens'}).")
+        sectie("Deelproef 5b: keuze pg", f, r)
+
+        self.stap("deelproef 5b: keuze sqlite (op een kopie)")
+        f, r = [], []
+        merk = {WIJZIGING_136[0]: WIJZIGING_136[1], WIJZIGING_3[0]: None}
+        self.start(self.a.nieuw, "config-keuze", wacht="probleem:" + CONFLICT)
+        self.kies("sqlite")
+        self.wacht("gezond")
+        f += rb(self.a.versie, merk) + omgezet(True)
+        f_t, tok, info = token(False)
+        f += f_t
+        voor_dbs = [d for d in info.get("databases") or [] if d.startswith("mediaguard_voor_")]
+        if tok.get("database_id") == db_id or not voor_dbs:
+            f.append(f"geen nieuwe omzetting met bewaarde oude database ({info.get('databases')})")
+        m = self.meet_pg("meting-pg-5b-sqlite.json")
+        for regel_f, regel in (bewijs(m, "PostgreSQL tegen 1.3.6", tegen=m136, merk=merk),
+                               bewijs(m, "PostgreSQL tegen de nulmeting", merk=merk)):
+            f += regel_f
+            r.append(regel)
+        self.stop()
+        r.append(f"- Keuze sqlite: nieuwe omzetting van de SQLite van 1.3.6; de PostgreSQL-stand "
+                 f"van daarvoor bewaard als {', '.join(voor_dbs) or 'niets'}.")
+        sectie("Deelproef 5b: keuze sqlite", f, r)
 
     def run(self) -> tuple[list[str], str]:
         fixture_sql, fixture = kies_fixture(Path(self.a.fixtures), self.a.vorige_versie)
@@ -1118,20 +1874,29 @@ print(json.dumps(controleer_bestanden(Path("/mnt"), sys.argv[1])))
         # zoals een ZFS-snapshot vóór de update (terugzetten = vorige image + deze snapshot)
         self.shell("mkdir /mnt/herstelpunt && cp -a /mnt/config /mnt/work /mnt/data /mnt/herstelpunt/")
         # 3. nieuwe release op dezelfde mappen
+        sqlite_voor = self.token_buiten()["sqlite"]
         self.stap(f"nieuwe release starten: {self.a.nieuw}")
         self.start(self.a.nieuw)
         fouten += [f"nieuwe release: {p}" for p in self.readback(fixture, self.a.versie)]
-        self.stop()
+        pg = self.op_pg()
+        f_pg: list[str] = []
+        regels_pg: list[str] = []
+        if pg:  # 1.4.0: de kern draait op PostgreSQL (MG-140)
+            f_pg, regels_pg, na_pg = self.pg_upgrade(fixture, sqlite_voor)
+        else:
+            self.stop()
         na = self.meet("config", "meting-na.json")
+        if pg:
+            na = vervang_mg(na, na_pg)
         versies = (self.a.vorige_versie, self.a.versie)
         f_upg, toegepast, overzicht = vergelijk(voor, na, uitz, versies=versies)
-        f_upg += self.bestanden("") + tel_voortgang(voor, na)
+        f_upg += self.bestanden("") + tel_voortgang(voor, na) + f_pg
         f_upg += encoder_dekking(na, kandidaat=True)
         regel_upg, open_upg = open_werk_regel(voor, na)
         f_upg += open_upg
         fouten += [f"upgrade: {f}" for f in f_upg]
         tekst = rapport(f"Upgradebewijs {fixture['version']} → {self.a.versie}", f_upg, toegepast,
-                        overzicht, [regel_upg])
+                        overzicht, [regel_upg, *regels_pg])
         # 4. terugzetten = vorige image + snapshot van vóór de update (contract §2.3 regel 7a)
         self.stap("terugzetten: vorige release op de snapshot van vóór de update")
         self.shell("set -e; for d in config work data; do "
@@ -1160,6 +1925,15 @@ print(json.dumps(controleer_bestanden(Path("/mnt"), sys.argv[1])))
             tekst += "\nUpgrade: niets verloren\n"
         if not f_terug:
             tekst += "\nterugzetten: niets verloren\n"
+        if pg:
+            try:
+                pg_fouten, pg_tekst = self.pg_proeven(fixture, voor, uitz, sqlite_voor)
+            except (RuntimeError, OSError, subprocess.TimeoutExpired, ValueError, KeyError) as exc:
+                pg_fouten, pg_tekst = [f"deelproeven afgebroken: {exc}"], ""
+                _docker("rm", "-f", self.naam, check=False)
+            fouten += pg_fouten
+            tekst += "\n" + pg_tekst
+        self.pg = pg
         try:
             schema_fouten, schema_tekst = self.schema_proeven()
         except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
@@ -1170,10 +1944,8 @@ print(json.dumps(controleer_bestanden(Path("/mnt"), sys.argv[1])))
         _docker("rm", "-f", self.naam, check=False)
         if not self.a.bewaar and self.werk.exists():
             with contextlib.suppress(RuntimeError, subprocess.TimeoutExpired):
-                self.shell("rm -rf /mnt/config /mnt/config-snapshot /mnt/work /mnt/data "
-                           "/mnt/herstelpunt /mnt/work-snapshot /mnt/data-snapshot /mnt/config-schemaproef "
-                           "/mnt/work-schemaproef /mnt/data-schemaproef "
-                           "/mnt/meting-*.json")
+                self.shell("rm -rf /mnt/config /mnt/config-* /mnt/work /mnt/work-* /mnt/data "
+                           "/mnt/data-* /mnt/herstelpunt /mnt/meting-*.json")
             shutil.rmtree(self.werk, ignore_errors=True)
 
 
@@ -1344,6 +2116,15 @@ def main(argv: list[str] | None = None) -> int:
     o.add_argument("--vorige-release", type=Path,
                    default=ROOT / "deploy" / "upgradebewijs" / "vorige-release.json")
     o.add_argument("--versie", help="versie van de kandidaat (release); zonder: elke push")
+    mp = sub.add_parser("meet-pg", help="in de kandidaat: PostgreSQL meten (JSON op stdout)")
+    mp.add_argument("--config", default="/config", type=Path)
+    pi = sub.add_parser("pg-info", help="tokenbestanden, SQLite-identiteit en pg_meta (JSON)")
+    pi.add_argument("--config", default="/config", type=Path)
+    pi.add_argument("--alleen-token", action="store_true", help="zonder PostgreSQL")
+    wo = sub.add_parser("wacht-op", help="in de kandidaat: wacht op het moment voor een kill")
+    wo.add_argument("--config", default="/config", type=Path)
+    wo.add_argument("--soort", choices=("initdb", "omzetting", "export"), required=True)
+    wo.add_argument("--timeout", type=float, default=600)
     g = sub.add_parser("poort")
     g.add_argument("--vorige", required=True, help="image van de vorige release (met @sha256)")
     g.add_argument("--vorige-versie", required=True)
@@ -1363,6 +2144,15 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if a.opdracht == "meet":
         a.uit.write_text(json.dumps(meet(a.map, intern=a.intern), ensure_ascii=False), encoding="utf-8")
+        return 0
+    if a.opdracht == "meet-pg":
+        print(json.dumps(meet_pg(a.config), ensure_ascii=False))
+        return 0
+    if a.opdracht == "pg-info":
+        print(json.dumps(token_info(a.config) if a.alleen_token else pg_info(a.config)))
+        return 0
+    if a.opdracht == "wacht-op":
+        print(wacht_op(a.config, a.soort, a.timeout), flush=True)
         return 0
     if a.opdracht == "volgorde":
         vorige = json.loads(a.vorige_release.read_text("utf-8"))

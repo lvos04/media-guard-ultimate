@@ -9,6 +9,29 @@ FROM scratch AS encoder
 FROM scratch AS release
 FROM ${VORIGE}
 USER root
+# MG-140 S8: de kern van deze commit draait op PostgreSQL. Dezelfde PostgreSQL 18 als deploy/aio/Dockerfile
+# (zelfde vastgezette versie, geen standaardcluster) en de psycopg-pakketten van pyproject.toml (vast, met hash;
+# puur Python, libpq5 komt uit het archief). Zonder PostgreSQL zou de kandidaat op SQLite blijven en niets bewijzen.
+ARG POSTGRESQL_VERSION=18.6-0ubuntu0.26.04.1
+RUN set -eu; \
+    mkdir -p /etc/postgresql-common; \
+    echo 'create_main_cluster = false' > /etc/postgresql-common/createcluster.conf; \
+    apt-get update; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      "postgresql-18=${POSTGRESQL_VERSION}" "postgresql-client-18=${POSTGRESQL_VERSION}" \
+      "libpq5=${POSTGRESQL_VERSION}"; \
+    test -x /usr/lib/postgresql/18/bin/postgres && test -x /usr/lib/postgresql/18/bin/initdb; \
+    test ! -e /var/lib/postgresql/18/main; \
+    rm -rf /var/lib/apt/lists/*; \
+    printf '%s\n' \
+      'psycopg==3.3.9 --hash=sha256:d2d7d04a1ce6dab4f5b27316bea3b52585cafa2f2d631e5b09dd69823f5c26f6' \
+      'psycopg-pool==3.3.3 --hash=sha256:9b9cd6a4fcec47a410f7e82d408540e7f77b478509e91b44c1a5457a13e5ff37' \
+      > /tmp/pg-eisen.txt; \
+    /opt/venv/bin/python -m ensurepip >/dev/null; \
+    /opt/venv/bin/python -m pip install -q --no-cache-dir --no-deps --require-hashes -r /tmp/pg-eisen.txt; \
+    /opt/venv/bin/python -m pip uninstall -y -q pip; \
+    rm -f /tmp/pg-eisen.txt; \
+    /opt/venv/bin/python -c "import psycopg, psycopg_pool; psycopg.pq.version()"
 # Het alles-in-één-image heeft geen pip meer: het pakket mediaguard (puur Python, zelfde afhankelijkheden) wordt
 # vervangen door de bron van deze commit; daarna moet het importeren.
 RUN --mount=type=bind,from=core,target=/src \

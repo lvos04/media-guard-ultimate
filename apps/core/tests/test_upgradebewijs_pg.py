@@ -1,0 +1,248 @@
+"""MG-140 S8 (ONTWERP-PG §5.3): het upgradebewijs in de nieuwe vorm, zonder Docker.
+
+Een kandidaat op PostgreSQL meet MediaGuard in PostgreSQL (``meet-pg``) en de forks in SQLite;
+het tokencontract (§3.5) wordt bij elke stap gecontroleerd; ``release.yml`` draait de poort voor
+1.2.2, 1.3.6 en 1.3.8. De deelproeven zelf draaien op echte images (lokaal via stackslot en in
+de job ``upgradebewijs``)."""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import re
+import sqlite3
+import sys
+from contextlib import closing
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_upgradebewijs import FIXTURES, ROOT, UITZ, _NepPoort, ub  # noqa: E402
+
+DB_ID = "0b6f3a7e-2c1d-4e5f-8a9b-1c2d3e4f5a6b"
+
+
+def _info(tmp_path: Path, **token: Any) -> dict[str, Any]:
+    config = tmp_path / "config"
+    (config / "core" / "postgres").mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(config / "core" / "mediaguard.db")) as conn:
+        conn.execute("CREATE TABLE t(x)")
+    ident = {k: (v[:4] if v else None) for k, v in ub.sqlite_ident(config).items()}
+    inhoud = {"formaat": 1, "database_id": DB_ID, "omgezet_op": "2026-12-04T10:00:00+00:00",
+              "omgezet_door": "1.4.0", "sqlite": ident, "export": None, **token}
+    tekst = json.dumps(inhoud, indent=2) + "\n"
+    for rel in (ub.TOKEN_HOOFD, ub.TOKEN_KOPIE):
+        (config / rel).write_text(tekst)
+        os.chmod(config / rel, 0o600)
+    info = ub.token_info(config)
+    for naam in ("hoofd", "kopie"):  # de proef draait niet als 568
+        info[naam]["uid"] = ub.APP_UID
+    return info
+
+
+def test_token_volgens_het_contract_is_groen(tmp_path: Path) -> None:
+    fouten, token = ub.token_controle(_info(tmp_path), export=False)
+    assert fouten == []
+    assert token["database_id"] == DB_ID
+
+
+def test_token_fouten_worden_gezien(tmp_path: Path) -> None:
+    info = _info(tmp_path)
+    kapot = copy.deepcopy(info)
+    kapot["kopie"]["tekst"] += " "
+    assert any("byte-gelijk" in f for f in ub.token_controle(kapot)[0])
+    kapot = copy.deepcopy(info)
+    kapot["hoofd"]["mode"] = 0o644
+    assert any("0600" in f for f in ub.token_controle(kapot)[0])
+    kapot = copy.deepcopy(info)
+    kapot["sqlite"]["core"][3] += 1  # de SQLite is na het token veranderd
+    assert any("actuele identiteit" in f for f in ub.token_controle(kapot)[0])
+    kapot = copy.deepcopy(info)
+    kapot["hoofd"] = None
+    assert "ontbreekt" in ub.token_controle(kapot)[0][0]
+    kapot = copy.deepcopy(info)
+    kapot["hoofd"]["tekst"] = kapot["kopie"]["tekst"] = "{kapot"
+    assert any("geen JSON" in f for f in ub.token_controle(kapot)[0])
+    assert any("geen export" in f for f in ub.token_controle(info, export=True)[0])
+
+
+def test_token_met_export(tmp_path: Path) -> None:
+    info = _info(tmp_path, export={"export_id": "e1", "geexporteerd_op": "x", "door": "1.4.0"})
+    assert ub.token_controle(info, export=True)[0] == []
+    assert any("niet ingetrokken" in f for f in ub.token_controle(info, export=False)[0])
+    info = _info(tmp_path / "b", export={"geen": "id"})
+    assert any("export_id" in f for f in ub.token_controle(info)[0])
+
+
+def test_sqlite_identiteit_ziet_inhoud_en_inode(tmp_path: Path) -> None:
+    config = tmp_path / "config"
+    (config / "core").mkdir(parents=True)
+    db = config / "core" / "mediaguard.db"
+    db.write_bytes(b"a")
+    eerst = ub.sqlite_ident(config)
+    assert eerst["encode"] is None and len(eerst["core"]) == 5
+    nieuw = config / "core" / "kopie"
+    nieuw.write_bytes(b"a")
+    os.replace(nieuw, db)  # zelfde inhoud, andere inode: telt als veranderd
+    assert ub.sqlite_ident(config) != eerst
+
+
+def test_meting_na_de_upgrade_neemt_mediaguard_uit_postgresql() -> None:
+    sqlite = {"databases": {"core/mediaguard.db": "oud", "encode/app.db": "oud",
+                            "sonarr-series/sonarr.db": "fork"}}
+    pg = {"databases": {"core/mediaguard.db": "pg", "encode/app.db": "pg"}}
+    assert ub.vervang_mg(sqlite, pg) == {"databases": {
+        "core/mediaguard.db": "pg", "encode/app.db": "pg", "sonarr-series/sonarr.db": "fork"}}
+    with pytest.raises(RuntimeError, match="onvolledig"):
+        ub.vervang_mg(sqlite, {"databases": {"core/mediaguard.db": "pg"}})
+    assert ub.alleen_mg(sqlite) == {"databases": {"core/mediaguard.db": "oud",
+                                                  "encode/app.db": "oud"}}
+
+
+def test_cluster_en_exportwerkmap_zijn_geen_live_database(tmp_path: Path) -> None:
+    for rel in ("core/mediaguard.db", "core/postgres/export/x/core/mediaguard.db",
+                "core/postgres/18/data/x.db"):
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_bytes(b"")
+    assert [p.relative_to(tmp_path).as_posix() for p in ub.live_databases(tmp_path)] == [
+        "core/mediaguard.db"]
+
+
+def _meting_met_instellingen(waarden: dict[str, Any]) -> dict[str, Any]:
+    rijen = {json.dumps(["global", "", k]): ["global", "", k, json.dumps(v), "t", "proef"]
+             for k, v in waarden.items()}
+    return {"databases": {"core/mediaguard.db": {"integriteit": "ok", "tabellen": {
+        "settings_values": {"kolommen": ["scope_type", "scope_id", "key", "value_json",
+                                         "updated_at", "updated_by"],
+                            "sleutel": ["scope_type", "scope_id", "key"], "rijen": len(rijen),
+                            "per_sleutel": rijen, "zonder_sleutel": []}}}}}
+
+
+def test_instelling_leest_de_wijzigingen_van_de_deelproeven() -> None:
+    m = _meting_met_instellingen({ub.WIJZIGING_3[0]: ub.WIJZIGING_3[1]})
+    assert ub.instelling(m, ub.WIJZIGING_3[0]) == ub.WIJZIGING_3[1]
+    assert ub.instelling(m, ub.WIJZIGING_3B[0]) is None
+    # nieuwe sleutels: de fixture zet ze niet, dus geen bestaande rij verandert
+    fixture = json.loads((FIXTURES / "core-1.3.8.json").read_text("utf-8"))
+    for sleutel, _waarde in (ub.WIJZIGING_3, ub.WIJZIGING_3B, ub.WIJZIGING_138, ub.WIJZIGING_136):
+        assert sleutel not in fixture.get("settings", {})
+        # buiten de trigger van migratie 120: anders verandert offsite_target_generation mee
+        assert not sleutel.startswith("backup.offsite.") or sleutel in {
+            "backup.offsite.keep", "backup.offsite.email_channel"}
+
+
+def test_latere_deelproeven_negeren_alleen_de_versiestap() -> None:
+    def staat(versie: str, ander: str) -> dict[str, Any]:
+        rijen = {json.dumps([k]): [k, v, "t"] for k, v in (
+            ("app.version", json.dumps({"version": versie})),
+            ("app.version_history", json.dumps([versie])), ("ander", ander))}
+        return {"databases": {"core/mediaguard.db": {"integriteit": "ok", "tabellen": {
+            "system_state": {"kolommen": ["key", "value_json", "updated_at"], "sleutel": ["key"],
+                             "rijen": 3, "per_sleutel": rijen, "zonder_sleutel": []}}}}}
+
+    uitz = ub.later_uitz(UITZ)
+    assert ub.vergelijk(staat("1.3.8", "a"), staat("1.3.6", "a"), uitz)[0] == []
+    assert ub.vergelijk(staat("1.3.8", "a"), staat("1.3.6", "b"), uitz)[0]
+    assert ub.vergelijk(staat("1.3.8", "a"), staat("1.3.6", "a"), UITZ)[0]
+    assert json.loads((FIXTURES / "upgradebewijs-uitzonderingen.json").read_text()) == UITZ
+
+
+class _PgNepPoort(_NepPoort):
+    """Een kandidaat op PostgreSQL zonder Docker: de PostgreSQL-meting is de SQLite-meting van
+    de werkmap met ``pg_wijzig`` erop toegepast (bv. een verloren rij in PostgreSQL)."""
+
+    def __init__(self, args: Any, pg_wijzig: Any = None) -> None:
+        super().__init__(args)
+        self.pg_wijzig = pg_wijzig
+        self.aanroepen: list[str] = []
+
+    def op_pg(self) -> bool:
+        return True
+
+    def pg_upgrade(self, fixture: dict[str, Any], sqlite_voor: dict[str, Any]) -> Any:
+        self.aanroepen.append("pg_upgrade")
+        assert sqlite_voor["core"]  # gemeten vóór de kandidaat
+        m = ub.alleen_mg(self.meet("config", "meting-pg.json"))
+        if self.pg_wijzig:
+            self.pg_wijzig(m)
+        return [], ["PostgreSQL: proefregel"], m
+
+    def pg_proeven(self, fixture: dict[str, Any], voor: dict[str, Any], uitz: dict[str, Any],
+                   sqlite_voor: dict[str, Any]) -> tuple[list[str], str]:
+        self.aanroepen.append("pg_proeven")
+        return [], "## Deelproef 3: wijziging na de upgrade\n"
+
+
+def _pg_poort(tmp_path: Path, pg_wijzig: Any = None) -> tuple[list[str], str, _PgNepPoort]:
+    import argparse
+
+    args = argparse.Namespace(
+        vorige="ghcr.io/x/y:1-aio@sha256:" + "a" * 64, vorige_versie="1.3.8",
+        nieuw="kandidaat", versie="9.9.9", fixtures=str(FIXTURES),
+        uitzonderingen=str(FIXTURES / "upgradebewijs-uitzonderingen.json"),
+        werkmap=str(tmp_path / "werk"), poort=1, timeout=1, stop_timeout=1, rapport=None,
+        bewaar=False)
+    poort = _PgNepPoort(args, pg_wijzig)
+    fouten, tekst = poort.run()
+    return fouten, tekst, poort
+
+
+def test_poort_op_postgresql_vergelijkt_de_postgresql_meting(tmp_path: Path) -> None:
+    fouten, tekst, poort = _pg_poort(tmp_path)
+    assert fouten == [], fouten
+    assert poort.aanroepen == ["pg_upgrade", "pg_proeven"]
+    assert "PostgreSQL: proefregel" in tekst and "## Deelproef 3" in tekst
+    assert tekst.splitlines().count("Upgrade: niets verloren") == 1
+
+
+def test_poort_op_postgresql_ziet_verlies_in_postgresql(tmp_path: Path) -> None:
+    def verlies(m: dict[str, Any]) -> None:
+        t = m["databases"]["core/mediaguard.db"]["tabellen"]["mediaserver_pending"]
+        sleutel = next(iter(t["per_sleutel"]))
+        del t["per_sleutel"][sleutel]
+        t["rijen"] -= 1
+
+    fouten, tekst, _ = _pg_poort(tmp_path, verlies)
+    assert any("mediaserver_pending" in f and "verloren" in f for f in fouten), fouten
+    assert "Upgrade: niets verloren" not in tekst
+
+
+def test_vorige_release_noemt_de_drie_poorten_met_digest_en_fixture() -> None:
+    vorige = json.loads((ROOT / "deploy/upgradebewijs/vorige-release.json").read_text("utf-8"))
+    poorten = {p["versie"]: p for p in vorige["poorten"]}
+    assert list(poorten) == ["1.2.2", "1.3.6", "1.3.8"]
+    for versie, p in poorten.items():
+        assert p["image"] == f"ghcr.io/lvos04/mediaguard-core:{versie}-aio"
+        assert re.fullmatch(r"sha256:[0-9a-f]{64}", p["digest"])
+        ub.kies_fixture(FIXTURES, versie)
+    assert (poorten["1.3.8"]["image"], poorten["1.3.8"]["digest"]) == (vorige["image"],
+                                                                       vorige["digest"])
+
+
+@pytest.mark.parametrize("map_", [".github", ".forgejo"])
+def test_release_draait_de_drie_poorten_voor_publicatie(map_: str) -> None:
+    jobs = yaml.safe_load((ROOT / map_ / "workflows" / "release.yml").read_text("utf-8"))["jobs"]
+    job = jobs["upgradebewijs"]
+    assert job["strategy"]["matrix"]["vorige"] == ["1.2.2", "1.3.6", "1.3.8"]
+    assert job["strategy"]["fail-fast"] is False
+    stappen = json.dumps(job["steps"])
+    assert ".poorten" in stappen or "['poorten']" in stappen
+    assert "matrix.vorige" in stappen
+    assert "upgradebewijs.py volgorde" in stappen
+    assert "upgradebewijs" in jobs["publish"]["needs"]
+
+
+def test_kandidaat_draait_op_dezelfde_postgresql_als_de_aio() -> None:
+    kandidaat = (ROOT / "deploy/upgradebewijs/Dockerfile.kandidaat").read_text("utf-8")
+    aio = (ROOT / "deploy/aio/Dockerfile").read_text("utf-8")
+    versie = re.search(r"^ARG POSTGRESQL_VERSION=(\S+)$", aio, re.M)
+    assert versie and f"ARG POSTGRESQL_VERSION={versie[1]}" in kandidaat
+    assert "create_main_cluster = false" in kandidaat
+    for pakket in ("psycopg", "psycopg-pool"):
+        pin = re.search(rf"'{pakket}==(\d+)\.\S+ --hash=sha256:[0-9a-f]{{64}}'", kandidaat)
+        assert pin and pin[1] == "3", pakket  # binnen pyproject: >=3.2,<4
+    assert "--require-hashes" in kandidaat
