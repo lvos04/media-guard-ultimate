@@ -5,26 +5,48 @@ STAPPEN_P6.md, onderdeel N-P6-05.
 
 ## Vooraf
 
+- Een TrueNAS-installatie gebruikt **altijd** deze standaard **Custom App** (het alles-in-één-image
+  met webinterface, core, recovery, PostgreSQL 18, AV1-encoder en de vier forks samen). De
+  losse `compose.yaml` is uitsluitend bedoeld voor ontwikkeling en CI.
 - Bevestig de TrueNAS- en ix-app-versie (D01). Het hieronder beschreven formulier hoort
   bij ix-app 1.4.8, waarvan de [app-metadata een minimum van TrueNAS SCALE 24.10.2.2 opgeeft](https://github.com/truenas/apps/blob/f142a16a1e15da5f8517658f5a9ad34400972fc4/ix-dev/stable/ix-app/app.yaml).
-- Bevestig de drie mounts en de datasets die er werkelijk onder liggen (D02), plus
-  de vrije hostpoorten (D03). Gebruik voor nieuwe
-  configuratie- en werkdatasets **Datasets → Add Dataset** met de preset **Apps**.
-  Geef gebruiker **apps (568)** via **Edit Permissions** de ACL-rechten **Modify**.
-  Pas rechten alleen recursief toe op nieuwe, lege datasets. Behoud op bestaande media
-  de bestaande groepstoegang of geef toegang op de benodigde submappen. Koppel de
-  bestaande mediadataset aan `/data` en behoud de mappen, namen, shares en mounts van
-  de mediaserver. Stel in MediaGuard en de forks de bijbehorende paden onder `/data`
-  in. Controleer vóór en na de koppeling dat Emby een bestaande titel via hetzelfde
-  pad afspeelt. Hardlinks vereisen media en downloads op hetzelfde bestandssysteem.
-  Laat de bestaande indeling intact als dat anders is en controleer de padkoppelingen
-  voordat je overgaat. Houd cache en staging op dezelfde werkdataset.
+- Bevestig de drie mounts (`/config`, `/work`, `/data`) en de datasets die er werkelijk onder liggen (D02), plus
+  de vrije hostpoorten (D03):
+  - **Rechten (preset *Apps* + *Strip ACL*):** gebruik voor nieuwe configuratie- en werkdatasets
+    **Datasets → Add Dataset** met de preset **Apps**. Open daarna **Edit Permissions**, kies
+    **Strip ACL** (recursief) en zet eigenaar én groep op **apps (568)**. PostgreSQL 18 eist
+    privé-rechten (`0700`) op `/config/core/postgres/18/data` en `0600` op de wachtwoordbestanden
+    onder `/config/secrets/`. Met een geërfde ACL weigert `chmod` en wacht de bewaker
+    (`RightsWait`) op de probleempagina met een Strip ACL-instructie.
+  - **Vrije ruimte op `/config` én `/work`:** reken op appdata (`/config`) op ruimte voor het
+    PostgreSQL 18-cluster, de onaangeroerde SQLite-bron (`core/mediaguard.db` en `encode/app.db`),
+    de ruwe bronset vóór omzetting (`core/backups/voor-omzetting/`) en de PG-dumps
+    (`core/backups/*.dump`, pre-update-dumps en herstelbundels). Bij een eenmalige omzetting vanaf
+    1.3.x eist de bewaker op `/config` minimaal `3 × (bron + WAL) + 512 MB + 1 GB` vrij (plus
+    `1 × (bron + WAL)` zolang nog geen bronset gemaakt is; bij ~630 MB database dus minstens ~4 GB
+    vrij). Op `/work` eist de omzetting minimaal `1,2 × (bron + WAL)` voor de tijdelijke
+    werkkopie (`/work/mediaguard-omzetting/`) en gebruikt de hersteltest van back-ups een
+    wegwerpcluster onder `/work/mediaguard-hersteltest/` (minimaal `1,3 × database_size + 256 MB`
+    vrij), naast de encoder-pauzebodem (standaard 150 GB) en de grootste te hercoderen bron.
+  - **Geheugenbudget:** PostgreSQL 18 draait in de AIO met krappe geheugeninstellingen
+    (`shared_buffers = 64MB`, `effective_cache_size = 256MB`, `work_mem = 4MB`,
+    `max_connections = 30`, `jit = off`; ~32 MB leeg, ~38 MB gedeeld onder belasting, doel
+    `< ~150 MB` RSS), zodat de hele app binnen de 4 GB-omgeving naast Emby en GPU-encodes blijft
+    passen. Houd bij resourcelimieten rekening met deze ~40–150 MB extra t.o.v. 1.3.x.
+  - **Bestaande media:** pas rechten nooit blind recursief toe op bestaande media; behoud de
+    bestaande groepstoegang of geef `apps` toegang op `media/` en `downloads/`. Koppel de
+    bestaande mediadataset aan `/data` en behoud de mappen, namen, shares en mounts van
+    de mediaserver. Stel in MediaGuard en de forks de bijbehorende paden onder `/data`
+    in. Controleer vóór en na de koppeling dat Emby een bestaande titel via hetzelfde
+    pad afspeelt. Hardlinks vereisen media en downloads op hetzelfde bestandssysteem.
+    Laat de bestaande indeling intact als dat anders is en controleer de padkoppelingen
+    voordat je overgaat. Houd cache en staging op dezelfde werkdataset.
 - Voor een draaiende installatie volg je eerst [Een bestaande MediaGuard bijwerken](BIJWERKEN.md).
-  Dat draaiboek bevat de inventaris, nulmeting, beslissing per installatiewijze en terugweg.
-- Gebruik de gepubliceerde AIO van MediaGuard 1.3.8. Vergelijk de digest uit het formulier
-  hieronder met `digests.json` en lees `upgradebewijs.md` voor de overgang van 1.2.2 naar
-  1.3.8. Laat RPO en RTO (D16) open tot de beheerder de hersteldoelen heeft vastgesteld.
-  [Release v1.3.8](https://github.com/lvos04/media-guard-ultimate/releases/tag/v1.3.8) · [Installatiemanifest](../manifest/mediaguard.manifest.yaml)
+  Dat draaiboek bevat de inventaris, nulmeting, de eenmalige omzetting naar PostgreSQL 18 en de terugweg.
+- Gebruik de gepubliceerde AIO van MediaGuard 1.4.0 (`1.4.0-aio` met de digest uit `digests.json`
+  van release `v1.4.0`) en lees `upgradebewijs.md` voor de overgang vanaf 1.2.2, 1.3.6 en 1.3.8.
+  Laat RPO en RTO (D16) open tot de beheerder de hersteldoelen heeft vastgesteld.
+  [Releases](https://github.com/lvos04/media-guard-ultimate/releases) · [Installatiemanifest](../manifest/mediaguard.manifest.yaml)
 
 ## Formulier
 
@@ -43,25 +65,26 @@ De oude app blijft als terugval gestopt zodra de vervangende app de datasets geb
 | Application Name | | `mediaguard` bij een eerste installatie. |
 | General | Notes | Optioneel. Leg hier geen aanmeldgegevens vast. |
 | Image Configuration | Repository | `ghcr.io/lvos04/mediaguard-core` |
-| | Tag | `1.3.8-aio@sha256:87f2e05bad1c7eb78a0eda6dad04ed6e90625cc612afa61f2a79a41257296e25`. Weigert het formulier het digestdeel, vul dan `1.3.8-aio` in. Controleer in beide gevallen de opgehaalde digest bij **Na het opslaan**. |
+| | Tag | `1.4.0-aio@sha256:<digest uit digests.json van v1.4.0>`. Weigert het formulier het digestdeel, vul dan `1.4.0-aio` in. Controleer in beide gevallen de opgehaalde digest bij **Na het opslaan**. |
 | | Pull Policy | *Pull the image if it is not already present on host*. |
 | Container Configuration | Hostname / Entrypoint / Command | Leeg bij een eerste installatie. |
 | | Timezone | De bevestigde tijdzone. |
 | | Environment Variables | Leeg bij een eerste installatie, tenzij je bij automatische Seerr-inrichting over bridge `MG_HOST` nodig hebt. Vul dan het bevestigde adres in waarop Seerr de fork-API's bereikt. Voer koppelingen en inloggegevens later in MediaGuard zelf in. |
 | | Restart Policy | *Unless Stopped*. |
+| | Stop Grace Period | **60** seconden (zodat de bewaker eerst de diensten stopt en PostgreSQL daarna via `SIGINT` netjes kan checkpointen en afsluiten vóór een harde kill; pas bij een afwijkende waarde eventueel ook `MG_STOP_TIMEOUT` aan). |
 | | Disable Builtin Healthcheck / TTY / Stdin | Uit. |
 | | Devices | Leeg. Gebruik de GPU-keuze onder **Resources Configuration**. |
 | Security Context Configuration | Privileged | Uit. |
 | | Capabilities | Voeg niets toe. |
-| | Custom User | Uit. De appdiensten gebruiken 568:568. In 1.3.8 geeft de bewaker na de opslagvoorbereiding ook zijn rootrechten op en draait web met een aparte UID met beperkte rechten. |
+| | Custom User | Uit. De appdiensten (inclusief PostgreSQL 18) gebruiken 568:568. De bewaker geeft na de opslagvoorbereiding zijn rootrechten op en draait web met een aparte UID (65534) met beperkte rechten. |
 | Network Configuration | Host Network | Uit bij een eerste installatie. |
 | | Ports → Add | TCP, containerpoort → hostpoort: `30080 → 30080` (web en API), `38989 → 38989` (Sonarr Series), `38990 → 38990` (Sonarr Anime), `37878 → 37878` (Radarr Films), `37879 → 37879` (Radarr Animefilms). Bevestig dat de poorten vrij zijn vóór het opslaan. |
 | Portal Configuration | Add | Naam **MediaGuard**, HTTP, hostpoort van web en pad `/`. Gebruik de host van de app. |
-| Storage Configuration | Add → Type | Maak drie **Host Path**-koppelingen. Laat **Read Only** uit. Regel de dataset-ACL vooraf via **Datasets**. |
-| | Mount Path / Host Path | `/config` → kies de appdata-dataset, bijvoorbeeld `/mnt/<POOL>/apps/mediaguard`. |
-| | Mount Path / Host Path | `/work` → kies de werkdataset, bijvoorbeeld `/mnt/<POOL>/mediaguard-work`. |
+| Storage Configuration | Add → Type | Maak drie **Host Path**-koppelingen. Laat **Read Only** uit. Regel de dataset-ACL vooraf via **Datasets** (*Apps*-preset + **Strip ACL**, eigenaar `apps:apps` / `568`). |
+| | Mount Path / Host Path | `/config` → kies de appdata-dataset, bijvoorbeeld `/mnt/<POOL>/apps/mediaguard` (bevat vanaf 1.4.0 ook het PostgreSQL-cluster, SQLite-bron en dumps; zorg voor voldoende vrije ruimte). |
+| | Mount Path / Host Path | `/work` → kies de werkdataset, bijvoorbeeld `/mnt/<POOL>/mediaguard-work` (nodig voor encoderstaging, de eenmalige omzettingskopie én het wegwerpcluster van back-uphersteltests). |
 | | Mount Path / Host Path | `/data` → kies de bestaande dataset met media en downloads, bijvoorbeeld `/mnt/<POOL>/data`. Behoud alle bestaande mediapaden aan de hostkant. |
-| Resources Configuration | Enable Resource Limits | Uit bij een eerste installatie. Behoud eerder vastgelegde limieten bij een upgrade. |
+| Resources Configuration | Enable Resource Limits | Uit bij een eerste installatie (of houd bij handmatige limieten rekening met PostgreSQL 18 binnen het 4 GB-budget naast GPU-taken). Behoud eerder vastgelegde limieten bij een upgrade als die ruim genoeg zijn. |
 | | GPU Configuration | Standaard uit. Gebruik Intel-render uitsluitend na bevestiging van D08. Met **Passthrough available (non-NVIDIA) GPUs** geeft het beschreven formulier alle beschikbare niet-NVIDIA-GPU's door. MediaGuard neemt de rendergroepen over bij de standaardstart. Controleer de toegang via *Ruimte → Hardware*. |
 
 Gebruik een vertrouwd lokaal netwerk. Is aanmelding bij het register vereist, stel die
@@ -97,13 +120,16 @@ dezelfde containerpoort voor web en de aangepaste portal.
    repository en tag `repo_digests` uit de alleen-lezen methode `app.image.query`
    met de [TrueNAS WebSocket Client](https://github.com/truenas/api_client), passend
    bij de TrueNAS-versie. Stop bij een afwijking of ontbrekende teruglezing.
-2. Controleer de ingebouwde healthcheck en het opstartlog. In 1.3.8
-   verlaagt de healthcheck eerst haar rechten naar 568:568, zet zij
+2. Controleer de ingebouwde healthcheck en het opstartlog. De healthcheck
+   verlaagt eerst haar rechten naar 568:568, zet zij
    `no_new_privs` en controleert zij het verse bewakerstatusbestand én de interne
    readiness van de kern. Er is bij een rootstart een kort venster vóór de rechtenwissel.
+   Blijft poort 30080 een probleempagina tonen over rechten op `/config/core/postgres`,
+   controleer dan of **Strip ACL** met eigenaar `apps (568)` is uitgevoerd; de bewaker herhaalt
+   de controle elke 30 seconden vanzelf.
    De externe monitor gebruikt op de webpoort
    `GET /readyz`, verwacht HTTP 200 en hanteert 10 seconden time-out en 30 seconden
-   interval. Controleer na terugval naar `1.2.2-aio` de appstatus, de portal en
+   interval. Controleer na terugval naar `1.3.8-aio` (met export) of `1.2.2-aio` (snapshotklonen) de appstatus, de portal en
    **Instellingen › Systeem & back-ups → Componenten**.
 3. Maak bij een eerste installatie direct in MediaGuard de beheerder aan. Controleer
    dat het installatiescherm sluit en dat opnieuw inloggen werkt. Configureer de
@@ -142,4 +168,4 @@ Volg voor een bestaande installatie de [nulmeting en herstelset](BIJWERKEN.md#2-
 
 ## Terugzetten na een mislukte upgrade
 
-Bewaar het nieuwere werk en selecteer de vorige repository én tag. Gebruik na een migratie de bijpassende snapshotklonen voor de oude app en houd Emby op de actuele bibliotheek. [Terugweg met controle van voortgang en originelen](BIJWERKEN.md#5-terug-via-de-vorige-image-en-snapshotklonen)
+Bewaar het nieuwere werk en selecteer de vorige repository én tag. **Vanuit een draaiende 1.4.0 naar 1.3.8 gebruik je eerst route (b) via de export** ([Terug naar 1.3.x voorbereiden](BIJWERKEN.md#3-kies-het-pad-voor-de-gevonden-installatie)), zodat de in 1.4.0 opgebouwde voortgang behouden blijft; snapshotklonen (route a) zijn alleen bedoeld voor terug naar 1.2.2 of 1.3.0–1.3.7, of wanneer PostgreSQL niet bruikbaar is. Gebruik na een migratie de bijpassende snapshotklonen voor de oude app en houd Emby op de actuele bibliotheek. [Terugweg met controle van voortgang en originelen](BIJWERKEN.md#5-terug-via-de-vorige-image-en-snapshotklonen)

@@ -1,9 +1,16 @@
-# MediaGuard Ultimate — losse containers voor ontwikkeling, CI en integratietests.
-# Gebruik voor productie het standaard TrueNAS Custom App-formulier (CUSTOM_APP.md).
+# MediaGuard Ultimate — losse referentie-/ontwikkelroute (ontwikkeling, CI en integratietests).
+# Op TrueNAS is de alles-in-één Custom App (CUSTOM_APP.md) altijd leidend; gebruik deze
+# losse compose-route daar niet als productie-installatie.
+# WAARSCHUWING: deze route voert GEEN automatische SQLite->PostgreSQL-omzetting en GEEN tokenpoort
+# uit (alleen de AIO doet dat). Uitsluitend voor LEGE test-/ontwikkelappdata: bestaande
+# core/mediaguard.db of encode/app.db blijven onzichtbaar. mg_pgdata is een apart Docker-volume
+# buiten MG_APPDATA (niet in een appdata-back-up) en compose gebruikt één dev-rol i.p.v. de drie
+# gescheiden AIO-rollen.
 # Gebruik hier drie lokale testmappen via MG_APPDATA, MG_WORK en MG_DATA_ROOT.
 #
-# Containers (B1, K1, DEEL R):
+# Containers (B1, K1, DEEL R, MG-140):
 #   mediaguard-init       eenmalig per start: mappen, rechten en ALLE sleutels, stopt daarna
+#   postgres              PostgreSQL 18 voor core, recovery en encode (via MG_PG_DSN)
 #   mediaguard-web        Nederlandstalige UI (enige UI-poort, 30080), proxyt /api/v1 naar core
 #   mediaguard-core       API, orkestratie, hooks-server voor de forks, policy, backfill
 #   mediaguard-recovery   ENIGE MediaGuard-container die bibliotheekbestanden vervangt (G2)
@@ -59,6 +66,7 @@ x-core-env: &core-env
   MG_DATA_DIR: /config
   MG_SCHEMA_ENCODER_DIR: /encode
   MG_SECRETS_DIR: /run/mediaguard
+  MG_PG_DSN: ${MG_PG_DSN:-postgresql://${MG_PG_USER:-mediaguard}:${MG_PG_PASSWORD:-mediaguard-dev-geen-productie}@postgres:5432/${MG_PG_DB:-mediaguard}}
   # de hele data-dataset: bestaande mapindelingen werken zonder iets te verplaatsen
   MG_LIBRARY_ROOTS: /data
   MG_STAGING_DIR: /work/staging
@@ -97,6 +105,84 @@ services:
       - {type: volume, source: mg_data, target: /bootstrap/data, volume: {nocopy: true}}
       - &av1-schema {type: bind, source: ../../services/encoder/app/migrations, target: /opt/mediaguard-encode/app/migrations, read_only: true}
 
+  # Referentiedienst voor de losse compose-route (ontwikkeling/CI). Op TrueNAS draait
+  # PostgreSQL 18 binnenin de alles-in-één Custom App op een Unix-socket (CUSTOM_APP.md).
+  postgres:
+    # Bewust de zwevende major-tag (tests en CI gebruiken ook postgres:18); pin zo nodig via MG_PG_IMAGE.
+    image: ${MG_PG_IMAGE:-postgres:18}
+    restart: unless-stopped
+    stop_grace_period: 60s
+    stop_signal: SIGINT
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID]
+    user: "0:0"
+    networks: [mediaguard]
+    logging:
+      driver: json-file
+      options: {max-size: "20m", max-file: "5"}
+    environment:
+      TZ: ${TZ:-Europe/Amsterdam}
+      POSTGRES_DB: ${MG_PG_DB:-mediaguard}
+      POSTGRES_USER: ${MG_PG_USER:-mediaguard}
+      POSTGRES_PASSWORD: ${MG_PG_PASSWORD:-mediaguard-dev-geen-productie}
+      POSTGRES_INITDB_ARGS: "--data-checksums --encoding=UTF8 --locale-provider=builtin --builtin-locale=C.UTF-8"
+    command:
+      - postgres
+      - -c
+      - shared_buffers=64MB
+      - -c
+      - effective_cache_size=256MB
+      - -c
+      - work_mem=4MB
+      - -c
+      - maintenance_work_mem=32MB
+      - -c
+      - max_connections=30
+      - -c
+      - superuser_reserved_connections=3
+      - -c
+      - wal_buffers=4MB
+      - -c
+      - max_wal_size=512MB
+      - -c
+      - min_wal_size=64MB
+      - -c
+      - wal_writer_delay=50ms
+      - -c
+      - checkpoint_timeout=15min
+      - -c
+      - checkpoint_completion_target=0.9
+      - -c
+      - synchronous_commit=on
+      - -c
+      - autovacuum_max_workers=2
+      - -c
+      - autovacuum_work_mem=16MB
+      - -c
+      - jit=off
+      - -c
+      - huge_pages=off
+      - -c
+      - idle_in_transaction_session_timeout=60s
+      - -c
+      - log_min_duration_statement=2000
+      - -c
+      - log_lock_waits=on
+      - -c
+      - deadlock_timeout=1s
+    volumes:
+      - {type: volume, source: mg_pgdata, target: /var/lib/postgresql, volume: {nocopy: true}}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 10s
+      timeout: 5s
+      start_period: 30s
+      retries: 5
+    deploy:
+      resources:
+        limits: {cpus: "${MG_PG_CPUS:-1}", memory: "${MG_PG_MEM:-512m}"}
+
   mediaguard-web:
     <<: *common
     image: ${MG_WEB_IMAGE:-ghcr.io/lvos04/mediaguard-web:1.2.2}
@@ -120,7 +206,9 @@ services:
   mediaguard-core:
     <<: *common
     image: ${MG_CORE_IMAGE:-ghcr.io/lvos04/mediaguard-core:1.2.2}
-    depends_on: *after-init
+    depends_on:
+      <<: *after-init
+      postgres: {condition: service_healthy}
     environment:
       <<: *core-env
       MG_ROLE: core
@@ -185,6 +273,7 @@ services:
       MG_MEDIA_ROOTS: /data
       MG_STAGING_ROOT: /work/staging
       MG_SCHEMA_CORE_MIGRATIONS: /opt/mediaguard-core/migrations
+      MG_PG_DSN: ${MG_PG_DSN:-postgresql://${MG_PG_USER:-mediaguard}:${MG_PG_PASSWORD:-mediaguard-dev-geen-productie}@postgres:5432/${MG_PG_DB:-mediaguard}}
       MG_MIN_STABLE_SECONDS: ${MG_ENCODE_MIN_STABLE_SECONDS:-60}
     volumes:
       - {type: volume, source: mg_appdata, target: /config, volume: {nocopy: true, subpath: encode}}
@@ -310,3 +399,4 @@ volumes:
       o: bind
       device: ${MG_DATA_ROOT:?zet MG_DATA_ROOT op je media-dataset, bv. /mnt/<pool>/data}
 # └───────────────────────────────────────────────────────────────────────────────────────┘
+  mg_pgdata:           # lokale PostgreSQL-datamap voor de losse compose-opzet (niet voor TrueNAS AIO)
