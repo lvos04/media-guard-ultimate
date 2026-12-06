@@ -61,7 +61,39 @@ AV1-engine door **PostgreSQL 18** binnen de alles-in-één-container (AIO). Wijz
   toegevoegd aan `deploy/truenas/compose.yaml` (gekoppeld via `MG_PG_DSN`); op TrueNAS blijft de
   alles-in-één Custom App altijd leidend.
 
-NIET GEVALIDEERD zonder de echte NAS:
+- **Dubbel omzettingstoken en wacht in 1.3.8:** het token staat zowel in PostgreSQL (`core.pg_meta`)
+  als in twee bestanden; 1.3.8 leest het en start na een omzetting alleen-lezen.
+- **Bouw:** `opentelemetry-api` is begrensd op lager dan 1.46 (1.46 wijzigde `get_logger`, waardoor de
+  fastapi-telemetrie elk verzoek liet mislukken).
+
+**Verplichte voorbereiding op TrueNAS** (bevestigd in de schaal- en ACL-proef S10):
+- Maak eerst een recursieve ZFS-snapshot van appdata en `/work` (zie §2 van BIJWERKEN). Dat is
+  route (a) voor elke terugweg.
+- **Strip ACL** (recursief, eigenaar `apps:apps` / `568:568`) op de appdata-dataset is
+  **verplicht**, ook als daar nu een privé-ACL op staat. Onder `aclmode=restricted` weigert de
+  kernel `fchmod` op het PostgreSQL-token en de gegevensmap (`EPERM`); dan start 1.4.0 niet door.
+- **Vrije ruimte:** reken op `/work` op minstens ~2,5–3× de grootte van de huidige SQLite-databases
+  (in de proef was de piek tijdens de omzetting ~2,4×; na afloop is `/work` weer leeg). Op
+  `/config` was de piek ~4,1× de brongrootte: de originele SQLite blijft bewaard naast de nieuwe
+  PostgreSQL-gegevens.
+- **Stop Grace Period:** minstens **60 seconden**, zodat PostgreSQL netjes kan afsluiten.
+
+**Terugzetten (harde eis):**
+- **Van 1.4.0 terug naar 1.3.8:** via route (b), **export terug naar SQLite** vanuit MediaGuard
+  1.4.0 (beide databases en het `pg_export`-token), of via route (a), de ZFS-snapshot van vóór de
+  update. Zonder export start 1.3.8 bewust alleen-lezen.
+- **Van 1.4.0 terug naar 1.2.2, 1.3.6 of 1.3.7:** uitsluitend via route (a), de **ZFS-snapshot van
+  vóór de update**. Versies vóór 1.3.8 kennen het omzettingstoken niet.
+- **Volgorde:** laat eerst **1.3.8** stabiel draaien en werk daarna bij naar 1.4.0. 1.3.8 blijft het
+  terugvalpunt; anders 1.3.7, 1.3.6 of 1.2.2 via de snapshot.
+
+**Bewezen in simulatie:**
+- Omzetting van een synthetische bron van 669,8 MiB (797.474 rijen) in 86,6 s, met een
+  geheugenpiek onder 4 GB, en herstel na SIGINT en SIGKILL zonder verlies (S10).
+- Upgradebewijs met drie poorten, 1.2.2, 1.3.6 en 1.3.8 → 1.4.0, gecontroleerd met
+  `controleer_rapport --eis-pg`.
+
+NIET GEVALIDEERD zonder de echte NAS (preset Apps, ACL en het formulier op echte TrueNAS):
 - ACL-gedrag op de echte appdata-dataset bij `/config/core/postgres` en de modecontrole van
   PostgreSQL (de VM benadert de preset, niet de geschiedenis van de echte dataset).
 - Duur van omzetting, `pg_dump` en hersteltest op de echte pool (~630 MB) en vrije ruimte op
@@ -69,6 +101,7 @@ NIET GEVALIDEERD zonder de echte NAS:
 - Geheugendruk naast echte Emby, de forks en GPU-encodes op de A310/Arc, echte Arr/Prowlarr/
   downloadclients, stoptijd/crashherstel op echte schijf en het langeduureffect op nachtelijke
   vertragingen.
+- Een echte nachtronde.
 
 Installatie en bijwerken: [CUSTOM_APP.md](deploy/truenas/CUSTOM_APP.md),
 [BIJWERKEN.md](deploy/truenas/BIJWERKEN.md), [INSTALL_TRUENAS.md](docs/INSTALL_TRUENAS.md) en
