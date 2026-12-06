@@ -2534,10 +2534,16 @@ def _encoder_pending(encode_dir: Path, migrations_dir: Path | None, *, timeout: 
     return pending
 
 
-def pg_encoder_too_new(conn: Any) -> bool:
+def pg_encoder_too_new(conn: Any, *, alleen_met_leesrecht: bool = False) -> bool:
     """Staat er in ``encode.schema_versie`` (PostgreSQL) een versie die deze code niet kent?
-    Zonder die tabel (verse database, encoder nog niet gemigreerd): nee."""
+    Zonder die tabel (verse database, encoder nog niet gemigreerd): nee.
+    ``alleen_met_leesrecht`` (core als mg_core): zonder leesrecht nee. Het recht volgt pas bij de
+    volgende start (``Cluster.ensure_roles``) als de encoder de tabel na de rechten maakte; de
+    bewaker toetst vóór de diensten als mg_admin (``pg_schema_te_nieuw``)."""
     if not conn.execute("SELECT to_regclass('encode.schema_versie')").fetchone()[0]:
+        return False
+    if alleen_met_leesrecht and not conn.execute(
+            "SELECT has_table_privilege('encode.schema_versie', 'SELECT')").fetchone()[0]:
         return False
     known = _encoder_versions(encoder_migrations(os.environ)) | {
         int(f.name[:3]) for f in (Path(schema.__file__).parent / "migrations_pg" / "encode")
@@ -2930,6 +2936,19 @@ def pg_migraties_open(cluster: Any) -> list[str]:
     return open_
 
 
+def pg_schema_te_nieuw(cluster: Any) -> bool:
+    """Kent deze code een versie in ``core.schema_migrations`` of ``encode.schema_versie`` niet
+    (terugval na een nieuwere versie)? Gelezen als mg_admin, vóór de diensten."""
+    from mediaguard.db import PG_MIGRATIONS_DIR
+    from mediaguard.pg import status
+
+    with status.verbind(cluster) as conn:
+        core = {r[0] for r in conn.execute("SELECT version FROM core.schema_migrations")} \
+            if conn.execute("SELECT to_regclass('core.schema_migrations')").fetchone()[0] \
+            else set()
+        return bool(core - schema.pg_known_versions(PG_MIGRATIONS_DIR)) or pg_encoder_too_new(conn)
+
+
 def dump_voor_migraties(config: Path, cluster: Any) -> Path | None:
     """HARDE EIS (S7b): vóór elke PG-migratie een dump in de back-upmap (soort ``update``,
     met metadata; de hersteltest volgt als job zodra de kern draait). ``None``: niets open.
@@ -3037,6 +3056,9 @@ def _pg_main(cmd: str, config: Path, work: Path, migrations: Path) -> int:
             for line in apply_staged_pg(config, cluster, work, migrations):
                 print(line, flush=True)
         else:
+            if pg_schema_te_nieuw(cluster):  # zoals SQLite: geen dump, geen migratie, geen diensten
+                print(schema.MESSAGE, file=sys.stderr, flush=True)
+                return schema.EXIT_CODE
             made = dump_voor_migraties(config, cluster)
             print(f"dump vóór de migraties: {made.name}" if made else
                   "geen openstaande PG-migraties", flush=True)

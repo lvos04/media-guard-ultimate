@@ -510,6 +510,47 @@ def test_bewaker_cli_maakt_de_dump_en_zet_terug(live, tmp_path):
     assert _heeft(live, "cli.voor") and not _heeft(live, "cli.na")
 
 
+@pytest.mark.parametrize(("toevoegen", "weghalen"), [
+    ("INSERT INTO core.schema_migrations VALUES ('999_toekomstig', 'fixture')",
+     "DELETE FROM core.schema_migrations WHERE version = '999_toekomstig'"),
+    ("INSERT INTO encode.schema_versie VALUES (999, 'toekomstig', 'fixture')",
+     "DELETE FROM encode.schema_versie WHERE versie = 999"),
+], ids=["core", "encode"])
+def test_bewaker_zet_herstelmodus_bij_te_nieuw_schema(live, tmp_path, toevoegen, weghalen):
+    """MG-140 PG → PG: een te nieuw kern- of AV1-schema geeft vóór de diensten de herstelmodus
+    (zoals SQLite): geen dump, geen migratie, en de forks starten niet."""
+    from mediaguard import aio
+
+    env = {**os.environ, "MG_AIO_CONFIG": str(live.config), "MG_PG_BIN": str(live.bin),
+           "MG_PG_SOCKET_DIR": str(live.socket_dir)}
+    args = ["--config", str(live.config), "--work", str(tmp_path),
+            "--encoder-migrations", str(ENCODER_MIGRATIES)]
+    folder = live.config / "core" / "backups"
+    voor = sorted(folder.glob("mediaguard-update-*"))
+    assert preupdate.pg_schema_te_nieuw(live) is False
+    _q(live, toevoegen)
+    try:
+        assert preupdate.pg_schema_te_nieuw(live) is True
+        proc = subprocess.run([sys.executable, "-m", "mediaguard.maintenance.preupdate",  # noqa: S603
+                               "pg-dump-voor-migraties", *args], env=env, capture_output=True,
+                              text=True, timeout=300)
+        assert proc.returncode == schema.EXIT_CODE, proc.stderr[-2000:]
+        assert schema.MESSAGE in proc.stderr
+        assert sorted(folder.glob("mediaguard-update-*")) == voor  # geen dump
+
+        bewaker = _bewaker_env(live, tmp_path)
+        getoond: list[str] = []
+        assert aio.voor_diensten_pg(bewaker, live.config, threading.Event(),
+                                    getoond.append) is True
+        assert bewaker[schema.AIO_RECOVERY_ENV] == "1" and not getoond
+        specs = aio.build_specs(bewaker)
+        assert {spec.name for spec in specs} <= aio.RECOVERY_SERVICES
+        assert all(spec.env[schema.AIO_RECOVERY_ENV] == "1" for spec in specs)
+    finally:
+        _q(live, weghalen)
+    assert preupdate.pg_schema_te_nieuw(live) is False
+
+
 # -- de restore-CLI naast een draaiende app -------------------------------------------------
 HOUDER = """
 import sys, time

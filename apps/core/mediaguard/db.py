@@ -984,7 +984,7 @@ class PgDatabase:
                     # AV1-schema zoals de hookguard; niet per schrijftransactie (alleen kern exact)
                     from mediaguard.maintenance import preupdate
 
-                    if preupdate.pg_encoder_too_new(conn):
+                    if preupdate.pg_encoder_too_new(conn, alleen_met_leesrecht=True):
                         raise schema.SchemaTooNew()
             except schema.SchemaTooNew:
                 self.read_only, self.read_only_message = True, schema.MESSAGE

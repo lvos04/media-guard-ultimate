@@ -1868,6 +1868,10 @@ def voor_diensten_pg(env: dict[str, str], config: Path, stop: threading.Event, s
             return False
         if code == 0:
             return True
+        if code == schema.EXIT_CODE:  # te nieuw schema: herstelmodus zoals op SQLite (S7d)
+            env[schema.AIO_RECOVERY_ENV] = "1"
+            print(f"[mediaguard] LET OP: {schema.MESSAGE}", flush=True)
+            return True
         tekst = (f"De back-up vóór de databasemigratie is mislukt: {reden[:300]}. De migratie "
                  "en de diensten starten niet; de gegevens zijn ongewijzigd. MediaGuard "
                  "probeert het elke 30 s opnieuw (maak zo nodig ruimte vrij in /config).")
@@ -1920,8 +1924,9 @@ def _run_after_postgres(env: dict[str, str], config: Path, stop: threading.Event
             if fallback is not None:
                 fallback.close()
             return 0  # gestopt tijdens het terugzetten of het wachten op de dump
-        for line in dbschema.repair_bundled(config, FORKS):
-            print(f"[mediaguard] {line}", flush=True)
+        if not env.get(schema.AIO_RECOVERY_ENV):  # herstelmodus: de forks starten niet
+            for line in dbschema.repair_bundled(config, FORKS):
+                print(f"[mediaguard] {line}", flush=True)
     elif not env.get(schema.AIO_RECOVERY_ENV):
         try:
             lines = start_core(env, config, stop, show)
