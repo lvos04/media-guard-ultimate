@@ -1,5 +1,79 @@
 # Changelog
 
+## 1.4.0
+
+Voor wie van 1.2.2, 1.3.6 of 1.3.8 komt. MediaGuard 1.4.0 vervangt SQLite voor de kern en de
+AV1-engine door **PostgreSQL 18** binnen de alles-in-één-container (AIO). Wijzigingen sinds `1.3.8`:
+
+- **PostgreSQL 18 in de AIO-container:** één PostgreSQL 18-cluster onder `/config/core/postgres/18/data`
+  (eigenaar `568:568`, privé-rechten `0700`, alleen bereikbaar via een Unix-socket in
+  `/run/mediaguard/pg/`, geen TCP) met twee schema's in één database `mediaguard`: `core` en
+  `encode`. Elke dienst heeft een eigen `scram-sha-256`-rol (`mg_admin`, `mg_core`, `mg_encode`,
+  `mg_hookguard`) waarvan het wachtwoordbestand (`0600`) per Landlock-allowlist afgeschermd is.
+  Serialisatie van schrijvers verloopt via gescheiden lees-/schrijfpools, begrensde processloten en
+  `pg_advisory_xact_lock`; het bestandswerk-slot (`startup_lock`) is een sessie-advisory-lock
+  zonder gedeeld mapslot met de encoder, en `collect_handoffs` / DB-ticks draaien in `to_thread`
+  zodat de event loop niet blokkeert.
+- **Eenmalige automatische omzetting met behoud van de SQLite-bron:** bij de eerste start maakt de
+  bewaker eerst een ruwe, bytegelijke kopie onder `core/backups/voor-omzetting/<tijd>/` en zet
+  daarna via een werkkopie op `/work/mediaguard-omzetting/` beide SQLite-databases (`mediaguard.db`
+  en `app.db`) om naar PostgreSQL, inclusief typecontrole (afwijkende typen, NUL-bytes en
+  ongeldige UTF-8 stoppen veilig), `COPY` en rijtelling-/inhoudshashverificatie. **De originele
+  SQLite-bestanden blijven onaangeroerd bewaard** en worden na het vastleggen van het
+  omzettingstoken (`core.pg_meta`, `core/postgres/pg-status.json` en `core/pg-status.json`) door
+  1.4.0 nooit meer geopend. Onderbroken omzettingen hervatten automatisch; bij een conflict tussen
+  PostgreSQL en achteraf gewijzigde SQLite kiest MediaGuard nooit zelf, maar toont de
+  conflictpagina met expliciete keuze (`pg` of `sqlite`).
+- **Terugweg via export naar 1.3.8 (route b) of snapshot (route a):** via **Instellingen → Systeem &
+  back-ups → Terug naar 1.3.x voorbereiden** (`POST /api/v1/backups/terug-naar-1-3`) stopt de
+  bewaker alle diensten behalve PostgreSQL, exporteert PostgreSQL naar SQLite in het 1.3.8-schema
+  (met controle van `sqlite_master`, rijtellingen, inhoudshashes en `pg_export`-token) en parkeert
+  de diensten zodat je de tag veilig op `1.3.8-aio` kunt zetten met behoud van alle in 1.4.0
+  opgebouwde voortgang. Zonder export start `1.3.8` veilig alleen-lezen. Terug naar `1.3.8` kan
+  alleen in de AIO-app; vanaf of terug naar `1.2.2` (en oudere `1.3.x` zonder tokenwacht) geldt
+  uitsluitend route (a): terugzetten van de snapshotklonen / back-up van vóór de upgrade.
+- **PostgreSQL-back-ups (`pg_dump`) en hersteltest op `/work`:** dagelijkse en handmatige back-ups
+  maken één consistente `pg_dump -Fc --snapshot=…` (`mediaguard-<soort>-<tijd>.dump` + `.json`)
+  van `core` en `encode` samen (losse `.encode-*.db`-kopieën vervallen). De hersteltest
+  (`backup.hersteltest`) draait buiten het live cluster in een geïsoleerd wegwerpcluster onder
+  `/work/mediaguard-hersteltest/` (één tegelijk via `flock`, `fsync=off`, laagste prioriteit),
+  zonder WAL of locks op het live cluster; het openen van de back-uplijst start geen tests meer.
+  Versleutelde herstelbundels bevatten `core/mediaguard.dump` (met ontsleutelproef op
+  `core.secrets`) en `bundle restore` richt zo nodig zelf het PostgreSQL-cluster in met nieuw
+  `database_id`.
+- **Pre-update-dump en terugzetten:** vóór elke openstaande PostgreSQL-migratie van `core` of
+  `encode` maakt de bewaker eerst verplicht een `mediaguard-update-<tijd>.dump`; mislukt de dump,
+  dan starten migratie en diensten niet. Een PG-migratiefout rolt de hele migratietransactie
+  terug. Klaargezette `.dump`-back-ups (met gelukte hersteltest) en oude `.db`-back-ups (via
+  de omzetter, met behoud van live `encode`) worden bij de volgende start door de bewaker
+  teruggezet in een aparte database en atomair omgewisseld (`mediaguard_voor_<tijd>` blijft bewaard).
+- **Seizoens- en afleveringsherkenning (`MG-AFL`):** bij hernummerde series (zoals TVDB-splitsingen)
+  weigeren pre-grab (`IDENTITY_MISMATCH`) en pre-import releases die aantoonbaar ouder zijn dan de
+  uitzending van de gezochte aflevering (nieuwe instelling `hooks.airdate_margin_hours`, standaard
+  48 uur, alleen bij bewijs van hernummering via lopend eerder seizoen of scene-/absolute
+  nummering). Bij ID-match-import filtert bestandsnaam-/scene-nummering vóór de grab-filter en
+  beslist bij twijfel de AI tegen de afleveringslijst.
+- **Installatie-eisen en losse compose-referentie:** vereist voldoende vrije ruimte op zowel
+  appdata (`/config`) als `/work`, preset **Apps** gevolgd door **Strip ACL** (eigenaar `apps:apps`
+  / `568`) zodat `RightsWait` niet blokkeert, een **Stop Grace Period van 60 seconden** (zodat
+  PostgreSQL netjes via `SIGINT` afsluit), en houdt rekening met PostgreSQL 18 binnen het
+  4 GB-geheugenbudget naast GPU-taken. Voor ontwikkeling en CI is een `postgres:18`-dienst
+  toegevoegd aan `deploy/truenas/compose.yaml` (gekoppeld via `MG_PG_DSN`); op TrueNAS blijft de
+  alles-in-één Custom App altijd leidend.
+
+NIET GEVALIDEERD zonder de echte NAS:
+- ACL-gedrag op de echte appdata-dataset bij `/config/core/postgres` en de modecontrole van
+  PostgreSQL (de VM benadert de preset, niet de geschiedenis van de echte dataset).
+- Duur van omzetting, `pg_dump` en hersteltest op de echte pool (~630 MB) en vrije ruimte op
+  `/config` en `/work`.
+- Geheugendruk naast echte Emby, de forks en GPU-encodes op de A310/Arc, echte Arr/Prowlarr/
+  downloadclients, stoptijd/crashherstel op echte schijf en het langeduureffect op nachtelijke
+  vertragingen.
+
+Installatie en bijwerken: [CUSTOM_APP.md](deploy/truenas/CUSTOM_APP.md),
+[BIJWERKEN.md](deploy/truenas/BIJWERKEN.md), [INSTALL_TRUENAS.md](docs/INSTALL_TRUENAS.md) en
+[DATA_RECOVERY.md](docs/DATA_RECOVERY.md).
+
 ## 1.3.8 (hotfix)
 
 Voor wie van 1.2.2, 1.3.6 of 1.3.7 komt. Het schema is gelijk aan dat van 1.3.7; er zijn geen

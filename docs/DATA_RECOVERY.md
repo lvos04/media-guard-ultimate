@@ -18,7 +18,7 @@ Tests: `apps/core/tests/test_recovery.py` (fault injection bij elke stap).
 | Eén schrijver | Alleen het proces met `MG_ROLE=recovery` voert jobs `recovery.*` en `quarantine.*` uit (`jobs.bind_role`). Core maakt transacties aan; de encoder schrijft alleen naar staging. |
 | Eerst veiligstellen, dan activeren | Het origineel staat aantoonbaar in quarantaine vóórdat er iets op het bibliotheekpad verandert. |
 | Geen schijn-atomiciteit | Binnen één filesystem: `os.link` + `os.replace` (echt atomisch). Over datasetgrenzen: kopie → `fsync` → sha256-controle; nooit een rename over filesystems geclaimd. |
-| Duurzaam journaal | `replacement_transactions` (status) + `replacement_journal` (append-only, elke stap `begin`/`done`), SQLite WAL met `synchronous=FULL`. Paden worden vóór de handeling vastgelegd (write-ahead). |
+| Duurzaam journaal | `replacement_transactions` (status) + `replacement_journal` (append-only, elke stap `begin`/`done`), vanaf 1.4.0 in PostgreSQL 18 met `synchronous_commit=on` (in 1.3.x SQLite WAL met `synchronous=FULL`). Paden worden vóór de handeling vastgelegd (write-ahead). |
 | Nooit gissen | Onverklaarbare toestand → status `conflict`, melding, niets verwijderd. |
 | Integriteit niet uitschakelbaar | `integrity.recovery_verify_checksums`, `integrity.verify_streams_before_activate` en `integrity.require_recoverable_copy` zijn `integrity_locked`. |
 
@@ -247,9 +247,102 @@ verwijderd.
 bevestiging). Is de vrijgavecontrole niet geslaagd, dan vraagt de UI een extra, expliciete
 bevestiging.
 
-## 8. Back-ups en de versleutelde herstelbundel
+## 8. Back-ups, hersteltest en de versleutelde herstelbundel (1.4.0 op PostgreSQL)
 
-**Elke nacht (04:15)** maakt MediaGuard een gecontroleerde back-up van de eigen database
+### 8.0 Back-ups, hersteltest op `/work`, terugzetten en noodprocedure
+
+**Dagelijkse en handmatige back-ups (`pg_dump`).** Elke nacht (04:15) én handmatig via
+*Instellingen → Systeem & back-ups → Back-up nu* maakt MediaGuard 1.4.0 één consistente
+`pg_dump -Fc --snapshot=<id>` van de volledige PostgreSQL-database `mediaguard` (zowel schema
+`core` als schema `encode`). De back-upjob opent daarvoor een `REPEATABLE READ READ ONLY`-transactie
+(`idle_in_transaction_session_timeout = 0`) en leest `pg_export_snapshot()`, schemaversies,
+rijtellingen, md5-proefhashes per tabel en `pg_database_size`. Het maken van de dump draait met
+`nice -n 19 ionice -c3`, houdt nooit een schrijver tegen en controleert vooraf of op `/config`
+minimaal `database_size + 512 MB` vrij is. Bestanden in `<appdata>/core/backups/`:
+`mediaguard-<soort>-<tijd>.dump` en `.json` (eerst geschreven naar `.dump.part`, gecontroleerd
+met `pg_restore --list`, daarna pas atomair hernoemd). Losse encoderkopieën (`.encode-*.db`)
+vervallen vanaf 1.4.0 omdat schema `encode` in dezelfde dump zit. Oude `.db`-back-ups blijven in
+de UI zichtbaar als *Van vóór 1.4.0* (zonder nieuwe SQLite-hersteltest).
+
+**Hersteltest in een geïsoleerd wegwerpcluster op `/work`.** Direct na elke back-up plaatst
+MediaGuard één job `backup.hersteltest` (ontdubbeld op sha256) in de jobwachtrij. Het openen
+van de back-uplijst leest uitsluitend de `.json`-metadata en start **nooit** zelf een test;
+handmatig opnieuw testen (*Hersteltest*, `POST /api/v1/backups/{name}/hersteltest`) zet alleen
+een job in de wachtrij. De jobwerker draait hooguit één hersteltest tegelijk via een blokkerend
+`flock` op `/work/mediaguard-hersteltest/slot` (nooit op de event loop):
+- Vooraf controleert de job dat op `/work` minimaal `1,3 × database_size + 256 MB` vrij is
+  (anders uitkomst `"hersteltest niet uitgevoerd: te weinig ruimte ..."` — een volle werkdataset
+  raakt nooit het live cluster).
+- De test richt een eigen wegwerpcluster in onder `/work/mediaguard-hersteltest/test-*/` met
+  `initdb --no-sync`, start PostgreSQL onder `nice -n 19 ionice -c3` met `fsync=off`,
+  `full_page_writes=off`, `synchronous_commit=off`, `wal_level=minimal`, `shared_buffers=16MB`,
+  `listen_addresses=''` en een eigen tijdelijke socketmap onder `/tmp`.
+- `pg_restore -j 1 --no-owner --no-privileges --exit-on-error` zet de dump terug, waarna
+  schemaversies (`core.schema_migrations` en `encode.schema_versie`), rijtellingen en
+  md5-proefhashes met de `.json`-metadata worden vergeleken. Daarna stopt de testpostmaster
+  (`SIGQUIT`) en gaat de tijdelijke map weg.
+- Er komt geen WAL, geen checkpoint en geen slot in het live cluster. Achtergebleven mappen en
+  wees-postmasters na een harde stop ruimen de bewaker en de jobwerker bij het opstarten op.
+
+**Pre-update-dump vóór PostgreSQL-migraties.** Vóórdat een openstaande PG-migratie van `core` of
+`encode` draait, maakt de bewaker eerst verplicht een consistente dump in
+`core/backups/mediaguard-update-<tijd>.dump` + `.json` (`kind: "update"`, maximaal 3 geldige
+update-dumps bewaard; bij een herhaalde start met ongewijzigde live stand en dezelfde openstaande
+migraties wordt de bestaande update-dump hergebruikt). Mislukt de dump (bijvoorbeeld door een
+volle `/config`-dataset), dan starten de migratie en de diensten **niet**; de bewaker toont op
+poort 30080 de probleempagina en probeert het elke 30 seconden opnieuw. De PG-migraties zelf
+draaien in één transactie (een fout rolt terug naar het vorige schema), en zodra `core` start
+plant hij automatisch de `backup.hersteltest`-job voor deze update-dump.
+
+**Terugzetten van PG-dumps en oude `.db`-back-ups.** Via *Instellingen → Systeem & back-ups →
+Back-ups → Herstellen* (`POST /api/v1/backups/{name}/restore`) zet je in de AIO-app een
+back-up klaar voor de volgende herstart (`restore_mode = "bij-start"`, 24 uur geldig; annuleren
+kan tot de herstart via *Annuleren*). Alleen `.dump`-back-ups met een gelukte hersteltest kunnen
+worden klaargezet. Bij de volgende start (`pg-terugzetten`, vóór enige dienst):
+- **PG-dump (`.dump`):** de bewaker herstelt de dump in een aparte hersteldatabase
+  `mediaguard_herstel_<label>`, controleert tellingen en schemaversies tegen de metadata en
+  wisselt pas daarna atomair om naar `mediaguard`; de vorige database blijft bewaard als
+  `mediaguard_voor_<label>`. Daarna werkt de bewaker rollen, rechten en het omzettingstoken
+  (`pg_meta` → kopie → hoofdbestand) bij.
+- **Oude SQLite-back-up (`.db`, van vóór 1.4.0):** de bewaker zet de `.db`-back-up via de
+  omzetter (`mediaguard.pg.omzetting`) om naar schema `core` in de hersteldatabase, neemt de
+  huidige AV1-gegevens (`schema encode`) over via `pg_dump --data-only -n encode` + `pg_restore`,
+  verifieert beide en wisselt atomair om (`mediaguard_voor_<label>` blijft bewaard).
+- **Sets van vóór een 1.3.x-update (`voor-update-*`):** deze SQLite-sets worden op 1.4.0 niet
+  via `preupdate` teruggezet; gebruik een `.dump`- of `.db`-back-up, of zet na export/snapshot
+  terug op 1.3.x.
+
+**Versleutelde herstelbundel.** In 1.4.0 bevat elke nachtelijke bundel (`backups/herstelbundel/`,
+laatste 7 bewaard) `core/mediaguard.dump`, `core/mediaguard.dump.json` (met direct uitgevoerde
+hersteltest inclusief ontsleutelproef op `core.secrets` met `secret.key`), `core/secret.key`,
+eventueel `core/download_ids` en `secrets/` (inclusief de PG-wachtwoorden onder `secrets/core/`,
+`secrets/encode/` en `secrets/hookguard/`).
+Bij terugzetten op een nieuwe/lege `/config`-map richt `mediaguard.maintenance.bundle restore`
+zo nodig een nieuw PostgreSQL 18-cluster in, voert `pg_restore` uit in `mediaguard_herstel_<label>`,
+controleert de tellingen en versies, wisselt om naar `mediaguard` en schrijft het omzettingstoken
+met een nieuw `database_id` zodat de volgende start het herstelde cluster behoudt en geen nieuwe
+omzetting start.
+
+**Noodprocedure (CLI zonder werkende UI).**
+- *Conflict- of tokentoestand bekijken / kiezen* (in de container als uid 568 of root):
+  ```sh
+  python -m mediaguard.pg.status toon
+  python -m mediaguard.pg.status kies <pg|sqlite|tokenbestanden-herstellen|cluster-weggooien> --bevestig
+  ```
+- *Noodtoegang of herstel zonder UI:* `python -m mediaguard.noodtoegang` werkt op PostgreSQL via
+  `MG_PG_DSN` (`mg_core`-verbinding). Voor een handmatige export naar 1.3.8 in herstelmodus (met
+  alle diensten behalve PostgreSQL gestopt): `python -m mediaguard.pg.export` (weigert zolang er
+  nog sessies van `mg_core`, `mg_encode` of `mg_hookguard` openstaan).
+
+---
+
+### Back-up en herstelset vóór 1.4.0 (SQLite)
+
+De alinea's hieronder gelden voor de historische SQLite-opzet (`1.3.x` en eerder) en voor het
+herstellen van `voor-update-*`-sets in 1.3.x; vanaf 1.4.0 op PostgreSQL gelden de procedures in
+§8.0 hierboven.
+
+**Elke nacht (04:15)** maakt MediaGuard in 1.3.x een gecontroleerde SQLite-back-up van de eigen database
 (integriteitscontrole + schema) en, ernaast, een kopie van de database van de AV1-engine
 (`…encode-app.db`). Je vindt ze in `<appdata>/core/backups/`. Back-up, herstelbundel en
 nachtelijk onderhoud zijn drie losse stappen: mislukt er één (bijvoorbeeld omdat `/config`
@@ -258,7 +351,7 @@ het na een uur opnieuw. Een back-up schrijft eerst naar `….part` en krijgt pas
 hersteltest zijn echte naam; halve of kapotte bestanden tellen niet mee bij het opruimen en
 kunnen dus nooit een goede back-up wegdrukken.
 
-**Vóór een update met databasewijzigingen** maakt de supervisor een set in
+**Vóór een update met databasewijzigingen** maakt de supervisor in 1.3.x een set in
 `backups/voor-update/voor-update-<tijd>/` met de kern, alle AV1-databases en hun manifest.
 Onder SQLite-schrijfsloten controleert hij de bronbestanden inclusief WAL, de eigenaar,
 de rechten (mappen 0700, bestanden 0600), de integriteit en de SHA-256-controlesommen.
