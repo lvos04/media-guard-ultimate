@@ -121,8 +121,8 @@ krijgen de bibliotheek schrijfbaar gekoppeld, maar schrijven wordt in software t
   een bestaande database van ~630 MB op minstens 4 GB vrije ruimte op `/config`, plus ruimte voor
   dagelijkse dumps (standaard 14) en maximaal 3 `mediaguard-update-*.dump`-bestanden.
 - **Werkdataset (`/work`):** tijdens de eenmalige omzetting staat een tijdelijke werkkopie onder
-  `/work/mediaguard-omzetting/` (vereist vrij ≥ `1,2 × (bron + WAL)`; wordt na de eerste schone
-  stop opgeruimd). Daarnaast draait de hersteltest van elke PG-back-up in een geïsoleerd
+  `/work/mediaguard-omzetting/` (vereist vrij ≥ `1,2 × (bron + WAL)`; wordt direct na een gelukte
+  omzetting opgeruimd). Daarnaast draait de hersteltest van elke PG-back-up in een geïsoleerd
   wegwerpcluster onder `/work/mediaguard-hersteltest/` (vereist vrij ≥ `1,3 × database_size + 256 MB`).
   De encoder pauzeert zijn banen bovendien als `/work` minder dan de *pauzebodem* vrij heeft
   (standaard **150 GB**; UI: Instellingen › AV1 & ruimte besparen → *Pauzebodem encodercache*,
@@ -181,6 +181,8 @@ De encoder krijgt alleen het device `/dev/dri` en de groepen van de rendernodes;
 ## 5. Losse containers starten (referentie- en ontwikkelroute)
 
 > **Alleen voor ontwikkeling en CI; op TrueNAS is de standaard Custom App altijd leidend.**
+>
+> **Waarschuwing:** de losse compose-route voert **geen automatische SQLite→PostgreSQL-omzetting en geen tokenpoort** uit (die zitten alleen in de AIO). Gebruik haar uitsluitend op **lege** test- of ontwikkelappdata; op bestaande appdata met `core/mediaguard.db` of `encode/app.db` starten core, recovery en encoder op een lege PostgreSQL-database. `mg_pgdata` is een apart Docker-volume buiten `MG_APPDATA` (valt dus buiten een snapshot of back-up van appdata), en compose gebruikt één dev-rol in plaats van de drie gescheiden AIO-rollen.
 
 Gebruik de [ontwikkelinstellingen](../.env.example) met lokale testmappen voor `MG_APPDATA`,
 `MG_WORK` en `MG_DATA_ROOT`. Aanvullende instellingen — waaronder de variabelen voor de

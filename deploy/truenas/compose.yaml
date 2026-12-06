@@ -1,6 +1,11 @@
 # MediaGuard Ultimate — losse referentie-/ontwikkelroute (ontwikkeling, CI en integratietests).
 # Op TrueNAS is de alles-in-één Custom App (CUSTOM_APP.md) altijd leidend; gebruik deze
 # losse compose-route daar niet als productie-installatie.
+# WAARSCHUWING: deze route voert GEEN automatische SQLite->PostgreSQL-omzetting en GEEN tokenpoort
+# uit (alleen de AIO doet dat). Uitsluitend voor LEGE test-/ontwikkelappdata: bestaande
+# core/mediaguard.db of encode/app.db blijven onzichtbaar. mg_pgdata is een apart Docker-volume
+# buiten MG_APPDATA (niet in een appdata-back-up) en compose gebruikt één dev-rol i.p.v. de drie
+# gescheiden AIO-rollen.
 # Gebruik hier drie lokale testmappen via MG_APPDATA, MG_WORK en MG_DATA_ROOT.
 #
 # Containers (B1, K1, DEEL R, MG-140):
@@ -103,6 +108,7 @@ services:
   # Referentiedienst voor de losse compose-route (ontwikkeling/CI). Op TrueNAS draait
   # PostgreSQL 18 binnenin de alles-in-één Custom App op een Unix-socket (CUSTOM_APP.md).
   postgres:
+    # Bewust de zwevende major-tag (tests en CI gebruiken ook postgres:18); pin zo nodig via MG_PG_IMAGE.
     image: ${MG_PG_IMAGE:-postgres:18}
     restart: unless-stopped
     stop_grace_period: 60s
