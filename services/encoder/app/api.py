@@ -2105,14 +2105,15 @@ def create_api_router() -> APIRouter:
         def write() -> None:
             # Het PG-schrijfslot krijgt hooguit LOOP_LOCK_WAIT_S (Busy wordt 503).
             _lock_wait.set(LOOP_LOCK_WAIT_S)  # eigen context van to_thread
-            if not hervat:
-                try:
-                    remove_job_temporary_output(_settings(request), job_id)
-                except QueueRecoveryError as exc:
-                    raise HTTPException(409, str(exc)) from exc
             # Herplan, vervangen jobs en de job zelf in één transactie: een 409 of fout
             # halverwege laat niets half achter (vervolgpunt MG-140 → S5).
             with database.connection() as conn:
+                # Pas na het mapslot/PG-schrijfslot wissen: een Busy (503) laat de cache staan.
+                if not hervat:
+                    try:
+                        remove_job_temporary_output(_settings(request), job_id)
+                    except QueueRecoveryError as exc:
+                        raise HTTPException(409, str(exc)) from exc
                 if replanned is not None and not mg_service.apply_replan_in(conn, replanned):
                     raise HTTPException(409, "De job is intussen van status veranderd")
                 for old_id in replaced:
