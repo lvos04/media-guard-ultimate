@@ -341,7 +341,9 @@ jobs:
         if: always()
         run: bash .forgejo/scripts/dockerproef ruim
       - name: controleer gegevensbehoud in het upgraderapport
-        run: python3 tests/upgradehistorie/controleer_rapport.py "$RUNNER_TEMP/upgradebewijs.md"
+        env:
+          MG_EIS_PG_BEWIJS: "1"
+        run: python3 tests/upgradehistorie/controleer_rapport.py --eis-pg "$RUNNER_TEMP/upgradebewijs.md"
       - uses: https://code.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e
         if: always()
         with:

@@ -48,6 +48,7 @@ def test_initialize_weigert_onbekende_migratie(nieuw_schema: Path) -> None:
     assert db.read_only
 
 
+@pytest.mark.sqlite_motor("SQLite schema_migrations herstelweergave; PG staat in test_db_pg.py")
 @pytest.mark.parametrize("rol", ["core", "recovery"])
 def test_herstelweergave_blokkeert_alle_routes_en_achtergrondwerk(
     nieuw_schema: Path, rol: str,
@@ -103,8 +104,6 @@ def test_verbinding_weigert_onbekend_schema_zonder_initialize(nieuw_schema: Path
         db.fetch_all("SELECT 1")
     with pytest.raises(SchemaTooNew), db.transaction():
         pytest.fail("schrijftransactie geopend")
-    with pytest.raises(SchemaTooNew):
-        db.maintenance()
     assert ub.meet_db(nieuw_schema, intern=True) == voor
 
 
@@ -140,6 +139,7 @@ def test_ontbrekende_av1_migratiemap_heeft_eigen_melding(tmp_path: Path) -> None
         preupdate._encoder_pending(tmp_path, tmp_path / "ontbreekt")
 
 
+@pytest.mark.sqlite_motor("SQLite schema_migrations en encode; PG in test_db_pg.py")
 @pytest.mark.parametrize("gewijzigd", ["core", "encode"])
 def test_schema_verandert_tussen_twee_processen(tmp_path: Path, gewijzigd: str) -> None:
     core = tmp_path / "core"
@@ -206,6 +206,7 @@ sys.exit(1)
     db.close()
 
 
+@pytest.mark.sqlite_motor("SQLite backup_to herstelroute; PG in test_terugzetten_pg.py")
 def test_herstelroute_weigert_gekozen_nieuwere_kopie(client, ctx) -> None:
     folder = ctx.settings.backup_dir
     folder.mkdir()
@@ -223,6 +224,7 @@ def test_herstelroute_weigert_gekozen_nieuwere_kopie(client, ctx) -> None:
     assert {p.name for p in folder.iterdir()} == bestanden
 
 
+@pytest.mark.sqlite_motor("SQLite backup_to/preupdate bij nieuw schema; PG in test_db_pg.py")
 def test_noodtoegang_en_backups_weigeren(nieuw_schema: Path, capsys) -> None:
     from mediaguard import noodtoegang, schema
     from mediaguard.maintenance import api, preupdate

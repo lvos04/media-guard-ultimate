@@ -1,7 +1,4 @@
-"""Tests die nog SQLite-specifieke code buiten S3c raken (MG-140 S3c).
-
-``maintenance/housekeeping.py`` volgt in S9 en ``recovery/release_check.py`` in S3b. Deze file
-staat daarom niet op ``pg_domeinen.txt``: ze draait op SQLite en komt bij die stappen op PG."""
+"""Tests die ook op PostgreSQL draaien nadat S9 de resterende SQLite-functies opschoonde."""
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
@@ -46,9 +43,11 @@ def test_failed_release_check_retried_weekly_after_five_attempts(ctx):
     item = ctx.db.execute_insert(
         "INSERT INTO quarantine_items(transaction_id,original_path,quarantine_path,method,"
         "status,created_at) VALUES (?,'/o','/q','move','restorable',?)", (txn, now))
+    drie_dagen_geleden = (datetime.now(UTC) - timedelta(days=3)).isoformat(timespec="seconds")
+    acht_dagen_geleden = (datetime.now(UTC) - timedelta(days=8)).isoformat(timespec="seconds")
     ctx.db.execute("INSERT INTO quarantine_release_checks(item_id,status,checks_json,"
-                   "checked_at,attempts) VALUES (?,'failed','[]',datetime('now','-3 days'),5)",
-                   (item,))
+                   "checked_at,attempts) VALUES (?,'failed','[]',?,5)",
+                   (item, drie_dagen_geleden))
     assert item not in due_for_check(ctx)
-    ctx.db.execute("UPDATE quarantine_release_checks SET checked_at=datetime('now','-8 days')")
+    ctx.db.execute("UPDATE quarantine_release_checks SET checked_at=?", (acht_dagen_geleden,))
     assert item in due_for_check(ctx)

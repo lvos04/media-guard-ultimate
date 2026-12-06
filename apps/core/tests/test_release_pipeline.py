@@ -794,6 +794,7 @@ def test_smoke_start_is_an_upgrade_so_the_nightly_round_waits(tmp_path):
     assert row is None or json.loads(row[0]).get("version") != current
 
 
+@pytest.mark.sqlite_motor("laadt en migreert SQLite-releasefixture")
 def test_fixture_database_migrates_and_stays_usable(tmp_path, monkeypatch):
     """Wat de rooktest in het AIO-image doet, hier met de core-code van nu: de gevulde
     database van de vorige versie migreren, inloggen met de oude beheerder en alles terugvinden."""

@@ -127,6 +127,7 @@ def test_losse_kern_hermeet_de_laatste_commit_na_een_archieffout(before_evidence
     assert not (live.parent / preupdate.COMMIT_ORIGIN).exists()
 
 
+@pytest.mark.sqlite_motor("migreert SQLite releasefixture core-1.2.2.sql")
 def test_historisch_jobpakket_blijft_identiek_na_twee_pogingen(before_evidence, monkeypatch):
     settings, number, _ = before_evidence
     meta = json.loads((FIXTURES / "core-1.2.2.json").read_text())
@@ -174,6 +175,7 @@ def test_historisch_jobpakket_blijft_identiek_na_twee_pogingen(before_evidence, 
             assert client.get("/connector/v1/evidence/" + attempt["id"]).json() == attempt
 
 
+@pytest.mark.sqlite_motor("migreert SQLite releasefixture core-1.2.2.sql")
 def test_bestaand_versiegebonden_jobresultaat_en_audit_blijven_bewaard(
     before_evidence, monkeypatch
 ):
@@ -268,6 +270,7 @@ def proof(client, source, number):
     return response
 
 
+@pytest.mark.sqlite_motor("migreert SQLite releasefixture core-1.2.2.sql")
 def test_historische_tellers_volgen_de_oorspronkelijke_jsonlezer(before_evidence, monkeypatch):
     settings, _ = previous_schema(before_evidence, monkeypatch)
     with closing(db.Database(settings.db_path)) as database:
@@ -293,6 +296,7 @@ def test_historische_tellers_volgen_de_oorspronkelijke_jsonlezer(before_evidence
             assert database.fetch_one("SELECT result FROM jobs WHERE id=?", (number,))[0] == raw
 
 
+@pytest.mark.sqlite_motor("migreert SQLite releasefixture core-1.2.2.sql")
 @pytest.mark.parametrize(("schema", "expanded"), [("154", False), ("156", True)])
 def test_profielbewijs_houdt_zijn_weergave_bij_upgrade(
     before_evidence, monkeypatch, schema, expanded
@@ -325,6 +329,7 @@ def test_profielbewijs_houdt_zijn_weergave_bij_upgrade(
         assert proof(client, "audit", old).json() == original
 
 
+@pytest.mark.sqlite_motor("migreert SQLite releasefixture core-1.2.2.sql")
 @pytest.mark.parametrize("check", ["auditretentie", "eindresultaat"])
 def test_poging_behoudt_audit_en_eindresultaat_na_onderhoud(before_evidence, monkeypatch, check):
     import asyncio
@@ -421,6 +426,7 @@ def test_schema_155_zonder_herkenbare_lezer_blijft_intact(before_evidence, monke
         )
 
 
+@pytest.mark.sqlite_motor("migreert SQLite releasefixture core-1.2.2.sql")
 def test_reeds_toegepaste_155_bewaart_pakket_en_ontsluit_brondetail(before_evidence, monkeypatch):
     settings, number = previous_schema(before_evidence, monkeypatch)
     folder = before_evidence[2]
@@ -507,6 +513,7 @@ def test_eindbewijs_en_jobstatus_vormen_een_transactie(ctx, monkeypatch):
     )
 
 
+@pytest.mark.sqlite_motor("migreert SQLite releasefixture core-1.2.2.sql")
 @pytest.mark.parametrize("scenario", ["planpauze", "eerder_geannuleerd"])
 def test_annulering_behoudt_historisch_en_afzonderlijk_eindbewijs(
     before_evidence, monkeypatch, scenario

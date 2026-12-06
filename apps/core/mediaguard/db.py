@@ -39,7 +39,6 @@ MIGRATION_LOCK_WAIT_S = 6 * 3600  # een ander proces migreert: zo lang geduld
 # het startslot op de loop terwijl het nachtonderhoud het vasthield; core gaf dan geen health.
 LOOP_LOCK_WAIT_S = 5.0
 MIGRATION_FAILED_FILE = "migratie-mislukt.json"  # laatste mislukte migratie (met de fout)
-ANALYSIS_LIMIT = 1000
 # De volledige schemacontrole opent de kern- en encoderdatabases opnieuw. Per query (1.3.0 t/m
 # 1.3.3) hield dat op trage opslag de event loop vast, en bij elke schrijfactie wachtte ze op de
 # schrijvende encoder (verslag 2026-12-01). Het kernschema blijft per schrijftransactie exact
@@ -254,6 +253,8 @@ class Database:
 
     def startup_lock(self, *, blocking: bool = True, shared: bool = False,
                      timeout: float | None = None) -> contextlib.AbstractContextManager[None]:
+        if shared:
+            raise ValueError("gedeeld startslot is vervallen")
         conn = getattr(self._local, "conn", None)
         if conn is not None and conn.in_transaction:
             # Deze draad houdt al het SQLite-schrijfslot. Het mapslot nu nog nemen keert de
@@ -263,7 +264,7 @@ class Database:
             timeout = LOOP_LOCK_WAIT_S  # deze ronde mislukt (TimeoutError), de loop draait door
         return schema.startup_locks(
             self.path.parent, schema.encoder_dir(self.path.parent), blocking=blocking,
-            shared=shared, timeout=timeout,
+            timeout=timeout,
         )
 
     def initialize(self, *, pre_update_set: Path | None = None,
@@ -489,28 +490,6 @@ class Database:
             raise RuntimeError(f"back-up vóór migratie mislukt: {exc}") from exc
         except (OSError, sqlite3.Error) as exc:
             raise RuntimeError(f"back-up vóór migratie mislukt: {exc}") from exc
-
-    def maintenance(self, *, vacuum: bool = False) -> None:
-        """Dagelijks: statistieken bijwerken en de WAL inkorten; wekelijks ook VACUUM.
-
-        Zonder startslot (1.3.6): SQLite houdt andere schrijvers zelf tegen, en het slot liet
-        kern en recovery tijdens een lange VACUUM ook op elke gewone schrijfactie wachten."""
-        with self._lock:
-            conn = self._connect()
-            # ANALYZE houdt het schrijfslot vast: per index hooguit ~1000 rijen bekijken, zodat
-            # het bij een grote bibliotheek een fractie van een seconde duurt (rapport 31)
-            conn.execute(f"PRAGMA analysis_limit={ANALYSIS_LIMIT}")
-            conn.execute("PRAGMA optimize")
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            if vacuum:
-                conn.execute("VACUUM")
-
-    def free_ratio(self) -> float:
-        """Aandeel lege pagina's (na opruimen); bepaalt of VACUUM de moeite waard is."""
-        row = self._connect().execute(
-            "SELECT (SELECT freelist_count FROM pragma_freelist_count()) * 1.0 / "
-            "MAX(1, (SELECT page_count FROM pragma_page_count()))").fetchone()
-        return float(row[0] or 0) if row else 0.0
 
     # -- helpers --------------------------------------------------------------------
     @contextmanager
@@ -1389,11 +1368,6 @@ class PgDatabase:
         """Autovacuum doet het gewone werk; dit ververst de statistieken (en op verzoek
         VACUUM). Beide nemen geen slot dat lezers of het advisory-schrijfslot raakt."""
         self._outside_transaction("VACUUM (ANALYZE)" if vacuum else "ANALYZE")
-
-    def free_ratio(self) -> float:
-        # shortcut: geen pgstattuple in het image; autovacuum houdt de ruimte bij. S7a/S9 kan
-        # dit vervangen door een meting als de onderhoudspagina het nodig heeft.
-        return 0.0
 
     def backup_to(self, target: Path) -> None:
         raise NotImplementedError("back-up van PostgreSQL via pg_dump volgt in S7a")

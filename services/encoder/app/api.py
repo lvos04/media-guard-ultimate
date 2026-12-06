@@ -2103,44 +2103,41 @@ def create_api_router() -> APIRouter:
                 _settings(request).cache_root / str(job_id), row["percent"]))
 
         def write() -> None:
-            # Eerst het mapslot (hooguit LOOP_LOCK_WAIT_S), dan pas cache, besluit en job: een
-            # time-out (503) valt vóór de eerste schrijfactie, nooit halverwege.
-            # Ook het PG-schrijfslot hooguit LOOP_LOCK_WAIT_S (Busy wordt 503).
+            # Het PG-schrijfslot krijgt hooguit LOOP_LOCK_WAIT_S (Busy wordt 503).
             _lock_wait.set(LOOP_LOCK_WAIT_S)  # eigen context van to_thread
-            with database.startup_lock(shared=True, timeout=LOOP_LOCK_WAIT_S):
-                if not hervat:
-                    try:
-                        remove_job_temporary_output(_settings(request), job_id)
-                    except QueueRecoveryError as exc:
-                        raise HTTPException(409, str(exc)) from exc
-                # Herplan, vervangen jobs en de job zelf in één transactie: een 409 of fout
-                # halverwege laat niets half achter (vervolgpunt MG-140 → S5).
-                with database.connection() as conn:
-                    if replanned is not None and not mg_service.apply_replan_in(conn, replanned):
-                        raise HTTPException(409, "De job is intussen van status veranderd")
-                    for old_id in replaced:
-                        if conn.execute(
-                            "UPDATE job SET status='afgebroken',fout=?,klaar_op=? WHERE id=? "
-                            "AND status='wacht' AND COALESCE(percent,0)=0 AND proces_pid IS NULL",
-                            (f"Vervangen door job {job_id} (naar de GPU); door MediaGuard "
-                             "geannuleerd, niets was gestart", datetime.now(UTC).isoformat(),
-                             old_id),
-                        ).rowcount != 1:
-                            raise HTTPException(409, f"Job {old_id} is intussen gestart of "
-                                                "veranderd; probeer opnieuw")
-                    conn.execute(
-                        """
-                        UPDATE job SET status='wacht',fout=NULL,foutsoort=NULL,afbreken_gevraagd=0,
-                                       percent=?,proces_pid=NULL,worker_id=NULL,klaar_op=NULL,
-                                       cache_reservering=0,
-                                       zelfde_fout_pogingen=CASE WHEN ?=1 THEN 0
-                                                            ELSE zelfde_fout_pogingen END
-                        WHERE id=?
-                        """,
-                        (row["percent"] if hervat else 0,
-                         int(bool(replanned and replanned["encoder_changed"])), job_id),
-                    )
-                    conn.commit()
+            if not hervat:
+                try:
+                    remove_job_temporary_output(_settings(request), job_id)
+                except QueueRecoveryError as exc:
+                    raise HTTPException(409, str(exc)) from exc
+            # Herplan, vervangen jobs en de job zelf in één transactie: een 409 of fout
+            # halverwege laat niets half achter (vervolgpunt MG-140 → S5).
+            with database.connection() as conn:
+                if replanned is not None and not mg_service.apply_replan_in(conn, replanned):
+                    raise HTTPException(409, "De job is intussen van status veranderd")
+                for old_id in replaced:
+                    if conn.execute(
+                        "UPDATE job SET status='afgebroken',fout=?,klaar_op=? WHERE id=? "
+                        "AND status='wacht' AND COALESCE(percent,0)=0 AND proces_pid IS NULL",
+                        (f"Vervangen door job {job_id} (naar de GPU); door MediaGuard "
+                         "geannuleerd, niets was gestart", datetime.now(UTC).isoformat(),
+                         old_id),
+                    ).rowcount != 1:
+                        raise HTTPException(409, f"Job {old_id} is intussen gestart of "
+                                            "veranderd; probeer opnieuw")
+                conn.execute(
+                    """
+                    UPDATE job SET status='wacht',fout=NULL,foutsoort=NULL,afbreken_gevraagd=0,
+                                   percent=?,proces_pid=NULL,worker_id=NULL,klaar_op=NULL,
+                                   cache_reservering=0,
+                                   zelfde_fout_pogingen=CASE WHEN ?=1 THEN 0
+                                                        ELSE zelfde_fout_pogingen END
+                    WHERE id=?
+                    """,
+                    (row["percent"] if hervat else 0,
+                     int(bool(replanned and replanned["encoder_changed"])), job_id),
+                )
+                conn.commit()
 
         await asyncio.to_thread(write)
         return {"id": job_id, "status": "wacht", "vervangen": replaced,

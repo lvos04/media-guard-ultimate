@@ -506,18 +506,16 @@ def test_startup_lock_tussen_processen_en_houder_gestorven(pgdb: PgDatabase, pg_
             child.wait(10)
 
 
-# -- CI-poort (pg_domeinen.txt) --------------------------------------------------------------
+# -- CI-poort (opgeruimd in S9) -------------------------------------------------------------
 
-def test_pg_domeinen_lijst_en_poort(tmp_path: Path) -> None:
+def test_pg_domeinen_poort_is_opgeruimd() -> None:
     import conftest
 
-    assert conftest.pg_domeinen()["facade"] == ["test_db_pg.py"]
-    # De poort gaat vanzelf aan zodra de kern zelf PgDatabase gebruikt (ADR-0026).
-    assert conftest.PG_POORT_ACTIEF is (dbmod.Database is PgDatabase)
-    bad = tmp_path / "pg_domeinen.txt"
-    bad.write_text("zonder_globs:\n", encoding="utf-8")
-    with pytest.raises(ValueError):
-        conftest.pg_domeinen(bad)
+    assert not Path(conftest.__file__).with_name("pg_domeinen.txt").exists()
+    assert not hasattr(conftest, "pg_domeinen")
+    assert not hasattr(conftest, "PG_POORT_ACTIEF")
+    toml = (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text("utf-8")
+    assert "pg_open" not in toml
 
 
 # -- ronde 2 ---------------------------------------------------------------------------------

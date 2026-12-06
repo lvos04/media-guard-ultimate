@@ -392,12 +392,10 @@ def test_opruimen_bewaart_laatste_3_en_alle_voortgang(ctx, opt):
     assert ids[0] in left and ids[1] not in left and ids[2] not in left
     rows = ctx.db.fetch_dicts("SELECT status FROM optimization_items WHERE plan_id=?", (ids[0],))
     assert [r["status"] for r in rows] == ["search_sent"]
-    # het nachtonderhoud laat continue plannen aan de lus over (housekeeping volgt in S9 op PG)
-    if ctx.db.DIALECT == "sqlite":
-        from mediaguard.maintenance.housekeeping import prune
+    from mediaguard.maintenance.housekeeping import prune
 
-        prune(ctx)
-        assert ids[0] in {p["id"] for p in _plans(ctx)}
+    prune(ctx)
+    assert ids[0] in {p["id"] for p in _plans(ctx)}
 
 
 async def test_lock_tijdens_grote_ronde(client, ctx, opt, tmp_path):

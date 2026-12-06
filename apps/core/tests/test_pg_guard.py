@@ -17,6 +17,8 @@ from mediaguard.config import Settings
 from mediaguard.db import Database
 from mediaguard.maintenance import preupdate
 
+pytestmark = pytest.mark.sqlite_motor("1.3.8 SQLite alleen-lezen bescherming tegen PG-tokens")
+
 DB_ID, EXPORT_ID = "0b3c2a8e-1111-4c4c-9d9d-000000000001", "7e7e7e7e-2222-4b4b-8a8a-000000000002"
 EXPORT = {"export_id": EXPORT_ID, "geexporteerd_op": "2026-12-03T10:00:00Z", "door": "1.4.0"}
 

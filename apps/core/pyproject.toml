@@ -45,8 +45,7 @@ packages = ["mediaguard"]
 testpaths = ["tests"]
 asyncio_mode = "auto"
 markers = [
-    "pg_open: domein nog niet omgezet naar PostgreSQL (tests/pg_domeinen.txt)",
-    "sqlite_motor(reden): proef van het SQLite-pad binnen een omgezet domein; draait op SQLite",
+    "sqlite_motor(reden): proef van het SQLite-pad buiten PostgreSQL; draait op SQLite",
 ]
 
 [tool.ruff]

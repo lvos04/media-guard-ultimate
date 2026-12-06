@@ -1,7 +1,8 @@
 """Controleer beide richtingen van één upgradebewijs of vergelijk het met het CI-artefact."""
 
+import argparse
+import os
 import re
-import sys
 from pathlib import Path
 
 #: MG-140 (ONTWERP-PG §5.3): de deelproeven die elke poort op PostgreSQL draait, en per vorige
@@ -31,12 +32,14 @@ DEELPROEVEN_PER_POORT = {
 }
 
 
-def pg_bewijs(tekst: str) -> None:
-    """Een kandidaat vanaf 1.4.0, of een die omzet, moet op PostgreSQL draaien en elke deelproef
-    van zijn poort groen tonen, met de schemamelding in beide schemaproeven."""
+def pg_bewijs(tekst: str, *, eis_pg: bool = False) -> None:
+    """Een kandidaat vanaf 1.4.0, een expliciete PG-eis, of een die omzet, moet op
+    PostgreSQL draaien en elke deelproef van zijn poort groen tonen, met de
+    schemamelding in beide schemaproeven."""
     (vorige, versie), = re.findall(r"^## Upgradebewijs (\S+) → (\S+)$", tekst, re.MULTILINE)
     omgezet = tekst.count("\nPostgreSQL: omgezet (database ")
-    if not omgezet and tuple(map(int, versie.split("."))) < (1, 4, 0):
+    verplicht = eis_pg or os.environ.get("MG_EIS_PG_BEWIJS") == "1"
+    if not omgezet and not verplicht and tuple(map(int, versie.split("."))) < (1, 4, 0):
         return
     assert omgezet == 1, f"kandidaat {versie} zette niet (één keer) om naar PostgreSQL"
     for titel in DEELPROEVEN + DEELPROEVEN_PER_POORT.get(vorige, []):
@@ -46,11 +49,11 @@ def pg_bewijs(tekst: str) -> None:
         "schemaproef op PostgreSQL zonder de schemamelding")
 
 
-def vulling(pad: Path) -> dict:
+def vulling(pad: Path, *, eis_pg: bool = False) -> dict:
     tekst = pad.read_text()
     assert "❌" not in tekst, "het upgradebewijs bevat een fout of een afgebroken proef"
     (vorige,) = re.findall(r"^## Upgradebewijs (\S+) → \S+$", tekst, re.MULTILINE)
-    pg_bewijs(tekst)
+    pg_bewijs(tekst, eis_pg=eis_pg)
     # Exact geteld: de MediaGuard-databases (kern en AV1). De 1.3.0-fixture vult veertien extra
     # kerntabellen en de scanbijdragen van de encoder.
     aantal_tabellen = {"1.2.2": 134, "1.3.0": 149, "1.3.1": 149, "1.3.2": 149, "1.3.3": 149,
@@ -114,7 +117,11 @@ def vulling(pad: Path) -> dict:
 
 
 if __name__ == "__main__":
-    lokaal, *andere = map(vulling, map(Path, sys.argv[1:]))
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--eis-pg", action="store_true")
+    parser.add_argument("rapporten", nargs="+", type=Path)
+    opties = parser.parse_args()
+    lokaal, *andere = (vulling(pad, eis_pg=opties.eis_pg) for pad in opties.rapporten)
     assert all(stand == lokaal for stand in andere)
     print(
         f"{len(lokaal)} gevulde tabellen per richting, 0 verloren of gewijzigd buiten de "

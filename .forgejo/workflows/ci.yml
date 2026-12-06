@@ -206,8 +206,10 @@ jobs:
           name: upgradebewijs-rapport
           path: ${{ runner.temp }}/teruggelezen
       - name: Gegevensbehoud in beide exemplaren controleren
+        env:
+          MG_EIS_PG_BEWIJS: "1"
         run: >-
-          python3 tests/upgradehistorie/controleer_rapport.py
+          python3 tests/upgradehistorie/controleer_rapport.py --eis-pg
           "$RUNNER_TEMP/upgradebewijs.md" "$RUNNER_TEMP/teruggelezen/upgradebewijs.md"
 
   encoder-unit:
@@ -264,10 +266,10 @@ jobs:
           docker cp "$id:/opt/mediaguard-encode/app" "$OUDE_ENCODER/app"
           PYTHONPATH="$PWD:$PWD/tests" bash "$GITHUB_WORKSPACE/.forgejo/scripts/als-testgebruiker" python -m pytest -q -s -p no:cacheprovider tests/grenzen_1_2_2.py
 
-  # MG-140 S4: de encoderdomeinen uit services/encoder/tests/pg_domeinen.txt draaien op PostgreSQL 18
-  # (zelfde runtime en wegwerpcluster als de core-job op 3.14); de overige encodertests krijgen pg_open.
+  # MG-140 S9: de volledige encodersuite draait op PostgreSQL 18 (alleen SQLite-facadetests
+  # met ``alleen_sqlite`` slaan het PG-monkeypatch-harnas over).
   encoder-pg:
-    name: encoder op PostgreSQL 18 (domeinen uit pg_domeinen.txt)
+    name: encoder op PostgreSQL 18
     if: github.event_name != 'schedule' && format('{0}', inputs.dagproeven) != 'false'
     runs-on: ubuntu-24.04
     timeout-minutes: 90

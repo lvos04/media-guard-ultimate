@@ -29,6 +29,7 @@ from mediaguard import __version__, jobs
 from mediaguard.audit import audit
 from mediaguard.auth import Principal, require_admin, require_operator, require_viewer
 from mediaguard.context import AppContext, get_app_context
+from mediaguard.db import Error as DbError
 from mediaguard.db import check_schema_versions, utcnow
 from mediaguard.maintenance import preupdate, restore_trial
 from mediaguard.schema import SchemaTooNew
@@ -1081,6 +1082,8 @@ def _mono() -> float:
 
 def _pragma_check(ctx: AppContext, pragma: str) -> bool:
     """Eigen leesverbinding in een werkdraad: houdt de event loop en het schrijfslot vrij."""
+    if on_pg(ctx):
+        return ctx.db.fetch_one("SELECT 1") is not None
     conn = sqlite3.connect(f"file:{ctx.db.path}?mode=ro", uri=True, timeout=30)
     try:
         return conn.execute(f"PRAGMA {pragma}").fetchone()[0] == "ok"
@@ -1098,7 +1101,7 @@ async def database_check(ctx: AppContext) -> dict[str, Any]:
         return cached[1]
     try:
         ok = await asyncio.to_thread(_pragma_check, ctx, "quick_check")
-    except sqlite3.Error as exc:
+    except (sqlite3.Error, DbError) as exc:
         result: dict[str, Any] = {"ok": False, "detail": redact(str(exc))}
     else:
         result = {"ok": ok, "checked_at": utcnow()}

@@ -93,6 +93,7 @@ def test_fixture_heeft_het_schema_van_deze_versie_ui_rondes_wijzigen_geen_datamo
 
 
 # -- de upgrade met de core van nu ---------------------------------------------------------------
+@pytest.mark.sqlite_motor("migreert SQLite-releasefixture in een app-context")
 def test_upgrade_van_de_vorige_release_verliest_niets(tmp_path: Path, monkeypatch) -> None:
     from fastapi.testclient import TestClient
 
@@ -145,6 +146,7 @@ def test_upgrade_van_de_vorige_release_verliest_niets(tmp_path: Path, monkeypatc
 
 
 
+@pytest.mark.sqlite_motor("vult lege SQLite mediaguard.db vanuit upgradebewijs")
 def test_vul_vult_een_lege_database_inert(tmp_path: Path) -> None:
     from mediaguard.app import create_app
     from mediaguard.config import load_settings
@@ -209,6 +211,7 @@ def _app_op_fixture(tmp_path: Path) -> Any:
     return create_app(settings)
 
 
+@pytest.mark.sqlite_motor("controleert SQLite-releasefixture overstap")
 def test_fixture_overstap_is_consistent_en_de_nazorg_is_al_gedaan(tmp_path: Path) -> None:
     """Vervolgpunt S-P2-600 ('job 26 mislukt' in de contracttest): de nazorg na de overstap
     faalde op de fixture met ``assert row is not None`` (migration/cutover.py, post_audit), omdat
@@ -235,6 +238,7 @@ def test_fixture_overstap_is_consistent_en_de_nazorg_is_al_gedaan(tmp_path: Path
         ctx.db.close()
 
 
+@pytest.mark.sqlite_motor("make-aio-fixture bouwt SQLite-releasefixture")
 def test_make_aio_fixture_maakt_dezelfde_soort_fixture(tmp_path: Path) -> None:
     """Het gereedschap voor de volgende fixture (na een release) doet hetzelfde als de
     aangevulde 1.2.2-fixture: open werk in de metadata en in de database, en een voltooide

@@ -28,6 +28,7 @@ async def _loop_vrij(seconden: float) -> float:
     return grootste
 
 
+@pytest.mark.alleen_sqlite  # flock op map (SQLite-pad); PG: test_db_pg.py + onderstaande PG-test
 @pytest.mark.asyncio
 async def test_planner_en_bewaking_wachten_netjes_op_een_bezet_mapslot(tmp_path, caplog,
                                                                        monkeypatch):

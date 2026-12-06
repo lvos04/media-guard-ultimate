@@ -3,7 +3,10 @@ from __future__ import annotations
 import io
 import zipfile
 
+import pytest
 
+
+@pytest.mark.sqlite_motor("SQLite hot-restore vóór PG; PG in test_terugzetten_pg.py")
 def test_backup_create_list_restore(client, ctx):
     ctx.config.set("global", "", "ui.theme", "light", "t")
     meta = client.post("/api/v1/backups").json()
@@ -68,8 +71,13 @@ def test_version_reads_release_manifest_from_repo(client, ctx, monkeypatch):
     assert manifest["upstream"]["sonarr"]["sha"] == "bc54afbdd0e38bdb0fca4785fcf7d7a6af77bf9a"
     assert manifest["upstream"]["radarr"]["sha"] == "a96bf7c3ecb23cb76993770727285dc17a613fbc"
     assert manifest["upstream"]["av1"]["sha"] == "4b31986b8e91bc3d03f5372436e02644efe0c41d"
-    # Het manifest moet de echt toegepaste core-migraties noemen (geen verouderde lijst).
-    assert data["schema_versions"] == manifest["schema_versions"]["core"]
+    from mediaguard.db import PG_MIGRATIONS_DIR
+
+    # Het manifest moet de echt toegepaste core-migraties noemen (of op PG het PG-basisschema).
+    if ctx.db.DIALECT == "postgres":
+        assert data["schema_versions"] == sorted(p.stem for p in PG_MIGRATIONS_DIR.glob("*.sql"))
+    else:
+        assert data["schema_versions"] == manifest["schema_versions"]["core"]
     assert "manifest_warning" not in data
 
 

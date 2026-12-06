@@ -1971,14 +1971,9 @@ def _run_after_postgres(env: dict[str, str], config: Path, stop: threading.Event
     if launcher is not None:
         web = next(spec for spec in specs if spec.name == "web")
         threading.Thread(target=sup._pump, args=(web, launcher.worker.stdout), daemon=True).start()
-    with contextlib.ExitStack() as active:
-        if not recovering and not on_pg:
-            try:
-                active.enter_context(live_core_reader(config / "core"))
-            except (OSError, sqlite3.Error) as exc:
-                print(f"[mediaguard] Kerncontrole voor de diensten mislukt: {exc}", flush=True)
-                return 1
-        code = sup.run()
+    if not recovering:
+        (config / "core" / "hookguard").mkdir(parents=True, exist_ok=True, mode=0o700)
+    code = sup.run()
     for server in probleem:  # pragma: no cover - netwerk
         server.close()
     # alle diensten zijn nu gestopt: een in de app klaargezette terugzetting omwisselen
@@ -1992,17 +1987,6 @@ def _run_after_postgres(env: dict[str, str], config: Path, stop: threading.Event
         for line in apply_staged_restore(config, None, encoder_migrations(env)):
             print(f"[mediaguard] {line}", flush=True)
     return code
-
-
-@contextlib.contextmanager
-def live_core_reader(core: Path):
-    """Houd de actieve WAL en SHM stabiel voor de schemacontrole van encoder en hookwacht."""
-    (core / "hookguard").mkdir(exist_ok=True, mode=0o700)
-    uri = (core / "mediaguard.db").resolve().as_uri() + "?mode=ro"
-    with contextlib.closing(sqlite3.connect(uri, uri=True)) as reader:
-        # Zonder lopende leestransactie kan SQLite ondertussen gewoon checkpointen.
-        reader.execute("SELECT count(*) FROM sqlite_schema").fetchone()
-        yield
 
 
 def apply_staged_restore(config: Path, owner: tuple[int, int] | None,

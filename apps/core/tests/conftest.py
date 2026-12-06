@@ -11,7 +11,6 @@ import subprocess
 import tempfile
 import uuid
 from collections.abc import Iterator
-from fnmatch import fnmatch
 from pathlib import Path
 
 import pytest
@@ -22,47 +21,9 @@ from mediaguard import storage_forecast
 from mediaguard.app import create_app
 from mediaguard.config import load_settings
 
-# -- PostgreSQL-harnas en CI-poort (MG-140 S2a, ontwerp §7) ---------------------------------
-PG_DOMEINEN = Path(__file__).with_name("pg_domeinen.txt")
-PG_OPEN_REDEN = "domein nog niet omgezet"
-#: De poort geldt pas als de kern zelf op PostgreSQL draait (ADR-0026: zolang de code SQLite
-#: gebruikt, is er niets over te slaan).
-PG_POORT_ACTIEF = dbmod.Database is getattr(dbmod, "PgDatabase", None)
+# -- PostgreSQL-harnas (MG-140 S9, ontwerp §7) ----------------------------------------------
 _PG_BIN_KANDIDATEN = ("/usr/lib/postgresql/18/bin",)
-_pg_open_teller = 0
-
-
-def pg_domeinen(path: Path = PG_DOMEINEN) -> dict[str, list[str]]:
-    """``domein: glob glob`` per regel; ``#`` is commentaar."""
-    domeinen: dict[str, list[str]] = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.split("#", 1)[0].strip()
-        if not line:
-            continue
-        name, _, globs = line.partition(":")
-        if not name.strip() or not globs.split():
-            raise ValueError(f"ongeldige regel in {path.name}: {line!r}")
-        domeinen[name.strip()] = globs.split()
-    return domeinen
-
-
-def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    global _pg_open_teller
-    if not PG_POORT_ACTIEF:
-        return
-    globs = [g for patterns in pg_domeinen().values() for g in patterns]
-    skip = pytest.mark.skip(reason=PG_OPEN_REDEN)
-    for item in items:
-        if not any(fnmatch(item.path.name, g) for g in globs):
-            item.add_marker(pytest.mark.pg_open)
-            item.add_marker(skip)
-            _pg_open_teller += 1
-
-
-def pytest_terminal_summary(terminalreporter) -> None:  # type: ignore[no-untyped-def]
-    if PG_POORT_ACTIEF:
-        terminalreporter.write_line(
-            f"pg_open: {_pg_open_teller} tests overgeslagen: {PG_OPEN_REDEN}")
+_STANDAARD_PG_MIGRATIES = dbmod.PG_MIGRATIONS_DIR
 
 
 def _pg_bin() -> Path | None:
@@ -136,59 +97,93 @@ def _pg_mogelijk() -> bool:
         [bindir / "postgres", "--version"], capture_output=True, text=True).stdout
 
 
-def _domeintest_op_pg(item: pytest.Item) -> bool:
-    """Tests van een omgezet domein (alles op de lijst behalve de facade zelf)."""
-    return any(fnmatch(item.path.name, g) for name, globs in pg_domeinen().items()
-               if name != "facade" for g in globs)
+def _maak_core_db(server: str, name: str, template: str = "template0") -> None:
+    import psycopg
+
+    with psycopg.connect(server, autocommit=True) as admin:
+        admin.execute(f'CREATE DATABASE "{name}" TEMPLATE "{template}" ENCODING \'UTF8\' '
+                      "LOCALE_PROVIDER builtin BUILTIN_LOCALE 'C.UTF-8'")  # ontwerp §2.3
+
+
+@pytest.fixture(scope="session")
+def pg_sjabloon(pg_server: str, tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
+    """Eén kern-database met het basisschema als sjabloon voor testapps."""
+    import psycopg
+    from psycopg.conninfo import conninfo_to_dict, make_conninfo
+
+    name = f"core_sjabloon_{uuid.uuid4().hex[:8]}"
+    _maak_core_db(pg_server, name)
+    dsn = make_conninfo(**{**conninfo_to_dict(pg_server), "dbname": name})
+    database = dbmod.PgDatabase(tmp_path_factory.mktemp("sjabloon") / "mediaguard.db", dsn=dsn)
+    try:
+        database.initialize()
+    finally:
+        database.close()
+    try:
+        yield name
+    finally:
+        with psycopg.connect(pg_server, autocommit=True) as admin:
+            admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
 
 
 @pytest.fixture(autouse=True)
 def domein_op_postgres(request: pytest.FixtureRequest,
                        monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """MG-140 S3a: de app van een omgezet domein draait in de test op ``PgDatabase``.
-
-    Alleen in de tests: de kern zelf blijft ``Database`` (SQLite) tot de omzetting (S5/S9).
-    Zonder PostgreSQL 18 draaien deze tests op SQLite, behalve met MG_PG_VERPLICHT=1 (CI 3.14).
-    Per databasepad een eigen PG-database, zodat twee apps in één test elkaar niet raken."""
-    if PG_POORT_ACTIEF or not _domeintest_op_pg(request.node):
-        yield
-        return
+    """MG-140 S9: elke test draait op PostgreSQL (``PgDatabase``), behalve expliciete
+    ``sqlite_motor``-proeven. Zonder PostgreSQL 18 draaien tests op SQLite, tenzij
+    MG_PG_VERPLICHT=1 staat (CI 3.14). Per databasepad een eigen PG-database."""
     if (marker := request.node.get_closest_marker("sqlite_motor")) is not None:
-        # MG-140 S3b: deze proef toetst het SQLite-pad dat tot S5/S9 in productie draait
-        # (SQLite-migraties, releasefixture, back-up tot S7a). Hij draait, niet overgeslagen.
         assert marker.args and marker.args[0], "sqlite_motor vraagt een reden"
         yield
         return
     if not _pg_mogelijk():
         if os.environ.get("MG_PG_VERPLICHT") == "1":
-            pytest.fail("PostgreSQL verplicht (MG_PG_VERPLICHT=1) voor een omgezet domein")
+            pytest.fail("PostgreSQL verplicht (MG_PG_VERPLICHT=1)")
         yield
         return
     import psycopg
     from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
-    server = request.getfixturevalue("pg_server")
+    from mediaguard import app as appmod
+    from mediaguard import event_keys, schema
+
+    server: str | None = None
     namen: dict[Path, str] = {}
 
     def maak(path: Path, **kwargs):  # type: ignore[no-untyped-def]
+        nonlocal server
         path = Path(path).resolve()
+        aangepast = (bool(os.environ.get(schema.AIO_RECOVERY_ENV))
+                     or dbmod.PG_MIGRATIONS_DIR != _STANDAARD_PG_MIGRATIES)
         if path not in namen:
+            server = request.getfixturevalue("pg_server")
+            template = "template0" if aangepast else request.getfixturevalue("pg_sjabloon")
             namen[path] = f"t_{uuid.uuid4().hex[:12]}"
-            with psycopg.connect(server, autocommit=True) as admin:
-                admin.execute(f'CREATE DATABASE "{namen[path]}" TEMPLATE template0 ENCODING '
-                              "'UTF8' LOCALE_PROVIDER builtin BUILTIN_LOCALE 'C.UTF-8'")
+            _maak_core_db(server, namen[path], template)
+        assert server is not None
         dsn = make_conninfo(**{**conninfo_to_dict(server), "dbname": namen[path]})
-        return dbmod.PgDatabase(path, dsn=dsn, **kwargs)
+        if aangepast:
+            return dbmod.PgDatabase(path, dsn=dsn, **kwargs)
 
-    from mediaguard import app as appmod
+        class _SjabloonPgDatabase(dbmod.PgDatabase):
+            def initialize(self, *, pre_update_set: Path | None = None,
+                           encoder_migrations: Path | None = None) -> None:
+                folder = self.path.parent
+                folder.mkdir(parents=True, exist_ok=True)
+                event_keys.ensure_key(event_keys.key_path(folder), dbmod._owner_of(folder))
+                super().initialize(pre_update_set=pre_update_set,
+                                   encoder_migrations=encoder_migrations)
+
+        return _SjabloonPgDatabase(path, dsn=dsn, **kwargs)
 
     monkeypatch.setattr(appmod, "Database", maak)
     try:
         yield
     finally:
-        with psycopg.connect(server, autocommit=True) as admin:
-            for naam in namen.values():
-                admin.execute(f'DROP DATABASE IF EXISTS "{naam}" WITH (FORCE)')
+        if namen and server is not None:
+            with psycopg.connect(server, autocommit=True) as admin:
+                for naam in namen.values():
+                    admin.execute(f'DROP DATABASE IF EXISTS "{naam}" WITH (FORCE)')
 
 
 @pytest.fixture(scope="module", autouse=True)

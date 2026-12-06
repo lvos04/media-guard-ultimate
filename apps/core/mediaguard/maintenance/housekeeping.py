@@ -14,6 +14,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from mediaguard import jobs
+from mediaguard.db import PgDatabase
 from mediaguard.settings_registry import SettingDef
 
 if TYPE_CHECKING:
@@ -23,7 +24,6 @@ LOGGER = logging.getLogger(__name__)
 CATEGORY = "Onderhoud"
 BACKUP_HOUR = 4  # lokale tijd; rustig moment, vast tijdstip (niet 'elke 24 uur na herstart')
 BACKUP_MINUTE = 15
-VACUUM_FREE_RATIO = 0.2
 
 
 def setting_defs() -> list[SettingDef]:
@@ -223,14 +223,14 @@ def run_nightly(ctx: AppContext) -> dict[str, Any]:
                 runner.wake()
     busy = ctx.db.fetch_one("SELECT COUNT(*) AS n FROM jobs WHERE status='running'")
     weekly = datetime.now().weekday() == 6 and not (busy and busy["n"])
-    try:
-        # VACUUM blokkeert alle schrijvers (ook recovery en de hooks): alleen als er echt
-        # veel lege ruimte is, anders hergebruikt SQLite de vrije pagina's gewoon
-        weekly = weekly and ctx.db.free_ratio() >= VACUUM_FREE_RATIO
-        ctx.db.maintenance(vacuum=weekly)
-        result["vacuum"] = weekly
-    except Exception as exc:  # noqa: BLE001
-        LOGGER.warning("database-onderhoud overgeslagen: %s", exc)
+    if isinstance(ctx.db, PgDatabase):
+        try:
+            ctx.db.maintenance(vacuum=weekly)
+            result["vacuum"] = weekly
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.warning("database-onderhoud overgeslagen: %s", exc)
+    else:
+        result["vacuum"] = False
     ctx.state_set("maintenance.last_nightly", {"at": datetime.now(UTC).isoformat(
         timespec="seconds"), **{k: v for k, v in result.items() if k != "pruned"},
         "pruned": result.get("pruned", {})})

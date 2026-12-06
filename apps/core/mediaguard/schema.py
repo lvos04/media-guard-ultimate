@@ -116,7 +116,7 @@ def _text(value: object) -> bool:
 
 
 @contextmanager
-def startup_lock(folder: Path, *, blocking: bool = True, shared: bool = False,
+def startup_lock(folder: Path, *, blocking: bool = True,
                  timeout: float | None = None) -> Iterator[None]:
     """Vergrendel de datamap zonder een nieuw bestand bij een geweigerde start.
 
@@ -124,9 +124,8 @@ def startup_lock(folder: Path, *, blocking: bool = True, shared: bool = False,
     het proces stopt, ook bij een harde stop (kill -9). De descriptor is niet erfelijk
     (O_CLOEXEC), dus een kindproces houdt het nooit vast.
 
-    ``shared``: alleen nog de encoder (zie services/encoder/app/db.py). Exclusief: migratie bij
-    het opstarten, herstel en omwisseling. Gewone kernschrijvers nemen dit slot niet meer
-    (1.3.6); SQLite regelt hen zelf. ``timeout``: zie :data:`LOCK_TIMEOUT_S`."""
+    Exclusief gebruikt bij de omwisseling/herstel van SQLite-sets onder de bewaker
+    (``config_locks``) en bestandswerk op SQLite. ``timeout``: zie :data:`LOCK_TIMEOUT_S`."""
     folder = folder.resolve()
     folders: set[Path] = getattr(_locked, "folders", set())
     _locked.folders = folders
@@ -135,9 +134,9 @@ def startup_lock(folder: Path, *, blocking: bool = True, shared: bool = False,
         return
     fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
-        mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
-        _acquire(fd, folder, mode, blocking, LOCK_TIMEOUT_S if timeout is None else timeout)
-        note = None if shared else _write_note(fd, folder)
+        _acquire(fd, folder, fcntl.LOCK_EX, blocking,
+                 LOCK_TIMEOUT_S if timeout is None else timeout)
+        note = _write_note(fd, folder)
         folders.add(folder)
         try:
             yield
@@ -287,13 +286,12 @@ def _alive(pid: int) -> bool:
 
 @contextmanager
 def startup_locks(core: Path, encode: Path, *, blocking: bool = True,
-                  shared: bool = False, timeout: float | None = None) -> Iterator[None]:
+                  timeout: float | None = None) -> Iterator[None]:
     """Alle ingangen nemen de bestaande mappen in dezelfde volgorde."""
     with ExitStack() as locks:
         for folder in (core, encode):
             if folder.is_dir():
-                locks.enter_context(startup_lock(folder, blocking=blocking, shared=shared,
-                                                 timeout=timeout))
+                locks.enter_context(startup_lock(folder, blocking=blocking, timeout=timeout))
         yield
 
 

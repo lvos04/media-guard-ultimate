@@ -185,7 +185,10 @@ assert d.fetch_one('SELECT min(percent) FROM job')[0] == 90
         str(config),
         str(inst.backup_root),
     ]
-    with aio.live_core_reader(core):
+    (core / "hookguard").mkdir(exist_ok=True, mode=0o700)
+    uri = (core / "mediaguard.db").resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as reader:
+        reader.execute("SELECT count(*) FROM sqlite_schema").fetchone()
         subprocess.run(spec.start_command(), cwd=repo, check=True)
     na = stand()
     assert na[0] == begin[0] and all(row[-1] == 90 for row in na[1])

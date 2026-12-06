@@ -379,6 +379,46 @@ def test_controleer_rapport_eist_de_deelproeven_per_poort(vorige: str) -> None:
     cr.pg_bewijs(f"## Upgradebewijs {vorige} → 1.3.8\n")
 
 
+def test_controleer_rapport_eist_pg_bij_vlag_of_omgevingsvariabele(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import subprocess
+
+    cr = _controleer()
+    zonder_pg = "## Upgradebewijs 1.3.8 → 1.3.8\n"
+    with pytest.raises(AssertionError, match="PostgreSQL"):
+        cr.pg_bewijs(zonder_pg, eis_pg=True)
+    cr.pg_bewijs(_pg_rapport("1.3.8", "1.3.8"), eis_pg=True)
+
+    monkeypatch.setenv("MG_EIS_PG_BEWIJS", "1")
+    with pytest.raises(AssertionError, match="PostgreSQL"):
+        cr.pg_bewijs(zonder_pg)
+    cr.pg_bewijs(_pg_rapport("1.3.8", "1.3.8"))
+
+    rapport = tmp_path / "rapport.md"
+    rapport.write_text(zonder_pg, encoding="utf-8")
+    script = str(ROOT / "tests" / "upgradehistorie" / "controleer_rapport.py")
+    zonder_env = {k: v for k, v in os.environ.items() if k != "MG_EIS_PG_BEWIJS"}
+    met_vlag = subprocess.run(
+        [sys.executable, script, "--eis-pg", str(rapport)],
+        capture_output=True, text=True, env=zonder_env, check=False,
+    )
+    assert met_vlag.returncode != 0 and "PostgreSQL" in met_vlag.stderr
+
+    met_env = subprocess.run(
+        [sys.executable, script, str(rapport)],
+        capture_output=True, text=True, env={**zonder_env, "MG_EIS_PG_BEWIJS": "1"}, check=False,
+    )
+    assert met_env.returncode != 0 and "PostgreSQL" in met_env.stderr
+
+    for pad in (".forgejo/workflows/ci.yml", ".forgejo/workflows/release.yml",
+                ".github/workflows/ci.yml", ".github/workflows/release.yml"):
+        inhoud = (ROOT / pad).read_text("utf-8")
+        regels = [r for r in inhoud.splitlines() if "controleer_rapport.py" in r]
+        assert regels, pad
+        assert all("--eis-pg" in r for r in regels), pad
+        assert "MG_EIS_PG_BEWIJS" in inhoud, pad
+
+
 def test_controleer_rapport_kent_de_deelproeven_van_de_poort() -> None:
     cr = _controleer()
     bron = (ROOT / "scripts" / "upgradebewijs.py").read_text("utf-8")

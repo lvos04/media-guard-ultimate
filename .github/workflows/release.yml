@@ -197,6 +197,7 @@ jobs:
           VERSION: ${{ needs.meta.outputs.version }}
           DIGEST: ${{ needs.aio-image.outputs.digest }}
           VV: ${{ matrix.vorige }}
+          MG_EIS_PG_BEWIJS: "1"
         run: |
           B=deploy/upgradebewijs/vorige-release.json
           python3 scripts/upgradebewijs.py volgorde --vorige-release "$B" --versie "$VERSION"
@@ -206,7 +207,7 @@ jobs:
           python3 scripts/upgradebewijs.py poort --vorige "$vorige" --vorige-versie "$VV" \
             --nieuw "$IMAGE@$DIGEST" --versie "$VERSION" --werkmap "$RUNNER_TEMP/upgradeproef" \
             --rapport "$RUNNER_TEMP/upgradebewijs-$VV.md"
-          python3 tests/upgradehistorie/controleer_rapport.py "$RUNNER_TEMP/upgradebewijs-$VV.md"
+          python3 tests/upgradehistorie/controleer_rapport.py --eis-pg "$RUNNER_TEMP/upgradebewijs-$VV.md"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

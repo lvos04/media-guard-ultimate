@@ -161,8 +161,8 @@ def test_m5_safety_net_keeps_originals_in_direct_mode(ctx):
             "status,size,created_at) VALUES (?,?,?,'move','restorable',?,?)",
             (txn, f"/m/{age_h}.mkv", f"/q/{age_h}.mkv", size, created))
         ctx.db.execute("INSERT INTO quarantine_release_checks(item_id,status,checks_json,"
-                       "checked_at,attempts) VALUES (?,'passed','[]',datetime('now'),1)",
-                       (item,))
+                       "checked_at,attempts) VALUES (?,'passed','[]',?,1)",
+                       (item, now.isoformat()))
     picked = service.purge_candidates(ctx, now=now)
     assert [p["original_path"] for p in picked] == ["/m/60.mkv"]
     assert picked[0]["purge_reason"] == "vangnet verlopen"

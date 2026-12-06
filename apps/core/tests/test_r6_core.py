@@ -126,7 +126,8 @@ def test_n10_check_on_purged_item_is_skipped_and_not_overwritten(ctx, tmp_path):
     txn = _txn(ctx, str(tmp_path / "x.mkv"))
     item = _item(ctx, txn, str(tmp_path / "x.mkv"), str(tmp_path / "q.mkv"), "purged")
     ctx.db.execute("INSERT INTO quarantine_release_checks(item_id,status,checks_json,"
-                   "checked_at,attempts) VALUES (?,'passed','[]',datetime('now'),1)", (item,))
+                   "checked_at,attempts) VALUES (?,'passed','[]',?,1)",
+                   (item, datetime.now(UTC).isoformat()))
     out = release_check.run_check(ctx, item)
     assert out["skipped"] and out["status"] == "passed"
 

@@ -10,6 +10,8 @@ import pytest
 from app.config import settings
 from app.db import Database
 
+pytestmark = pytest.mark.alleen_sqlite  # SQLite-facade; PG: test_db_pg.py
+
 
 def test_migraties_zijn_herhaalbaar(tmp_path: Path) -> None:
     roots = {name: tmp_path / name for name in ("cache", "work", "config", "backups")}

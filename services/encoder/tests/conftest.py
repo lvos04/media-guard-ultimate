@@ -8,7 +8,6 @@ import tempfile
 import time
 import uuid
 from collections.abc import Iterator
-from fnmatch import fnmatch
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -30,58 +29,16 @@ FIXTURE_SCRIPT = ENCODER_ROOT / "tests" / "fixtures" / "maak-testbestanden.sh"
 _FIXTURE_AGE_SECONDS = 2 * 3600
 
 
-# ── PostgreSQL-harnas en CI-poort (MG-140 S4, ontwerp §7) ─────────────────────────────────
-# MG_ENCODE_OP_PG=1: de testbestanden uit pg_domeinen.txt draaien op PostgreSQL (elke
-# ``Database(...)`` in de test wordt een PgDatabase op een eigen, verse database); de overige
-# tests krijgen de marker pg_open en worden overgeslagen, met een teller in de samenvatting.
-# Zonder die variabele draait alles op SQLite, zoals de encoder in productie (tot S5).
-PG_DOMEINEN = Path(__file__).with_name("pg_domeinen.txt")
-PG_OPEN_REDEN = "domein nog niet omgezet"
+# ── PostgreSQL-harnas (MG-140 S9, ontwerp §7) ──────────────────────────────────────────────
+# MG_ENCODE_OP_PG=1: elke encodertest draait op PostgreSQL (``PgDatabase`` op een eigen, verse
+# database), behalve expliciete ``alleen_sqlite``-proeven. Zonder die variabele draait alles
+# op SQLite (``encoder-unit`` voor de SQLite-facade en terugvalproeven).
 PG_MODUS = os.environ.get("MG_ENCODE_OP_PG") == "1"
 _PG_BIN_KANDIDATEN = ("/usr/lib/postgresql/18/bin",)
-_pg_open_teller = 0
-
-
-def pg_domeinen(path: Path = PG_DOMEINEN) -> dict[str, list[str]]:
-    """``domein: glob glob`` per regel; ``#`` is commentaar."""
-    domeinen: dict[str, list[str]] = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.split("#", 1)[0].strip()
-        if not line:
-            continue
-        name, _, globs = line.partition(":")
-        if not name.strip() or not globs.split():
-            raise ValueError(f"ongeldige regel in {path.name}: {line!r}")
-        domeinen[name.strip()] = globs.split()
-    return domeinen
-
-
-def _op_pg(item: pytest.Item) -> bool:
-    globs = [g for patterns in pg_domeinen().values() for g in patterns]
-    return any(fnmatch(item.path.name, g) for g in globs)
-
-
-def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    global _pg_open_teller
-    if not PG_MODUS:
-        return
-    skip = pytest.mark.skip(reason=PG_OPEN_REDEN)
-    for item in items:
-        if not _op_pg(item):
-            item.add_marker(pytest.mark.pg_open)
-            item.add_marker(skip)
-            _pg_open_teller += 1
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    config.addinivalue_line("markers", "pg_open: domein nog niet op PostgreSQL (MG-140)")
     config.addinivalue_line("markers", "alleen_sqlite: proef van het SQLite-bestand zelf")
-
-
-def pytest_terminal_summary(terminalreporter: Any) -> None:
-    if PG_MODUS:
-        terminalreporter.write_line(
-            f"pg_open: {_pg_open_teller} tests overgeslagen: {PG_OPEN_REDEN}")
 
 
 def _pg_bin() -> Path | None:
@@ -186,8 +143,7 @@ def _encoder_op_pg(request: pytest.FixtureRequest,
                    monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """In PG-modus: elke ``Database(...)`` van deze test wordt een PgDatabase; per databasepad
     een verse database (gekopieerd uit het sjabloon met het basisschema)."""
-    if (not PG_MODUS or request.node.get_closest_marker("pg_open")
-            or request.node.get_closest_marker("alleen_sqlite")):
+    if not PG_MODUS or request.node.get_closest_marker("alleen_sqlite"):
         yield
         return
     import app.cli  # noqa: F401 - laden, zodat hun Database-naam mee omgezet wordt
