@@ -676,6 +676,44 @@ def meet_pg(config: Path) -> dict[str, Any]:
         return {"databases": {"/".join(export.BESTANDEN[s]): meet_db(p) for s, p in paden.items()}}
 
 
+#: een migratie die geen enkele versie kent (schemaproef op PostgreSQL, PG → PG)
+TOEKOMSTIG_PG = {
+    "core": "INSERT INTO core.schema_migrations (version, applied_at) "
+            "VALUES ('__upgradebewijs_toekomstig__', 'fixture')",
+    "encode": "INSERT INTO encode.schema_versie (versie, naam, toegepast_op) "
+              "VALUES (999999, 'toekomstig', 'fixture')",
+}
+
+
+def meet_pg_los(config: Path, toekomstig: str | None = None) -> dict[str, Any]:
+    """In een hulpcontainer (als 568, de app gestopt): PostgreSQL van ``config`` zelf starten,
+    meten met :func:`meet_pg` en netjes stoppen. Zo hoort de meting bij precies de gestopte stand
+    (de snapshot), zonder schrijvende diensten ernaast. ``toekomstig``: eerst een migratie die
+    geen versie kent in dat schema zetten (schemaproef PG → PG)."""
+    import psycopg
+    from mediaguard.pg.cluster import ADMIN, Cluster
+
+    cluster = Cluster.from_env({**os.environ, "MG_AIO_CONFIG": str(config)})
+    cluster.prepare()
+    with tempfile.TemporaryFile() as log:
+        proc = subprocess.Popen(cluster.argv(), stdout=log, stderr=subprocess.STDOUT)
+        try:
+            if not cluster.wait_ready(120, alive=lambda: proc.poll() is None):
+                log.seek(0)
+                raise RuntimeError("PostgreSQL start niet: "
+                                   + log.read().decode(errors="replace")[-800:])
+            if toekomstig:
+                with psycopg.connect(cluster.dsn(ADMIN, connect_timeout=5), autocommit=True) as pg:
+                    pg.execute(TOEKOMSTIG_PG[toekomstig])
+            meting = meet_pg(config)
+        finally:
+            proc.send_signal(2)  # SIGINT: fast shutdown met checkpoint
+            code = proc.wait(timeout=120)
+    if code != 0:
+        raise RuntimeError(f"PostgreSQL stopte niet netjes (exitcode {code})")
+    return meting
+
+
 def pg_info(config: Path) -> dict[str, Any]:
     """``token_info`` plus (als PostgreSQL bereikbaar is) ``pg_meta`` en de databases."""
     uit = token_info(config)
@@ -985,6 +1023,9 @@ class Poort:
         self.basis = f"http://127.0.0.1:{args.poort}"
         self.log: list[str] = []
         self.pg = False
+        #: PG → PG: de vorige release (vanaf 1.4.0) draait zelf al op PostgreSQL
+        self.vorige_pg = False
+        self.vorige_db_id: str | None = None
 
     def stap(self, tekst: str) -> None:
         print(f"[upgradebewijs] {tekst}", flush=True)
@@ -1129,6 +1170,35 @@ print(json.dumps(controleer_bestanden(Path("/mnt"), sys.argv[1])))
         meting: dict[str, Any] = json.loads(tekst)
         return meting
 
+    def meet_pg_los(self, config: str, uit: str, *,
+                    toekomstig: str | None = None) -> dict[str, Any]:
+        """:func:`meet_pg_los` in een hulpcontainer van de kandidaat (de app gestopt). Altijd de
+        kandidaat: zo meet hetzelfde instrument vóór en na de upgrade."""
+        opties = ("--toekomstig", toekomstig) if toekomstig else ()
+        tekst = _docker("run", "--rm", "--user", str(APP_UID), "--network", "none",
+                        "--entrypoint", "/opt/venv/bin/python", "-e", "MG_PG_SOCKET_DIR=/tmp/mg-pg",
+                        "-v", f"{self.werk}:/mnt", "-v", f"{Path(__file__).resolve().parent}:/s:ro",
+                        self.a.nieuw, "/s/upgradebewijs.py", "meet-pg-los", "--config",
+                        f"/mnt/{config}", *opties, timeout=900)
+        (self.werk / uit).write_text(tekst, encoding="utf-8")
+        meting: dict[str, Any] = json.loads(tekst)
+        return meting
+
+    def koppel_sqlite(self, bron: str, doel: str) -> None:
+        """PG → PG: een ZFS-snapshot terugzetten behoudt dev en inode van de (sinds de omzetting
+        ongewijzigde) SQLite-bestanden; een kopie met ``cp -a`` niet, en dan past het token niet
+        meer (conflict, §3.3). Daarom worden de live SQLite-bestanden in de kopie harde links naar
+        die van ``bron``, na een bytevergelijking (verschil of ontbrekend bestand: fout)."""
+        regels = []
+        for rel in SQLITE_LIVE.values():
+            a, b = f"/mnt/{bron}/{rel}", f"/mnt/{doel}/{rel}"
+            regels.append(f"if [ -e {a} ] || [ -e {b} ]; then cmp -s {a} {b} || exit 3; "
+                          f"ln -f {a} {b}; fi")
+        try:
+            self.shell("set -e; " + "; ".join(regels))
+        except RuntimeError as exc:
+            raise RuntimeError(f"SQLite-bestanden in {doel} wijken af van {bron}: {exc}") from exc
+
     def stil_na(self, tekst: str, uit: str) -> tuple[dict[str, Any], list[str]]:
         """De probleempagina met ``tekst`` blijft staan en PostgreSQL blijft gelijk over meer dan
         één bewakingsronde (elke 30 s): de diensten blijven gestopt (§5.3 stap 4). Geeft de eerste
@@ -1143,6 +1213,13 @@ print(json.dumps(controleer_bestanden(Path("/mnt"), sys.argv[1])))
 
     def op_pg(self) -> bool:
         return self.shell(f"test -e /mnt/config/{TOKEN_HOOFD} && echo pg || true") == "pg"
+
+    def vorige_op_pg(self) -> bool:
+        """Na de eerste start van de vorige release op de fixture: liggen er
+        omzettingstokenbestanden, dan zette die release zelf om naar PostgreSQL (vanaf 1.4.0) en
+        is dit een poort PG → PG. Of ze geldig zijn, toetst :meth:`nulmeting_pg` (anders rood)."""
+        info = self.token_buiten()
+        return bool(info.get("hoofd") or info.get("kopie"))
 
     def sessie(self, fixture: dict[str, Any]) -> dict[str, str]:
         code, login, cookies = _http(f"{self.basis}/api/v1/auth/login",
@@ -1323,7 +1400,9 @@ print(json.dumps(controleer_bestanden(Path("/mnt"), sys.argv[1])))
                        f" && cp -a {bron}/config /mnt/config-schemaproef"
                        f" && cp -a {bron}/work /mnt/work-schemaproef"
                        f" && cp -a {bron}/data /mnt/data-schemaproef")
-            if proef != "vorige":
+            if self.vorige_pg:
+                self.koppel_sqlite("herstelpunt/config", "config-schemaproef")
+            if proef != "vorige" and not self.vorige_pg:
                 pad, sql = {
                     "core": ("core/mediaguard.db", "INSERT INTO schema_migrations VALUES "
                              "('__upgradebewijs_toekomstig__', 'fixture')"),
@@ -1334,10 +1413,18 @@ print(json.dumps(controleer_bestanden(Path("/mnt"), sys.argv[1])))
                           "db.execute(sys.argv[2]); db.commit(); db.close()",
                           f"/mnt/config-schemaproef/{pad}", sql, als=str(APP_UID))
             voor = self.meet("config-schemaproef", f"meting-schema-{proef}-voor.json", intern=True)
+            if self.vorige_pg:
+                # PG → PG: de onbekende migratie gaat in PostgreSQL; kern en AV1 uit PostgreSQL
+                voor = vervang_mg(voor, self.meet_pg_los(
+                    "config-schemaproef", f"meting-schema-pg-{proef}-voor.json", toekomstig=proef))
             boom_voor = self.schema_mapboom() if proef != "vorige" else {}
             image = self.a.vorige if proef == "vorige" else self.a.nieuw
             state, body, restarts = self.schema_probe(image, proef)
             na = self.meet("config-schemaproef", f"meting-schema-{proef}-na.json", intern=True)
+            if self.vorige_pg:
+                boom_na = self.schema_mapboom()  # vóór de meting: die start PostgreSQL zelf
+                na = vervang_mg(na, self.meet_pg_los("config-schemaproef",
+                                                     f"meting-schema-pg-{proef}-na.json"))
             wijzigingen = gewijzigde_tabellen(voor, na)
             # de probleempagina van de bewaker (503) is de gezondheidsstatus 'down'
             status_ = "down" if "html" in body else body.get("status")
@@ -1366,8 +1453,15 @@ print(json.dumps(controleer_bestanden(Path("/mnt"), sys.argv[1])))
                 _, open_fouten = open_werk_regel(voor, na)
                 fouten += open_fouten
             else:
-                boom_na = self.schema_mapboom()
+                if not self.vorige_pg:
+                    boom_na = self.schema_mapboom()
                 veranderd, sqlite = boomverschillen(boom_voor, boom_na, set(voor["databases"]))
+                cluster = []
+                if self.vorige_pg:
+                    # Starten en stoppen van PostgreSQL verandert bestanden van het cluster (WAL,
+                    # configuratie, statistiek); de inhoud bewijst de vergelijking voor == na.
+                    cluster = [p for p in veranderd if p.startswith("config/core/postgres/")]
+                    veranderd = [p for p in veranderd if p not in cluster]
                 regels.append(f"  SQLite-hulpbestanden gewijzigd: {', '.join(sqlite) or 'geen'}.")
                 # Zoals vóór PostgreSQL: core draait alleen-lezen en health geeft 503 met
                 # reason_code schema_nieuwer en de schemamelding (S7d: in herstelmodus "1" start
@@ -1375,7 +1469,14 @@ print(json.dumps(controleer_bestanden(Path("/mnt"), sys.argv[1])))
                 melding = str(body.get("message", "")) + html.unescape(body.get("html", ""))
                 goed = (body.get("reason_code") == "schema_nieuwer"
                         and SCHEMA_TE_NIEUW in melding and "cluster-weggooien" not in melding)
-                if self.pg:
+                if self.vorige_pg:
+                    regels.append(f"  Health: 503 met reason_code {body.get('reason_code')}; "
+                                  f"schemamelding: {'ja' if goed else 'nee'}; inhoud (kern en "
+                                  f"AV1 uit PostgreSQL) vóór en na gelijk: "
+                                  f"{'ja' if voor == na else 'nee'}; clusterbestanden gewijzigd "
+                                  "door starten en stoppen: "
+                                  f"{len(cluster)}.")
+                elif self.pg:
                     nieuw_pg = [p for p in veranderd if p not in boom_voor and p.startswith(PG_PADEN)]
                     regels.append(f"  Health: 503 met reason_code {body.get('reason_code')}; "
                                   f"schemamelding: {'ja' if goed else 'nee'}; nieuwe "
@@ -1421,7 +1522,14 @@ print(json.dumps(controleer_bestanden(Path("/mnt"), sys.argv[1])))
         info = self.pg_info()
         f_tok, token = token_controle(info, export=False)
         fouten += [f"token na de omzetting: {f}" for f in f_tok]
-        if OMZETTING_BEGINT not in self.logs(volledig=True):
+        if self.vorige_pg:
+            # PG → PG: de kandidaat neemt het cluster van de vorige release over, zonder omzetting
+            if OMZETTING_BEGINT in self.logs(volledig=True):
+                fouten.append("de eerste start van de kandidaat zette opnieuw om (PG → PG)")
+            if token.get("database_id") != self.vorige_db_id:
+                fouten.append(f"database_id {token.get('database_id')!r} is niet dat van de "
+                              f"vorige release ({self.vorige_db_id!r})")
+        elif OMZETTING_BEGINT not in self.logs(volledig=True):
             fouten.append("de eerste start van de kandidaat zette niet om naar PostgreSQL")
         meta = info.get("meta") or {}
         if not meta.get("klaar") or meta.get("database_id") != token.get("database_id"):
@@ -1442,6 +1550,12 @@ print(json.dumps(controleer_bestanden(Path("/mnt"), sys.argv[1])))
         if not onaangeroerd:
             fouten.append("de SQLite-bestanden van MediaGuard zijn veranderd door de kandidaat")
         regels = [
+            f"PostgreSQL → PostgreSQL: de vorige release draaide al op PostgreSQL (database "
+            f"{token.get('database_id', '?')}); tokenbestanden volgens het contract: "
+            f"{'ja' if not f_tok else 'nee'}; geen nieuwe omzetting bij de eerste start; drie "
+            "herstarts met readback, zonder nieuwe omzetting en met ongewijzigde tokenbestanden. "
+            "De tabellen hierboven zijn PostgreSQL (na de derde herstart) tegen PostgreSQL van de "
+            "vorige release (nulmeting)." if self.vorige_pg else
             f"PostgreSQL: omgezet (database {token.get('database_id', '?')}); tokenbestanden "
             f"volgens het contract: {'ja' if not f_tok else 'nee'}; drie herstarts met readback, "
             "zonder nieuwe omzetting en met ongewijzigde tokenbestanden. De tabellen hierboven "
@@ -1556,6 +1670,11 @@ print(json.dumps(controleer_bestanden(Path("/mnt"), sys.argv[1])))
             self._proeven_138(fixture, sqlite_voor, markers, bewijs, sectie, rb, token, omgezet)
         if self.a.vorige_versie == "1.3.6":
             self._proeven_136(fixture, markers, bewijs, sectie, rb, token, omgezet)
+        if self.vorige_pg:
+            self._proeven_6b(fixture, db_id, bewijs, sectie, rb, token, omgezet, alleen_lezen=False)
+            # 7 (initdb, omzetting) bestaat niet bij PG → PG: de stand van vóór de upgrade is al
+            # omgezet, de kandidaat maakt geen cluster en zet niets om (pg_upgrade bewijst dat).
+            return alle, "\n".join(tekst) + "\n"
 
         # -- 7 (initdb, omzetting): harde stop op een kopie van de stand van vóór de upgrade
         for soort, bewijsregel in (("initdb", "onvolledige initdb (data.tmp) opgeruimd"),
@@ -1716,9 +1835,14 @@ print(json.dumps(controleer_bestanden(Path("/mnt"), sys.argv[1])))
                  "een gezonde 1.3.8 schrijft bij elke start zelf (gezondheidscontrole van "
                  "Sonarr/Radarr) en is dan de schrijvende 1.3.8 van deelproef 5.")
         sectie("Deelproef 5 en 4b: export ingetrokken, 1.3.8 weer alleen-lezen", f, r)
+        self._proeven_6b(fixture, tok.get("database_id"), bewijs, sectie, rb, token, omgezet,
+                         alleen_lezen=True)
 
-        # -- 6b: tokenbestanden weg of beschadigd, en een herstelbundel
-        db_id = tok.get("database_id")
+    def _proeven_6b(self, fixture: dict[str, Any], db_id: Any, bewijs: Any, sectie: Any, rb: Any,
+                    token: Any, omgezet: Any, *, alleen_lezen: bool) -> None:
+        """6b: tokenbestanden weg of beschadigd, en een herstelbundel. ``alleen_lezen``: de
+        vorige release is 1.3.8 en moet daarbij alleen-lezen blijven. Bij PG → PG start de vorige
+        release hier niet (die herstelt het hoofdbestand zelf): de kandidaat moet het doen."""
         for soort, script in (
                 ("weg", f"rm /mnt/config/{TOKEN_HOOFD}"),
                 ("beschadigd", f"printf '{{kapot' > /mnt/config/{TOKEN_HOOFD} && "
@@ -1728,9 +1852,11 @@ print(json.dumps(controleer_bestanden(Path("/mnt"), sys.argv[1])))
             f, r = [], []
             sqlite_6 = self.token_buiten()["sqlite"]
             self.shell(script)
-            self.start(self.a.vorige, wacht="alleen-lezen")
-            self.stop()
-            f += gelijk(f"1.3.8 met hoofdbestand {soort}", sqlite_6)
+            if alleen_lezen:
+                self.start(self.a.vorige, wacht="alleen-lezen")
+                self.stop()
+                if self.token_buiten()["sqlite"] != sqlite_6:
+                    f.append(f"1.3.8 met hoofdbestand {soort}: de SQLite-bestanden zijn veranderd")
             self.start(self.a.nieuw)
             f += rb(self.a.versie) + omgezet(False)
             f_t, tok, _ = token(False)
@@ -1741,8 +1867,14 @@ print(json.dumps(controleer_bestanden(Path("/mnt"), sys.argv[1])))
             f += fb
             r.append(regel)
             self.stop()
+            if not alleen_lezen and self.token_buiten()["sqlite"] != sqlite_6:
+                f.append(f"kandidaat met hoofdbestand {soort}: de SQLite-bestanden zijn veranderd")
             r.append(f"- Hoofdbestand {soort}: 1.3.8 alleen-lezen, SQLite onaangeroerd; de "
-                     "kandidaat schrijft het hoofdbestand opnieuw (byte-gelijk aan de kopie).")
+                     "kandidaat schrijft het hoofdbestand opnieuw (byte-gelijk aan de kopie)."
+                     if alleen_lezen else
+                     f"- Hoofdbestand {soort}: de kandidaat schrijft het hoofdbestand opnieuw "
+                     "(byte-gelijk aan de kopie), zelfde database_id, geen nieuwe omzetting; "
+                     "SQLite onaangeroerd.")
             sectie(f"Deelproef 6b: hoofdbestand {soort}", f, r)
 
         self.stap("deelproef 6b: herstelbundel terugzetten")
@@ -1840,33 +1972,30 @@ print(json.dumps(controleer_bestanden(Path("/mnt"), sys.argv[1])))
                  f"van daarvoor bewaard als {', '.join(voor_dbs) or 'niets'}.")
         sectie("Deelproef 5b: keuze sqlite", f, r)
 
-    def run(self) -> tuple[list[str], str]:
-        fixture_sql, fixture = kies_fixture(Path(self.a.fixtures), self.a.vorige_versie)
-        uitz = json.loads(Path(self.a.uitzonderingen).read_text("utf-8"))
-        self.stap(f"fixture {fixture_sql.name}: {fixture['version']}, "
-                  f"{len(fixture['schema_versions'])} migraties")
-        if self.werk.exists() and any(self.werk.iterdir()):
-            raise RuntimeError(f"werkmap {self.werk} is niet leeg")
+    def inrichten(self, fixture_sql: Path, fixture: dict[str, Any], *, av1: bool = False) -> None:
+        """De proefmappen uit de fixture (568, zoals op TrueNAS). ``av1`` (PG → PG): ook de
+        AV1-database als SQLite met de migraties van de vorige release, gevuld, zodat de vorige
+        release kern én AV1 bij zijn eerste start zelf omzet naar PostgreSQL."""
         for d in ("config/core", "work", "data/media", "data/downloads"):
             (self.werk / d).mkdir(parents=True, exist_ok=True)
+        if av1:
+            (self.werk / "config" / "encode").mkdir()
         kern = self.werk / "config" / "core" / "mediaguard.db"
         herstel(fixture_sql, kern)
         maak_bestandsproef(self.werk, kern)
         self.shell(f"chown -R {APP_UID}:{APP_UID} /mnt/config /mnt/work /mnt/data")
-        fouten: list[str] = []
-        verwacht_open = fixture.get("open_overdrachten")
-        if verwacht_open:
+        if av1:
+            self.hulp("-c", "import contextlib, os, sqlite3, sys\n"
+                      "from mediaguard.maintenance.preupdate import encoder_migrations\n"
+                      "from mediaguard.pg.legacy_sqlite import migreer_encoder\n"
+                      "with contextlib.closing(sqlite3.connect(sys.argv[1])) as db:\n"
+                      "    migreer_encoder(db, encoder_migrations(os.environ))\n",
+                      "/mnt/config/encode/app.db", als=str(APP_UID))
+            self.vul_av1()
+        if fixture.get("open_overdrachten"):
             self.configureer_proefkoppeling()
-        # 1. vorige release op de fixture; de AV1-database maakt hij zelf, daarna vullen
-        self.stap(f"vorige release starten: {self.a.vorige}")
-        self.start(self.a.vorige)
-        self.stop()
-        if isinstance(verwacht_open, int):
-            na_eerste_stop = open_werk(self.meet("config", "na-eerste-stop.json"))
-            self.stap(f"open overdrachten na eerste stop: {na_eerste_stop}")
-            if na_eerste_stop != verwacht_open:
-                fouten.append(f"na eerste stop: {na_eerste_stop} open overdracht(en), "
-                              f"fixture verwacht {verwacht_open}")
+
+    def vul_av1(self) -> None:
         uit = self.hulp("/s/upgradebewijs.py", "vul", "--db", "/mnt/config/encode/app.db",
                         "--profiel", "encode", als=str(APP_UID))
         self.stap(f"AV1-database gevuld: {uit}")
@@ -1877,12 +2006,80 @@ print(json.dumps(controleer_bestanden(Path("/mnt"), sys.argv[1])))
         if not gevuld:
             raise RuntimeError(f"AV1-database niet gevuld (uitkomst: {uit[:300]!r}): zonder "
                                "gevulde database is er niets te bewijzen")
-        # 2. vorige release opnieuw: accepteert de gevulde databases en vindt alles terug
+
+    def nulmeting_pg(self, fixture_sql: Path,
+                     fixture: dict[str, Any]) -> tuple[dict[str, Any], list[str], list[str]]:
+        """PG → PG: de vorige release zette de fixture bij zijn eerste start zelf om (geldige
+        tokenbestanden). Zijn AV1-database ontstaat dan leeg in PostgreSQL. Daarom opnieuw
+        inrichten met een gevulde AV1-database (SQLite, migraties van de vorige release): de
+        vorige release zet kern en AV1 zelf om, zoals bij een gebruiker die van 1.3.x kwam. De
+        nulmeting komt uit PostgreSQL (kern en AV1) en de SQLite van de forks, met de vorige
+        release gestopt (dezelfde stand als de snapshot)."""
+        fouten: list[str] = []
+        f_tok, _tok = token_controle(self.token_buiten(), export=False)
+        fouten += [f"vorige release, eerste start: token: {f}" for f in f_tok]
+        self.vorige_pg = True
+        self.stap("de vorige release draait op PostgreSQL: PG → PG; opnieuw inrichten met een "
+                  "gevulde AV1-database")
+        self.shell("rm -rf /mnt/config /mnt/work /mnt/data")
+        self.inrichten(fixture_sql, fixture, av1=True)
+        self.start(self.a.vorige)
+        if OMZETTING_BEGINT not in self.logs(volledig=True):
+            fouten.append("vorige release: zette de gevulde fixture niet om naar PostgreSQL")
+        self.stop()
+        verwacht_open = fixture.get("open_overdrachten")
+        if isinstance(verwacht_open, int):
+            na_eerste_stop = open_werk(self.meet_pg_los("config", "na-eerste-stop-pg.json"))
+            self.stap(f"open overdrachten na eerste stop (PostgreSQL): {na_eerste_stop}")
+            if na_eerste_stop != verwacht_open:
+                fouten.append(f"na eerste stop: {na_eerste_stop} open overdracht(en), "
+                              f"fixture verwacht {verwacht_open}")
         self.start(self.a.vorige)
         self.lees_radarr_naamgeving()
         fouten += [f"vorige release: {p}" for p in self.readback(fixture, self.a.vorige_versie)]
         self.stop()
-        voor = self.meet("config", "meting-voor.json")
+        f_tok, tok = token_controle(self.token_buiten(), export=False)
+        fouten += [f"vorige release: token: {f}" for f in f_tok]
+        self.vorige_db_id = tok.get("database_id")
+        voor = vervang_mg(self.meet("config", "meting-voor.json"),
+                          self.meet_pg_los("config", "meting-pg-voor.json"))
+        return voor, fouten, [
+            f"Nulmeting PostgreSQL → PostgreSQL: de vorige release {self.a.vorige_versie} zette "
+            f"kern en AV1 zelf om (database {self.vorige_db_id}); kern en AV1 gemeten in "
+            "PostgreSQL, de forks in SQLite, met de vorige release gestopt."]
+
+    def run(self) -> tuple[list[str], str]:
+        fixture_sql, fixture = kies_fixture(Path(self.a.fixtures), self.a.vorige_versie)
+        uitz = json.loads(Path(self.a.uitzonderingen).read_text("utf-8"))
+        self.stap(f"fixture {fixture_sql.name}: {fixture['version']}, "
+                  f"{len(fixture['schema_versions'])} migraties")
+        if self.werk.exists() and any(self.werk.iterdir()):
+            raise RuntimeError(f"werkmap {self.werk} is niet leeg")
+        self.inrichten(fixture_sql, fixture)
+        fouten: list[str] = []
+        verwacht_open = fixture.get("open_overdrachten")
+        # 1. vorige release op de fixture; de AV1-database maakt hij zelf, daarna vullen
+        self.stap(f"vorige release starten: {self.a.vorige}")
+        self.start(self.a.vorige)
+        self.stop()
+        regels_vorige: list[str] = []
+        if self.vorige_op_pg():
+            voor, f_vorige, regels_vorige = self.nulmeting_pg(fixture_sql, fixture)
+            fouten += f_vorige
+        else:
+            if isinstance(verwacht_open, int):
+                na_eerste_stop = open_werk(self.meet("config", "na-eerste-stop.json"))
+                self.stap(f"open overdrachten na eerste stop: {na_eerste_stop}")
+                if na_eerste_stop != verwacht_open:
+                    fouten.append(f"na eerste stop: {na_eerste_stop} open overdracht(en), "
+                                  f"fixture verwacht {verwacht_open}")
+            self.vul_av1()
+            # 2. vorige release opnieuw: accepteert de gevulde databases en vindt alles terug
+            self.start(self.a.vorige)
+            self.lees_radarr_naamgeving()
+            fouten += [f"vorige release: {p}" for p in self.readback(fixture, self.a.vorige_versie)]
+            self.stop()
+            voor = self.meet("config", "meting-voor.json")
         # Zonder volledige nulmeting valt er niets te bewijzen.
         fouten += self.bestanden("")
         fouten += dekking(voor, fixture)
@@ -1891,6 +2088,8 @@ print(json.dumps(controleer_bestanden(Path("/mnt"), sys.argv[1])))
             return fouten, rapport("Nulmeting upgradebewijs", fouten, [], [])
         # zoals een ZFS-snapshot vóór de update (terugzetten = vorige image + deze snapshot)
         self.shell("mkdir /mnt/herstelpunt && cp -a /mnt/config /mnt/work /mnt/data /mnt/herstelpunt/")
+        if self.vorige_pg:  # het volledige /config met het cluster, de vorige release gestopt
+            self.koppel_sqlite("config", "herstelpunt/config")
         # 3. nieuwe release op dezelfde mappen
         sqlite_voor = self.token_buiten()["sqlite"]
         self.stap(f"nieuwe release starten: {self.a.nieuw}")
@@ -1918,24 +2117,42 @@ print(json.dumps(controleer_bestanden(Path("/mnt"), sys.argv[1])))
         f_upg += open_upg
         fouten += [f"upgrade: {f}" for f in f_upg]
         tekst = rapport(f"Upgradebewijs {fixture['version']} → {self.a.versie}", f_upg, toegepast,
-                        overzicht, [regel_upg, *regels_pg])
+                        overzicht, [regel_upg, *regels_vorige, *regels_pg])
         # 4. terugzetten = vorige image + snapshot van vóór de update (contract §2.3 regel 7a)
         self.stap("terugzetten: vorige release op de snapshot van vóór de update")
         self.shell("set -e; for d in config work data; do "
                    'cp -a "/mnt/herstelpunt/$d" "/mnt/$d-snapshot"; done')
+        if self.vorige_pg:
+            self.koppel_sqlite("herstelpunt/config", "config-snapshot")
         self.start(self.a.vorige, config="config-snapshot")
         fouten += [f"terugzetten: {p}" for p in self.readback(fixture, self.a.vorige_versie)]
+        opnieuw_omgezet = self.vorige_pg and OMZETTING_BEGINT in self.logs(volledig=True)
         self.stop()
         terug = self.meet("config-snapshot", "meting-terug.json")
+        f_pg_terug: list[str] = []
+        regels_terug: list[str] = []
+        if self.vorige_pg:
+            f_tok, tok = token_controle(self.token_buiten("config-snapshot"), export=False)
+            f_pg_terug += [f"token: {f}" for f in f_tok]
+            if opnieuw_omgezet:
+                f_pg_terug.append("de vorige release zette de snapshot opnieuw om")
+            if tok.get("database_id") != self.vorige_db_id:
+                f_pg_terug.append("ander database_id dan vóór de upgrade")
+            terug = vervang_mg(terug, self.meet_pg_los("config-snapshot", "meting-pg-terug.json"))
+            regels_terug.append(
+                f"Terugzetten op PostgreSQL: de vorige release start op de snapshot (/config met "
+                f"het cluster, gemaakt met de vorige release gestopt) op PostgreSQL (database "
+                f"{tok.get('database_id', '?')}), zonder nieuwe omzetting; de tabellen hierboven "
+                "zijn PostgreSQL na het terugzetten tegen de nulmeting.")
         # dezelfde vergelijking per tabel als bij de upgrade, en ook zo in het rapport (S-P2-610:
         # het overzicht en de toegepaste uitzonderingen werden hier eerder weggegooid)
         f_terug, t_terug, o_terug = vergelijk(voor, terug, uitz)
-        f_terug += self.bestanden("-snapshot") + tel_voortgang(voor, terug)
+        f_terug += self.bestanden("-snapshot") + tel_voortgang(voor, terug) + f_pg_terug
         regel_terug, open_terug = open_werk_regel(voor, terug)
         f_terug += open_terug
         fouten += [f"terugzetten: {f}" for f in f_terug]
         tekst += "\n" + rapport("Terugzetten (vorige image + snapshot)", f_terug, t_terug, o_terug,
-                                [regel_terug])
+                                [regel_terug, *regels_terug])
         backups = self.shell("ls -1 /mnt/config/core/backups/voor-update 2>/dev/null | head -5 "
                              "|| true")
         sets = backups or "geen (niets te migreren)"
@@ -2143,6 +2360,10 @@ def main(argv: list[str] | None = None) -> int:
     pi = sub.add_parser("pg-info", help="tokenbestanden, SQLite-identiteit en pg_meta (JSON)")
     pi.add_argument("--config", default="/config", type=Path)
     pi.add_argument("--alleen-token", action="store_true", help="zonder PostgreSQL")
+    ml = sub.add_parser("meet-pg-los", help="hulpcontainer (app gestopt): PostgreSQL zelf "
+                        "starten, meten (JSON op stdout) en stoppen")
+    ml.add_argument("--config", default="/config", type=Path)
+    ml.add_argument("--toekomstig", choices=sorted(TOEKOMSTIG_PG))
     wo = sub.add_parser("wacht-op", help="in de kandidaat: wacht op het moment voor een kill")
     wo.add_argument("--config", default="/config", type=Path)
     wo.add_argument("--soort", choices=("initdb", "omzetting", "export"), required=True)
@@ -2169,6 +2390,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if a.opdracht == "meet-pg":
         print(json.dumps(meet_pg(a.config), ensure_ascii=False))
+        return 0
+    if a.opdracht == "meet-pg-los":
+        print(json.dumps(meet_pg_los(a.config, a.toekomstig), ensure_ascii=False))
         return 0
     if a.opdracht == "pg-info":
         print(json.dumps(token_info(a.config) if a.alleen_token else pg_info(a.config)))

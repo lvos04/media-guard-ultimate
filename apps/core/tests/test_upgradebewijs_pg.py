@@ -195,6 +195,7 @@ def test_poort_op_postgresql_vergelijkt_de_postgresql_meting(tmp_path: Path) -> 
     fouten, tekst, poort = _pg_poort(tmp_path)
     assert fouten == [], fouten
     assert poort.aanroepen == ["pg_upgrade", "pg_proeven"]
+    assert not poort.vorige_pg  # 1.3.8 laat geen tokenbestanden achter: SQLite → PG
     assert "PostgreSQL: proefregel" in tekst and "## Deelproef 3" in tekst
     assert tekst.splitlines().count("Upgrade: niets verloren") == 1
 
@@ -211,16 +212,259 @@ def test_poort_op_postgresql_ziet_verlies_in_postgresql(tmp_path: Path) -> None:
     assert "Upgrade: niets verloren" not in tekst
 
 
-def test_vorige_release_noemt_de_drie_poorten_met_digest_en_fixture() -> None:
-    vorige = json.loads((ROOT / "deploy/upgradebewijs/vorige-release.json").read_text("utf-8"))
+def _schrijf_token(config: Path) -> None:
+    """Wat de vorige release (vanaf 1.4.0) bij zijn omzetting schrijft: hoofd en kopie (§3.5)."""
+    ident = {k: (v[:4] if v else None) for k, v in ub.sqlite_ident(config).items()}
+    tekst = json.dumps({"formaat": 1, "database_id": DB_ID,
+                        "omgezet_op": "2026-12-04T10:00:00+00:00", "omgezet_door": "1.4.0",
+                        "sqlite": ident, "export": None}, indent=2) + "\n"
+    (config / "core" / "postgres").mkdir(parents=True, exist_ok=True)
+    for rel in (ub.TOKEN_HOOFD, ub.TOKEN_KOPIE):
+        (config / rel).write_text(tekst)
+        os.chmod(config / rel, 0o600)
+
+
+PG_KERN = "core/postgres/kern"
+
+
+class _Pg2PgNep(_PgNepPoort):
+    """PG → PG zonder Docker: de vorige release zet bij zijn eerste start op een map zonder
+    token om (tokenbestanden, ``OMZETTING_BEGINT`` in de log) en raakt SQLite daarna niet meer
+    aan; de kandidaat ook niet. "PostgreSQL" is een kopie van de kern in het cluster
+    (``core/postgres/kern``): daar schrijft de kandidaat zijn versiestap, en die meten
+    ``meet_pg``/``meet_pg_los`` (``wijzig`` per uitvoerbestand). De echte ``pg_upgrade`` en
+    ``koppel_sqlite`` (met ``sh``) draaien."""
+
+    pg_upgrade = ub.Poort.pg_upgrade
+
+    def __init__(self, args: Any, wijzig: dict[str, Any] | None = None, *,
+                 vulling: dict[str, Any] | None = None, omzet: tuple[str, ...] = ()) -> None:
+        super().__init__(args)
+        self.wijzig = wijzig or {}
+        self.vulling = {"job": 2} if vulling is None else vulling
+        self.omzet = omzet  # waar een (verboden) tweede omzetting gebeurt: "kandidaat", "snapshot"
+        self.encoder_gemigreerd = 0
+        self.koppelingen: list[str] = []
+        self.laatste_log = ""
+
+    def start(self, image: str, config: str = "config", **_: Any) -> None:
+        import shutil
+
+        self.laatste_log = ""
+        kern = f"{config}/{PG_KERN}"
+        if image == self.a.nieuw:
+            self.laatste_log = ub.OMZETTING_BEGINT if "kandidaat" in self.omzet else ""
+            with closing(sqlite3.connect(self.werk / kern / "core/mediaguard.db")) as conn:
+                (versie,) = conn.execute("SELECT value_json FROM system_state "
+                                         "WHERE key='app.version'").fetchone()
+            if json.loads(versie)["version"] != self.a.versie:  # versiestap, één keer
+                super().start(image, kern)
+            return
+        if not (self.werk / config / ub.TOKEN_HOOFD).exists():
+            _schrijf_token(self.werk / config)
+            (self.werk / kern / "core").mkdir(parents=True)
+            shutil.copy2(self.werk / config / "core/mediaguard.db", self.werk / kern / "core")
+            self.laatste_log = ub.OMZETTING_BEGINT
+        elif config == "config-snapshot" and "snapshot" in self.omzet:
+            self.laatste_log = ub.OMZETTING_BEGINT
+
+    def logs(self, *, volledig: bool = False) -> str:
+        return self.laatste_log
+
+    def token_buiten(self, config: str = "config") -> dict[str, Any]:
+        info = ub.token_info(self.werk / config)
+        for naam in ("hoofd", "kopie"):  # de proef draait niet als 568
+            if info.get(naam):
+                info[naam]["uid"] = ub.APP_UID
+        return info
+
+    def pg_info(self) -> dict[str, Any]:
+        info = self.token_buiten()
+        info["meta"] = {"klaar": True, "database_id": DB_ID}
+        return info
+
+    def meet_pg(self, uit: str) -> dict[str, Any]:
+        return ub.alleen_mg(self.meet(f"config/{PG_KERN}", uit))
+
+    def meet_pg_los(self, config: str, uit: str, *,
+                    toekomstig: str | None = None) -> dict[str, Any]:
+        return ub.alleen_mg(self.meet(f"{config}/{PG_KERN}", uit))
+
+    def hulp(self, *cmd: str, als: str = "0") -> str:
+        if cmd[0] == "-c" and "migreer_encoder" in cmd[1]:
+            assert cmd[2] == "/mnt/config/encode/app.db" and als == str(ub.APP_UID)
+            self.encoder_gemigreerd += 1
+            return ""
+        if "vul" in cmd:
+            return json.dumps({"profiel": "encode", "toegevoegd": self.vulling,
+                               "niet_gevuld": {}})
+        return super().hulp(*cmd, als=als)
+
+    def shell(self, script: str) -> str:
+        import shutil
+        import subprocess
+
+        if script.startswith("rm -rf /mnt/config"):
+            for root in ("config", "work", "data"):
+                shutil.rmtree(self.werk / root)
+            return ""
+        if "cmp -s" in script:  # koppel_sqlite: het echte script, op de werkmap
+            self.koppelingen.append(script)
+            uit = subprocess.run(["sh", "-c", script.replace("/mnt/", f"{self.werk}/")],
+                                 capture_output=True, text=True, check=False)
+            if uit.returncode:
+                raise RuntimeError(f"exitcode {uit.returncode}")
+            return ""
+        return super().shell(script)
+
+
+def _pg2pg(tmp_path: Path, **opties: Any) -> tuple[list[str], str, _Pg2PgNep]:
+    import argparse
+
+    args = argparse.Namespace(
+        vorige="ghcr.io/x/y:1-aio@sha256:" + "a" * 64, vorige_versie="1.3.8",
+        nieuw="kandidaat", versie="9.9.9", fixtures=str(FIXTURES),
+        uitzonderingen=str(FIXTURES / "upgradebewijs-uitzonderingen.json"),
+        werkmap=str(tmp_path / "werk"), poort=1, timeout=1, stop_timeout=1, rapport=None,
+        bewaar=False)
+    poort = _Pg2PgNep(args, **opties)
+    fouten, tekst = poort.run()
+    return fouten, tekst, poort
+
+
+def test_pg_naar_pg_herkend_aan_het_token_en_vergeleken_in_postgresql(tmp_path: Path) -> None:
+    fouten, tekst, poort = _pg2pg(tmp_path)
+    assert fouten == [], fouten
+    assert poort.vorige_pg and poort.vorige_db_id == DB_ID
+    # opnieuw ingericht met een gevulde AV1-database (SQLite), die de vorige release omzet
+    assert poort.encoder_gemigreerd == 1
+    assert poort.aanroepen == ["pg_proeven"]  # pg_upgrade is hier de echte
+    cr = _controleer()
+    for regel in cr.REGELS_PG2PG:
+        assert tekst.count(regel) == 1, regel
+    assert "geen nieuwe omzetting bij de eerste start" in tekst
+    assert "PostgreSQL: omgezet (database" not in tekst
+    assert tekst.splitlines().count("Upgrade: niets verloren") == 1
+    # herstelpunt en snapshot: SQLite als harde link (zoals een ZFS-rollback), token past
+    assert len(poort.koppelingen) == 2
+    kern = ub.SQLITE_LIVE["core"]
+    assert ((poort.werk / "config" / kern).stat().st_ino
+            == (poort.werk / "config-snapshot" / kern).stat().st_ino)
+
+
+@pytest.mark.parametrize(("opties", "verwacht"), [
+    ({"omzet": ("kandidaat",)}, "opnieuw om (PG → PG)"),
+    ({"omzet": ("snapshot",)}, "zette de snapshot opnieuw om"),
+    ({"wijzig": {"meting-pg-na.json": "verlies"}}, "verloren"),
+    ({"wijzig": {"meting-pg-terug.json": "verlies"}}, "terugzetten: "),
+])
+def test_pg_naar_pg_ziet_omzetting_en_verlies(tmp_path: Path, opties: dict[str, Any],
+                                              verwacht: str) -> None:
+    def verlies(m: dict[str, Any]) -> None:
+        t = m["databases"]["core/mediaguard.db"]["tabellen"]["mediaserver_pending"]
+        del t["per_sleutel"][next(iter(t["per_sleutel"]))]
+        t["rijen"] -= 1
+
+    if "wijzig" in opties:
+        opties = {"wijzig": {k: verlies for k in opties["wijzig"]}}
+    fouten, tekst, _ = _pg2pg(tmp_path, **opties)
+    assert any(verwacht in f for f in fouten), fouten
+    if "wijzig" in opties:
+        assert any("mediaserver_pending" in f and "verloren" in f for f in fouten), fouten
+
+
+def test_pg_naar_pg_lege_av1_vulling_is_een_fout(tmp_path: Path) -> None:
+    with pytest.raises(RuntimeError, match="AV1-database niet gevuld"):
+        _pg2pg(tmp_path, vulling={})
+
+
+def test_pg_naar_pg_weigert_een_ander_database_id(tmp_path: Path) -> None:
+    """Een kandidaat die een nieuw cluster (ander database_id) maakt, is rood."""
+    import argparse
+
+    args = argparse.Namespace(vorige="v", vorige_versie="1.4.0", nieuw="kandidaat", versie="9.9.9",
+                              werkmap=str(tmp_path / "werk"), poort=1, timeout=1, stop_timeout=1)
+    poort = _Pg2PgNep(args)
+    (poort.werk / "config" / "core").mkdir(parents=True)
+    ub.herstel(ub.kies_fixture(FIXTURES, "1.3.8")[0], poort.werk / "config/core/mediaguard.db")
+    poort.start("v")  # de vorige release zet om: token en cluster
+    poort.vorige_pg, poort.vorige_db_id = True, "ander-id"
+    fouten, regels, _ = poort.pg_upgrade({}, poort.token_buiten()["sqlite"])
+    assert any("niet dat van de vorige release" in f for f in fouten), fouten
+    assert regels[0].startswith("PostgreSQL → PostgreSQL: de vorige release draaide al")
+
+
+def test_koppel_sqlite_weigert_een_afwijkende_kopie(tmp_path: Path) -> None:
+    import argparse
+
+    args = argparse.Namespace(vorige="v", vorige_versie="1.4.0", nieuw="kandidaat", versie="9.9.9",
+                              werkmap=str(tmp_path / "werk"), poort=1, timeout=1, stop_timeout=1)
+    poort = _Pg2PgNep(args)
+    rel = next(iter(ub.SQLITE_LIVE.values()))
+    for kant, inhoud in (("a", b"zelfde"), ("b", b"zelfde")):
+        (poort.werk / kant / rel).parent.mkdir(parents=True)
+        (poort.werk / kant / rel).write_bytes(inhoud)
+    poort.koppel_sqlite("a", "b")
+    assert (poort.werk / "a" / rel).stat().st_ino == (poort.werk / "b" / rel).stat().st_ino
+    (poort.werk / "c" / rel).parent.mkdir(parents=True)
+    (poort.werk / "c" / rel).write_bytes(b"anders")
+    with pytest.raises(RuntimeError, match="wijken af"):
+        poort.koppel_sqlite("a", "c")
+    (poort.werk / "c" / rel).unlink()  # ontbreekt in de kopie: ook een fout
+    with pytest.raises(RuntimeError, match="wijken af"):
+        poort.koppel_sqlite("a", "c")
+
+
+#: de gepubliceerde digests van de drie SQLite-poorten (anoniem gelezen uit GHCR, MG-140 S8)
+POORT_DIGESTS = {
+    "1.2.2": "sha256:14e540ba9cad0bb7fbda8295bca89496f58462a201361544916f3b16b3a52dc6",
+    "1.3.6": "sha256:9491d0a4ddd77984887c103ad1160da4814adb4662304d757a636a7f0898967e",
+    "1.3.8": "sha256:87f2e05bad1c7eb78a0eda6dad04ed6e90625cc612afa61f2a79a41257296e25",
+}
+
+
+def _controleer_vorige(vorige: dict[str, Any], fixtures: Path = FIXTURES) -> None:
     poorten = {p["versie"]: p for p in vorige["poorten"]}
     assert list(poorten) == ["1.2.2", "1.3.6", "1.3.8"]
     for versie, p in poorten.items():
         assert p["image"] == f"ghcr.io/lvos04/mediaguard-core:{versie}-aio"
-        assert re.fullmatch(r"sha256:[0-9a-f]{64}", p["digest"])
+        assert p["digest"] == POORT_DIGESTS[versie], versie
         ub.kies_fixture(FIXTURES, versie)
-    assert (poorten["1.3.8"]["image"], poorten["1.3.8"]["digest"]) == (vorige["image"],
-                                                                       vorige["digest"])
+    ub.kies_fixture(fixtures, vorige["versie"])
+    assert vorige["image"] == f"ghcr.io/lvos04/mediaguard-core:{vorige['versie']}-aio"
+    assert re.fullmatch(r"sha256:[0-9a-f]{64}", vorige["digest"])
+    if vorige["versie"] in poorten:  # de vorige release is zelf een SQLite-poort (nu: 1.3.8)
+        p = poorten[vorige["versie"]]
+        assert (p["image"], p["digest"]) == (vorige["image"], vorige["digest"])
+    else:  # een nieuwere vorige release (vanaf 1.4.0, PG → PG) naast de vaste poorten
+        assert ub._versie(vorige["versie"]) > max(map(ub._versie, poorten))
+        assert vorige["digest"] not in POORT_DIGESTS.values()
+
+
+def test_vorige_release_noemt_de_drie_poorten_met_digest_en_fixture() -> None:
+    vorige = json.loads((ROOT / "deploy/upgradebewijs/vorige-release.json").read_text("utf-8"))
+    _controleer_vorige(vorige)
+
+
+def test_vorige_release_140_naast_de_vaste_poorten(tmp_path: Path) -> None:
+    vorige = json.loads((ROOT / "deploy/upgradebewijs/vorige-release.json").read_text("utf-8"))
+    fixtures = tmp_path / "fixtures"
+    fixtures.mkdir()
+    (fixtures / "core-1.4.0.json").write_text("{}")
+    toekomst = {**vorige, "versie": "1.4.0", "image": "ghcr.io/lvos04/mediaguard-core:1.4.0-aio",
+                "digest": "sha256:" + "1" * 64}
+    _controleer_vorige(toekomst, fixtures)
+    # de gepinde poorten blijven streng bewaakt, ook met een nieuwere vorige release
+    for versie in POORT_DIGESTS:
+        kapot = copy.deepcopy(toekomst)
+        next(p for p in kapot["poorten"] if p["versie"] == versie)["digest"] = "sha256:" + "2" * 64
+        with pytest.raises(AssertionError):
+            _controleer_vorige(kapot, fixtures)
+    for fout in ({"versie": "1.3.7"}, {"digest": POORT_DIGESTS["1.3.8"]}):
+        with pytest.raises((AssertionError, SystemExit)):
+            _controleer_vorige({**toekomst, **fout}, fixtures)
+    with pytest.raises(SystemExit):  # zonder fixture van de vorige release
+        _controleer_vorige(toekomst, tmp_path)
 
 
 @pytest.mark.parametrize("map_", [".github", ".forgejo"])
@@ -341,20 +585,58 @@ def _controleer() -> Any:
 
 
 def _pg_rapport(vorige: str, versie: str = "1.4.0", *, weg: str = "", omgezet: bool = True,
-                melding: str = "ja") -> str:
+                melding: str = "ja", inhoud: str = "ja") -> str:
     cr = _controleer()
     delen = [f"## Upgradebewijs {vorige} → {versie}", ""]
-    if omgezet:
+    pg2pg = cr.pg2pg(vorige)
+    if pg2pg:
+        delen += [r.lstrip("\n") + "x" for r in cr.REGELS_PG2PG if r.strip() != weg]
+        delen.append("tokenbestanden volgens het contract: ja; geen nieuwe omzetting bij de eerste "
+                     "start; drie herstarts.")
+    if omgezet and not pg2pg:
         delen.append("PostgreSQL: omgezet (database x); tokenbestanden volgens het contract: ja.")
-    for titel in cr.DEELPROEVEN + cr.DEELPROEVEN_PER_POORT.get(vorige, []):
+    proeven = cr.DEELPROEVEN_PG2PG if pg2pg else (cr.DEELPROEVEN
+                                                  + cr.DEELPROEVEN_PER_POORT.get(vorige, []))
+    for titel in proeven:
         if titel != weg:
             delen += ["", f"## {titel}", "", "**Uitkomst:** ✅ niets verloren, verwachte toestand",
                       ""]
     delen += ["## Schemaproeven op afzonderlijke kopieën", ""]
     for schema in ("core", "encode"):
         delen.append(f"- {schema}: x\n  Probleempagina: 503, diensten gestart: nee; schemamelding: "
-                     f"{melding}; nieuwe PostgreSQL-paden (cluster, rollen, werkmap): 0.")
+                     f"{melding}; " + (f"inhoud (kern en AV1 uit PostgreSQL) vóór en na gelijk: "
+                                       f"{inhoud}; clusterbestanden 3." if pg2pg else
+                                       "nieuwe PostgreSQL-paden (cluster, rollen, werkmap): 0."))
     return "\n".join(delen) + "\n"
+
+
+@pytest.mark.parametrize("eis_pg", [False, True])
+def test_controleer_rapport_pg_naar_pg(eis_pg: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    cr = _controleer()
+    monkeypatch.delenv("MG_EIS_PG_BEWIJS", raising=False)
+    cr.pg_bewijs(_pg_rapport("1.4.0", "1.4.1"), eis_pg=eis_pg)
+    assert {"Deelproef 3: wijziging na de upgrade", "Deelproef 7: harde stop tijdens de export",
+            "Deelproef 6b: herstelbundel terugzetten"} <= set(cr.DEELPROEVEN_PG2PG)
+    for titel in cr.DEELPROEVEN_PG2PG:
+        with pytest.raises(AssertionError, match="deelproef"):
+            cr.pg_bewijs(_pg_rapport("1.4.0", "1.4.1", weg=titel), eis_pg=eis_pg)
+    for regel in cr.REGELS_PG2PG:
+        with pytest.raises(AssertionError, match="PG → PG"):
+            cr.pg_bewijs(_pg_rapport("1.4.0", "1.4.1", weg=regel.strip()), eis_pg=eis_pg)
+    # een tweede omzetting, een rapport zonder PostgreSQL of een ongelijke schemaproef: rood,
+    # ook zonder vlag (de vorige release draaide zelf al op PostgreSQL)
+    opnieuw = _pg_rapport("1.4.0", "1.4.1").replace(
+        "\n## Deelproef 3", "\nPostgreSQL: omgezet (database y)\n\n## Deelproef 3", 1)
+    for tekst, fout in ((opnieuw, "opnieuw om"), ("## Upgradebewijs 1.4.0 → 1.4.1\n", "PG → PG"),
+                        (_pg_rapport("1.4.0", "1.4.1", inhoud="nee"), "inhoud"),
+                        (_pg_rapport("1.4.0", "1.4.1", melding="nee"), "schemamelding"),
+                        (_pg_rapport("1.4.0", "1.4.1").replace("geen nieuwe", "een"),
+                         "token of omzetting")):
+        with pytest.raises(AssertionError, match=fout):
+            cr.pg_bewijs(tekst, eis_pg=eis_pg)
+    # de SQLite → PG-poorten houden hun eigen, volledige lijst
+    with pytest.raises(AssertionError, match="deelproef"):
+        cr.pg_bewijs(_pg_rapport("1.3.8").replace("Deelproef 4b", "Deelproef 4x"))
 
 
 @pytest.mark.parametrize("vorige", ["1.2.2", "1.3.6", "1.3.8"])
@@ -424,6 +706,8 @@ def test_controleer_rapport_kent_de_deelproeven_van_de_poort() -> None:
     bron = (ROOT / "scripts" / "upgradebewijs.py").read_text("utf-8")
     for titel in cr.DEELPROEVEN + [t for ts in cr.DEELPROEVEN_PER_POORT.values() for t in ts]:
         # 6b en 7 maken hun titel met f"... {soort}"
+        assert titel in bron or titel.rsplit(" ", 1)[0] + " {soort}" in bron, titel
+    for titel in cr.DEELPROEVEN_PG2PG + [r.strip() for r in cr.REGELS_PG2PG]:
         assert titel in bron or titel.rsplit(" ", 1)[0] + " {soort}" in bron, titel
     assert set(cr.DEELPROEVEN_PER_POORT) == {"1.3.6", "1.3.8"}
     assert {"Deelproef 3b: verzoek tot export, daarna nog een wijziging",
