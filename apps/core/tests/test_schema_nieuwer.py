@@ -85,6 +85,73 @@ def test_herstelweergave_blokkeert_alle_routes_en_achtergrondwerk(
     assert not (nieuw_schema.parent / "backups").exists()
 
 
+def _pg_sql(app, *statements: str) -> None:  # type: ignore[no-untyped-def]
+    import psycopg
+
+    with psycopg.connect(app.state.ctx.db.dsn, autocommit=True) as conn:
+        for statement in statements:
+            conn.execute(statement)
+
+
+_ENCODE_TABEL = ("CREATE SCHEMA IF NOT EXISTS encode",
+                 "CREATE TABLE IF NOT EXISTS encode.schema_versie (versie INTEGER PRIMARY KEY, "
+                 "naam TEXT NOT NULL, toegepast_op TEXT NOT NULL)",
+                 "INSERT INTO encode.schema_versie VALUES (1, 'basis', 'fixture'), "
+                 "(100, 'basis', 'fixture')")
+
+
+@pytest.mark.parametrize("rol", ["core", "recovery"])
+@pytest.mark.parametrize("te_nieuw", [
+    "INSERT INTO core.schema_migrations VALUES ('999_toekomstig', 'fixture')",
+    "INSERT INTO encode.schema_versie VALUES (999, 'toekomstig', 'fixture')",
+], ids=["core", "encode"])
+def test_pg_nieuwer_schema_geeft_herstelweergave(
+    tmp_path: Path, pg_server: str, rol: str, te_nieuw: str,
+) -> None:
+    """MG-140 PG → PG: een te nieuw kern- of AV1-schema op PostgreSQL geeft 503/409
+    ``schema_nieuwer`` en nooit een crash (AttributeError) of een gezonde app."""
+    eerst = create_app(Settings(data_dir=tmp_path, start_background=False))
+    if not isinstance(eerst.state.ctx.db, db_module.PgDatabase):
+        pytest.skip("domein draait niet op PostgreSQL")
+    _pg_sql(eerst, *_ENCODE_TABEL, te_nieuw)
+    eerst.state.ctx.db.close()
+
+    app = create_app(Settings(role=rol, data_dir=tmp_path, start_background=True))
+    try:
+        assert app.state.ctx.db.read_only
+        assert app.state.ctx.db.read_only_message == MELDING
+        assert emergency.active(app.state.ctx)
+        with TestClient(app) as client:
+            for verb, path in (("GET", "/api/v1/auth/me"), ("POST", "/api/v1/auth/login"),
+                               ("POST", "/api/v1/backups"), ("GET", "/connector/v1/discover")):
+                response = client.request(verb, path, json={} if verb == "POST" else None)
+                assert response.status_code == 409
+                assert response.json()["code"] == "schema_nieuwer"
+                assert response.json()["message"] == MELDING
+            for path in ("/api/v1/health", "/healthz", "/readyz", "/connector/v1/health"):
+                response = client.get(path)
+                assert response.status_code == 503
+                assert response.json()["status"] == "down"
+                assert response.json()["reason_code"] == "schema_nieuwer"
+    finally:
+        app.state.ctx.db.close()
+
+
+def test_pg_bekend_av1_schema_start_gewoon(tmp_path: Path, pg_server: str) -> None:
+    """Een bestaand ``encode.schema_versie`` met alleen bekende versies blokkeert niets
+    (zonder ``encode``-schema dekt ``test_huidig_schema_start_gewoon`` het)."""
+    eerst = create_app(Settings(data_dir=tmp_path, start_background=False))
+    if not isinstance(eerst.state.ctx.db, db_module.PgDatabase):
+        pytest.skip("domein draait niet op PostgreSQL")
+    _pg_sql(eerst, *_ENCODE_TABEL)
+    eerst.state.ctx.db.close()
+    app = create_app(Settings(data_dir=tmp_path, start_background=False))
+    with TestClient(app) as client:
+        assert client.get("/api/v1/health").json()["status"] == "ok"
+    assert not app.state.ctx.db.read_only
+    app.state.ctx.db.close()
+
+
 def test_huidig_schema_start_gewoon(tmp_path: Path) -> None:
     app = create_app(Settings(data_dir=tmp_path, start_background=False))
     with TestClient(app) as client:

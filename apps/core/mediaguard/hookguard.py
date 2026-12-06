@@ -218,7 +218,7 @@ def _pg_read(dsn: str) -> bool:
         from psycopg.conninfo import make_conninfo
 
         from mediaguard import schema
-        from mediaguard.maintenance.preupdate import _encoder_versions, encoder_migrations
+        from mediaguard.maintenance.preupdate import pg_encoder_too_new
 
         conninfo = make_conninfo(
             dsn, connect_timeout=PG_CONNECT_TIMEOUT_S, application_name="mediaguard-hookguard",
@@ -228,13 +228,8 @@ def _pg_read(dsn: str) -> bool:
             core = {r[0] for r in conn.execute("SELECT version FROM core.schema_migrations")}
             if core - schema.pg_known_versions():
                 return True
-            if conn.execute("SELECT to_regclass('encode.schema_versie')").fetchone()[0]:
-                known = _encoder_versions(encoder_migrations(os.environ)) | {
-                    int(f.name[:3]) for f in (Path(schema.__file__).parent / "migrations_pg"
-                                              / "encode").glob("[0-9][0-9][0-9]_*.sql")}
-                if {int(r[0]) for r in conn.execute("SELECT versie FROM encode.schema_versie")
-                        } - known:
-                    return True
+            if pg_encoder_too_new(conn):
+                return True
             row = conn.execute("SELECT value_json FROM core.system_state "
                                "WHERE key='emergency_stop'").fetchone()
         data = json.loads(row[0]) if row is not None else None

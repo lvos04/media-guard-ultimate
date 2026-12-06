@@ -2534,6 +2534,18 @@ def _encoder_pending(encode_dir: Path, migrations_dir: Path | None, *, timeout: 
     return pending
 
 
+def pg_encoder_too_new(conn: Any) -> bool:
+    """Staat er in ``encode.schema_versie`` (PostgreSQL) een versie die deze code niet kent?
+    Zonder die tabel (verse database, encoder nog niet gemigreerd): nee."""
+    if not conn.execute("SELECT to_regclass('encode.schema_versie')").fetchone()[0]:
+        return False
+    known = _encoder_versions(encoder_migrations(os.environ)) | {
+        int(f.name[:3]) for f in (Path(schema.__file__).parent / "migrations_pg" / "encode")
+        .glob("[0-9][0-9][0-9]_*.sql")}
+    return bool({int(r[0]) for r in conn.execute("SELECT versie FROM encode.schema_versie")}
+                - known)
+
+
 def encoder_migrations(env: Mapping[str, str]) -> Path:
     configured = env.get("MG_AIO_ENCODER_DIR")
     if configured:

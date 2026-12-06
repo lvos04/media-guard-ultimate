@@ -914,6 +914,7 @@ class PgDatabase:
         self._writer: PgConnection | None = None
         self._files: PgConnection | None = None
         self.read_only = False
+        self.read_only_message = schema.MESSAGE
         self._schema_ok_until = 0.0
 
     # -- verbindingen ---------------------------------------------------------------------
@@ -980,8 +981,13 @@ class PgDatabase:
                     raise schema.SchemaTooNew()
                 with self._reader(check=False) as conn:
                     self._compare_versions(conn)
+                    # AV1-schema zoals de hookguard; niet per schrijftransactie (alleen kern exact)
+                    from mediaguard.maintenance import preupdate
+
+                    if preupdate.pg_encoder_too_new(conn):
+                        raise schema.SchemaTooNew()
             except schema.SchemaTooNew:
-                self.read_only = True
+                self.read_only, self.read_only_message = True, schema.MESSAGE
         return self.read_only
 
     def _compare_versions(self, conn: PgConnection) -> None:
