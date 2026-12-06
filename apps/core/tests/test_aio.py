@@ -763,6 +763,41 @@ def test_forks_stoppen_bij_schemaherstel_netjes_en_pas_daarna_hard(tmp_path):
     assert time.monotonic() - started < 5
 
 
+@pytest.mark.parametrize("herstel", [False, True])
+def test_vroege_supervisor_op_pg_schrijft_pas_na_de_schemabeslissing(
+        tmp_path, monkeypatch, herstel):
+    """MG-140 PG → PG: een te nieuw schema blijkt pas na de start van PostgreSQL. In
+    herstelmodus blijft /config/logs/supervisor.log onaangeroerd; anders volgen de regels."""
+    from mediaguard import schema
+
+    env = _env(tmp_path)
+    config = Path(env["MG_AIO_CONFIG"])
+    (config / "core").mkdir(parents=True)
+    (config / "logs").mkdir()
+    schema.pg_status_files(config / "core")[0].write_text("{}")
+    log = config / "logs" / "supervisor.log"
+
+    def tot_gezond(_env, _config, _stop, _show, early):  # type: ignore[no-untyped-def]
+        early.log("PostgreSQL gestart")
+        assert not log.exists()
+        return SimpleNamespace()
+
+    def na(env_, *_a, **_k):  # type: ignore[no-untyped-def]
+        if herstel:
+            env_[schema.AIO_RECOVERY_ENV] = "1"
+        return 0
+    monkeypatch.setattr(aio, "postgres_tot_gezond", tot_gezond)
+    monkeypatch.setattr(aio, "pg_fase", lambda *_a: None)
+    monkeypatch.setattr(aio, "_run_after_postgres", na)
+    monkeypatch.setattr(aio, "ready", lambda _env: True)
+    monkeypatch.setattr(aio.subprocess, "run", Mock(return_value=SimpleNamespace(returncode=0)))
+    assert aio._run_services(env, config, aio.threading.Event(), tmp_path / "web.json", None,
+                             []) == 0
+    assert log.exists() is not herstel
+    if not herstel:
+        assert "PostgreSQL gestart" in log.read_text()
+
+
 @pytest.mark.parametrize("herstel", ["1", "pg"])
 def test_te_nieuw_sqlite_schema_start_geen_postgresql_en_biedt_geen_weggooien(
         tmp_path, monkeypatch, herstel):

@@ -701,6 +701,8 @@ class Supervisor:
         self.shutdown = shutdown or threading.Event()
         # eigen regels (starts, herstarts, uitleg) ook in /config/logs/supervisor.log
         self.log_path = log_path
+        # zonder log_path: regels bewaren tot de beslissing (``schrijf_uitgesteld``), bij None niet
+        self.uitgesteld: list[str] | None = None
         self.config_dir = config_dir
         self.core_dir = state_path.parent if state_path is not None else None
         self.check_interval = check_interval
@@ -710,13 +712,22 @@ class Supervisor:
 
     def log(self, msg: str) -> None:
         print(f"[mediaguard] {msg}", flush=True)
+        regel = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n"
         if self.log_path is not None:
             with contextlib.suppress(OSError):
                 if self.log_path.exists() and self.log_path.stat().st_size > 2 * 1024**2:
                     os.replace(self.log_path, self.log_path.with_name(
                         self.log_path.name + ".1"))
                 with self.log_path.open("a", encoding="utf-8") as handle:
-                    handle.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
+                    handle.write(regel)
+        elif self.uitgesteld is not None:
+            self.uitgesteld.append(regel)
+
+    def schrijf_uitgesteld(self, path: Path) -> None:
+        regels, self.uitgesteld = self.uitgesteld or [], None
+        if regels:
+            with contextlib.suppress(OSError), path.open("a", encoding="utf-8") as handle:
+                handle.writelines(regels)
 
     def _pump(self, spec: Spec, stream) -> None:  # pragma: no cover - I/O-draad
         for raw in iter(stream.readline, b""):
@@ -1530,9 +1541,14 @@ def _run_services(env: dict[str, str], config: Path, stop: threading.Event,
         if fallback is not None:
             fallback.body = problem_page([problem])
 
+    # Op PostgreSQL (token) blijkt een te nieuw schema pas na de start van PostgreSQL; tot dan
+    # schrijft de vroege supervisor niets in /config (herstelmodus raakt /config niet aan).
+    op_pg = any(map(os.path.lexists, schema.pg_status_files(config / "core")))
     early = Supervisor([], None, None, shutdown=stop, stop_budget=stop_budget(env),
-                       log_path=None if env.get(schema.AIO_RECOVERY_ENV)
+                       log_path=None if env.get(schema.AIO_RECOVERY_ENV) or op_pg
                        else config / "logs" / "supervisor.log")
+    if op_pg and not env.get(schema.AIO_RECOVERY_ENV):
+        early.uitgesteld = []
     try:
         # S7d: te nieuw SQLite-schema vóór de omzetting (geen token, herstelmodus "1"): PostgreSQL
         # is dan niet nodig en niet voorbereid (geen wachtwoorden). Alleen de schemamelding, nooit
@@ -1547,8 +1563,11 @@ def _run_services(env: dict[str, str], config: Path, stop: threading.Event,
             if fallback is not None:
                 fallback.close()
             return 0
-        code = _run_after_postgres(env, config, stop, web_state, launcher, fallback, show, pg)
+        code = _run_after_postgres(env, config, stop, web_state, launcher, fallback, show, pg,
+                                   vroeg=early)
     finally:
+        if not env.get(schema.AIO_RECOVERY_ENV):  # bv. PostgreSQL start niet: regels bewaren
+            early.schrijf_uitgesteld(config / "logs" / "supervisor.log")
         # Na een vroege terugkeer (fout, stop) draait PostgreSQL nog: netjes stoppen.
         if any(spec.proc is not None and spec.proc.poll() is None for spec in early.specs):
             early.stop()
@@ -1912,7 +1931,8 @@ def _na_terugzetten_pg(env: dict[str, str], config: Path, stop: threading.Event,
 
 def _run_after_postgres(env: dict[str, str], config: Path, stop: threading.Event,
                         web_state: Path, launcher: WebLauncher | None,
-                        fallback: _ProblemServer | None, show, pg: Spec | None) -> int:
+                        fallback: _ProblemServer | None, show, pg: Spec | None,
+                        vroeg: Supervisor | None = None) -> int:
     on_pg = env.get(PG_FLAG) == "1"
     if on_pg:
         # Na het token opent 1.4.0 de live SQLite nooit meer (§3.1): geen herstelset, geen
@@ -1951,6 +1971,8 @@ def _run_after_postgres(env: dict[str, str], config: Path, stop: threading.Event
     if not recovering:
         with contextlib.suppress(OSError):
             logs_dir.mkdir(parents=True, exist_ok=True, mode=0o750)  # niet voor de web-gebruiker
+        if vroeg is not None:
+            vroeg.schrijf_uitgesteld(logs_dir / "supervisor.log")
     specs = specs_with_postgres(env, pg)
     probleem: list[_ProblemServer] = []
 
