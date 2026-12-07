@@ -988,14 +988,32 @@ def maak_bestandsproef(werk: Path, db: Path) -> None:
                          "VALUES (?,?,'quarantaine','done')", (transactie, NU))
 
 
+def _hersteltests_update_dump(voor: dict[str, Any], na: dict[str, Any]) -> int:
+    """Nieuwe kernjobs die de upgrade zelf hoort te maken: de hersteltest van de dump die de
+    bewaker vóór openstaande PG-migraties maakt (S7b, ``maintenance.api.startup``)."""
+    t_voor = voor["databases"].get("core/mediaguard.db", {}).get("tabellen", {}).get("jobs", {})
+    t_na = na["databases"].get("core/mediaguard.db", {}).get("tabellen", {}).get("jobs", {})
+    kol = t_na.get("kolommen", [])
+    if "job_type" not in kol or "target_id" not in kol:
+        return 0
+    bestaand = t_voor.get("per_sleutel", {})
+    return sum(1 for k, rij in t_na.get("per_sleutel", {}).items()
+               if k not in bestaand and rij[kol.index("job_type")] == "backup.hersteltest"
+               and re.fullmatch(r"mediaguard-update-[0-9TZ-]+\.dump",
+                                str(rij[kol.index("target_id")])))
+
+
 def tel_voortgang(voor: dict[str, Any], na: dict[str, Any]) -> list[str]:
     fouten = []
+    eigen = _hersteltests_update_dump(voor, na)
     for db, namen in (("core/mediaguard.db", ("jobs", "encoding_jobs", "replacement_transactions",
                                               "replacement_journal", "quarantine_items")),
                       ("encode/app.db", ("job",))):
         for tabel in namen:
             oud = voor["databases"].get(db, {}).get("tabellen", {}).get(tabel, {}).get("rijen")
             nieuw = na["databases"].get(db, {}).get("tabellen", {}).get(tabel, {}).get("rijen")
+            if (db, tabel) == ("core/mediaguard.db", "jobs") and nieuw is not None:
+                nieuw -= eigen
             if not oud or oud != nieuw:
                 fouten.append(f"{db} {tabel}: verwacht identieke aantallen, vóór {oud}, na {nieuw}")
     return fouten

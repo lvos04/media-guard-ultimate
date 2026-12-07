@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from test_backup_pg import _op_pg
 
 from mediaguard import jobs
 from mediaguard.attention import collect
@@ -61,6 +62,7 @@ class NepEncoder:
 
 @pytest.fixture
 def fx(client, ctx, tmp_path):  # type: ignore[no-untyped-def]
+    _op_pg(ctx)  # interleave_checks bestaat alleen op PostgreSQL (201_interleave_hercontrole)
     ctx.settings.staging_dir.mkdir(parents=True, exist_ok=True)
     ctx.settings.quarantine_dir.mkdir(parents=True, exist_ok=True)
     ctx.config.set("global", "", "recovery.min_free_gb", 0, "test")

@@ -1036,3 +1036,30 @@ def test_eindbijlage_na_afgebroken_rechtenproef(tmp_path: Path,
     assert eind.strip() == eindmeting.strip()
     assert "Rechtenproef afgebroken" in ci.read_text()
     assert eind in ci.read_text()
+
+
+def test_tel_voortgang_staat_alleen_de_hersteltest_van_de_update_dump_toe() -> None:
+    """MG-144: een openstaande PG-migratie geeft een dump vóór de migratie en bij de start de
+    hersteltest daarvan als job; dat is de enige nieuwe kernjob die de telling toestaat."""
+    kol = ["id", "job_type", "target_id", "status"]
+
+    def meting(*rijen: list[Any]) -> dict[str, Any]:
+        jobs = {"kolommen": kol, "rijen": len(rijen),
+                "per_sleutel": {json.dumps([r[0]]): r for r in rijen}}
+        return {"databases": {"core/mediaguard.db": {"tabellen": {
+            "jobs": jobs, **{t: {"rijen": 1} for t in (
+                "encoding_jobs", "replacement_transactions", "replacement_journal",
+                "quarantine_items")}}},
+            "encode/app.db": {"tabellen": {"job": {"rijen": 1}}}}}
+
+    oud = [1, "library.sync", None, "succeeded"]
+    voor = meting(oud)
+    test = [2, "backup.hersteltest", "mediaguard-update-20261207T212718Z.dump", "queued"]
+    assert ub.tel_voortgang(voor, meting(oud, test)) == []
+    for vreemd in ([2, "backup.hersteltest", "mediaguard-manual-20261207T212718Z.dump", "queued"],
+                   [2, "library.sync", "mediaguard-update-20261207T212718Z.dump", "queued"]):
+        assert ub.tel_voortgang(voor, meting(oud, vreemd)) == [
+            "core/mediaguard.db jobs: verwacht identieke aantallen, vóór 1, na 2"]
+    # een verloren job wordt niet weggestreept door de hersteltest
+    assert ub.tel_voortgang(voor, meting(test)) == [
+        "core/mediaguard.db jobs: verwacht identieke aantallen, vóór 1, na 0"]
