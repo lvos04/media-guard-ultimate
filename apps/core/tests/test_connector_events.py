@@ -307,6 +307,17 @@ def test_transactie_te_diep_genest_is_none_op_elke_python(payload):
     """MG-141: dieper dan 1000 → None zonder RecursionError (Python 3.14 geeft die niet meer)."""
     from mediaguard.connector.events import _refresh_transaction
 
+    if sqlite3.sqlite_version_info >= (3, 45, 0):  # oudere SQLite (Bookworm 3.40) laat 2000 toe
+        with closing(sqlite3.connect(":memory:")) as db:
+            assert db.execute("SELECT json_valid(?)", (payload,)).fetchone() == (0,)
+    assert _refresh_transaction(payload) is None
+
+
+def test_transactie_extreem_diep_is_op_elke_sqlite_ongeldig():
+    """Diepte 5000 is op elke SQLite-versie ongeldig; ook hier None zonder RecursionError."""
+    from mediaguard.connector.events import _refresh_transaction
+
+    payload = "[" * 5000 + "]" * 5000
     with closing(sqlite3.connect(":memory:")) as db:
         assert db.execute("SELECT json_valid(?)", (payload,)).fetchone() == (0,)
     assert _refresh_transaction(payload) is None

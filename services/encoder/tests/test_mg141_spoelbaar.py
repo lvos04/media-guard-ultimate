@@ -53,12 +53,25 @@ def test_av1_qsv_altijd_g_en_forced_idr(knobs: dict[str, Any], lookahead: bool) 
     knobs.update({"gpu_gop": 0, "gpu_lookahead_aenc": True, "gpu_ratemodus": "vbr"})
     cmd = _gpu("qsv_va_lp_p010", lookahead=lookahead)
     assert (_value(cmd, "-g"), _value(cmd, "-forced_idr")) == ("120", "1")
+    assert "-force_key_frames" in cmd
     assert ("-look_ahead_depth" in cmd) is lookahead
     knobs["gpu_gop"] = 240
     cmd = _gpu("qsv_va_lp_p010", lookahead=lookahead)
     assert (_value(cmd, "-g"), _value(cmd, "-forced_idr")) == ("240", "1")
     assert cmd.count("-g") == 1
+    # 240 beelden bij 24000/1001 fps = 10,01 s
+    assert _value(cmd, "-force_key_frames") == "expr:gte(t,n_forced*10.01)"
     assert cmd[-5:] == [*commandos.CUES_VOORIN, "uit.mkv"]
+
+
+def test_av1_qsv_force_key_frames_auto_en_zonder_fps(knobs: dict[str, Any]) -> None:
+    knobs.update({"gpu_gop": 0, "gpu_lookahead_aenc": False, "gpu_ratemodus": "vbr"})
+    assert _value(_gpu("qsv_va_lp_p010"), "-force_key_frames") == "expr:gte(t,n_forced*5)"
+    knobs["gpu_gop"] = 240
+    variant = next(v for v in gpuvarianten.VARIANTEN if v["id"] == "qsv_va_lp_p010")
+    cmd = commandos.encode_gpu({**INFO, "fps": ""}, Besluit(actie="hercoderen", encoder="av1_qsv"),
+                               INST, "in.mkv", "uit.mkv", variant=variant)
+    assert _value(cmd, "-force_key_frames") == "expr:gte(t,n_forced*10)"
 
 
 def test_av1_vaapi_krijgt_g_zonder_qsv_idr_vlag(knobs: dict[str, Any]) -> None:
@@ -66,6 +79,7 @@ def test_av1_vaapi_krijgt_g_zonder_qsv_idr_vlag(knobs: dict[str, Any]) -> None:
     vaapi = next(v for v in gpuvarianten.VARIANTEN if gpuvarianten.is_vaapi(v))["id"]
     cmd = _gpu(vaapi)
     assert _value(cmd, "-g") == "120" and "-forced_idr" not in cmd
+    assert "-force_key_frames" not in cmd
     assert cmd[-5:] == [*commandos.CUES_VOORIN, "uit.mkv"]
 
 
@@ -136,6 +150,12 @@ def test_controle_laat_regelmatige_keyframes_door(monkeypatch: pytest.MonkeyPatc
     _pakketten(monkeypatch, [0.0, 25.0, 50.0])
     assert verificatie.controleer_keyframes(Path("x.mkv"), 60.0, 600) is None
     assert verificatie.controleer_keyframes(Path("x.mkv"), 60.0, 120) is not None
+
+
+def test_audio_langer_dan_video_is_geen_afkeuring(monkeypatch: pytest.MonkeyPatch) -> None:
+    """40 s beeld met keyframes om de 5 s, maar de container meldt 80 s (audio loopt door)."""
+    _pakketten(monkeypatch, [i * 5.0 for i in range(8)], duur=40.0)
+    assert verificatie.controleer_keyframes(Path("x.mkv"), 80.0, 120) is None
 
 
 def test_spoelproef_moet_op_een_keyframe_landen(monkeypatch: pytest.MonkeyPatch) -> None:

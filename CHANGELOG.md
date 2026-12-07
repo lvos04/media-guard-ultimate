@@ -2,6 +2,8 @@
 
 ## 1.4.1
 
+**Voor het updaten:** laat lopende of half-afgemaakte AV1-jobs eerst afronden, want door de nieuwe keyframe- en zoekindexvlaggen passen oude hervatpunten niet meer; er gaat geen bron- of kijkgegeven verloren, maar een halve job start anders opnieuw.
+
 Eerste uitgebrachte PostgreSQL-18-release. `v1.4.0` is **niet gepubliceerd** (geen image op GHCR, geen
 GitHub-release): de releasepijplijn stopte op Python 3.14.10, waar `json.loads` te diep geneste JSON niet meer
 met een `RecursionError` afwijst. Alle wijzigingen van 1.4.0 hieronder gelden daarom voor 1.4.1; voor wie van
@@ -15,7 +17,7 @@ met een `RecursionError` afwijst. Alle wijzigingen van 1.4.0 hieronder gelden da
 - **AV1 weer doorspoelbaar (GPU en CPU):** GPU-encodes (`av1_qsv`) kregen geen `-g` en hadden op de NAS
   geen tussentijdse keyframes, waardoor Emby niet kon doorspoelen. Elke AV1-encode krijgt nu altijd `-g`:
   automatisch elke ~5 s een keyframe op basis van de framerate (begrensd op 48–300 beelden, 120 als de
-  framerate onbekend is), bij `av1_qsv` met `-forced_idr 1`. De knop *GOP-lengte op de GPU* blijft
+  framerate onbekend is), bij `av1_qsv` met `-forced_idr 1` en `-force_key_frames`. De knop *GOP-lengte op de GPU* blijft
   0–600; 0 betekent nu "automatisch" in plaats van "de driver beslist".
 - **Matroska-zoekindex vooraan:** het eindbestand (ook de samenvoeging van de hervatfragmenten) krijgt
   `-reserve_index_space 500k -cues_to_front 1`; de segmentmuxer krijgt die opties niet. Na het

@@ -57,6 +57,7 @@ def test_standaard_vbr_zonder_lookahead_en_zonder_b_c_d(knobs: dict[str, Any]) -
         assert flag not in cmd
     # MG-141: altijd een begrensde keyframe-afstand, ook zonder ingestelde GOP
     assert _value(cmd, "-g") == "120" and _value(cmd, "-forced_idr") == "1"
+    assert _value(cmd, "-force_key_frames") == "expr:gte(t,n_forced*5)"
     assert cmd[-1] == "uit.mkv"
     assert afstelling.BY_KEY["gpu_lookahead_aenc"].default is False
     assert "NIET GEVALIDEERD op de Arc A310" in afstelling.BY_KEY["gpu_lookahead_aenc"].help_nl
@@ -91,7 +92,8 @@ def test_vaapi_krijgt_geen_qsv_vlaggen(knobs: dict[str, Any]) -> None:
     vaapi = next(v for v in gpuvarianten.VARIANTEN if gpuvarianten.is_vaapi(v))
     cmd = commandos.encode_gpu(info, beslis(info, _inst()), _inst(), "in.mkv", "uit.mkv",
                                variant=vaapi)
-    for flag in ("-adaptive_i", "-forced_idr", "-global_quality", "-look_ahead_depth"):
+    for flag in ("-adaptive_i", "-forced_idr", "-force_key_frames", "-global_quality",
+                 "-look_ahead_depth"):
         assert flag not in cmd
     assert "-b:v" in cmd and _value(cmd, "-g") == "240"  # MG-141: -g ook bij av1_vaapi
 

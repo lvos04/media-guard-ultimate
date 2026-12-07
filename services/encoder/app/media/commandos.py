@@ -407,8 +407,22 @@ def gpu_tuning_args() -> list[str]:
 def gpu_keyframe_args(info: dict[str, Any], *, vaapi: bool) -> list[str]:
     """Altijd een begrensde keyframe-afstand (MG-141): zonder -g gaf av1_qsv op de NAS
     AV1-bestanden zonder tussentijdse keyframes, waarin Emby niet kan spoelen. av1_qsv kent
-    -forced_idr (elk I-beeld een keyframe); -idr_interval bestaat alleen bij av1_vaapi."""
-    return ["-g", str(gpu_gop(info))] + ([] if vaapi else ["-forced_idr", "1"])
+    -forced_idr (elk I-beeld een keyframe); -idr_interval bestaat alleen bij av1_vaapi.
+    Bij av1_qsv markeert -force_key_frames bovendien periodieke invoerbeelden, zodat
+    -forced_idr daadwerkelijk iets te forceren heeft. Het effect op een echte NAS is niet
+    gemeten; de controle na afloop (``controleer_keyframes``) vangt een mislukking af."""
+    gop = gpu_gop(info)
+    args = ["-g", str(gop)]
+    if vaapi:
+        return args
+    from app import afstelling
+
+    if not int(afstelling.get("gpu_gop")):
+        sec: float = GOP_SECONDEN
+    else:
+        fps = fps_van(info)
+        sec = round(gop / fps, 3) if fps else max(1.0, round(gop / 24.0, 3))
+    return [*args, "-forced_idr", "1", "-force_key_frames", f"expr:gte(t,n_forced*{sec:g})"]
 
 
 def gpu_rate_args(target: int, *, vaapi: bool) -> list[str]:
