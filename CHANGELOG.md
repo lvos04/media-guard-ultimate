@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.4.1
+
+Eerste uitgebrachte PostgreSQL-18-release. `v1.4.0` is **niet gepubliceerd** (geen image op GHCR, geen
+GitHub-release): de releasepijplijn stopte op Python 3.14.10, waar `json.loads` te diep geneste JSON niet meer
+met een `RecursionError` afwijst. Alle wijzigingen van 1.4.0 hieronder gelden daarom voor 1.4.1; voor wie van
+1.2.2, 1.3.6 of 1.3.8 komt is niets anders, behalve:
+
+- **Dieptegrens voor JSON in de connector-events:** `correlation_id` uit een refresh-payload wordt bepaald met
+  een iteratieve dieptecontrole (maximaal 1000 niveaus, gelijk aan SQLite `json_valid`) vóór `json.loads`, zodat
+  het gedrag op elke Python-versie gelijk is. Haken in strings en `\"`/`\\`-escapes tellen niet mee.
+- Versienummers in `VERSION`, manifesten, web, OpenAPI en de installatiedocumentatie staan op 1.4.1. Het
+  upgradebewijs blijft de drie poorten 1.2.2, 1.3.6 en 1.3.8 → 1.4.1 gebruiken.
+
 ## 1.4.0
 
 Voor wie van 1.2.2, 1.3.6 of 1.3.8 komt. MediaGuard 1.4.0 vervangt SQLite voor de kern en de

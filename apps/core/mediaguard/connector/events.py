@@ -105,10 +105,34 @@ def _reject(constant: str) -> None:
     raise ValueError(constant)
 
 
+#: zelfde grens als SQLite ``json_valid`` (SQLITE_MAX_JSON_DEPTH); onafhankelijk van RecursionError
+MAX_JSON_DEPTH = 1000
+
+
+def _json_te_diep(payload: str) -> bool:
+    """Iteratief: dieper dan MAX_JSON_DEPTH niveaus ``[``/``{`` (haken in strings tellen niet)."""
+    diepte, in_tekst, escape = 0, False, False
+    for teken in payload:
+        if in_tekst:
+            in_tekst = not (teken == '"' and not escape)
+            escape = teken == "\\" and not escape
+        elif teken == '"':
+            in_tekst = True
+        elif teken in "[{":
+            diepte += 1
+            if diepte > MAX_JSON_DEPTH:
+                return True
+        elif teken in "]}":
+            diepte -= 1
+    return False
+
+
 def _refresh_transaction(payload: str | None) -> int | None:
     """``correlation_id`` als het een geheel JSON-getal is (vroeger json_type 'integer')."""
     try:  # NaN/Infinity en te diep genest zijn voor json_valid ongeldig
-        value = json.loads(payload, parse_constant=_reject) if payload is not None else None
+        if payload is None or _json_te_diep(payload):
+            return None
+        value = json.loads(payload, parse_constant=_reject)
     except (TypeError, ValueError, RecursionError):
         return None  # zoals json_valid: ongeldige JSON telt niet
     txn = value.get("correlation_id") if isinstance(value, dict) else None

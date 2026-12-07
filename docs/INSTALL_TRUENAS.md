@@ -1,8 +1,8 @@
 # Installatie op TrueNAS SCALE — technische referentie
 
 > Gebruik voor TrueNAS **altijd** het [standaard Custom App-formulier](../deploy/truenas/CUSTOM_APP.md)
-> met het alles-in-één-image `ghcr.io/lvos04/mediaguard-core:1.4.0-aio` (met de gemeten digest uit
-> `digests.json` van release `v1.4.0`). De losse containers uit `deploy/truenas/compose.yaml` zijn
+> met het alles-in-één-image `ghcr.io/lvos04/mediaguard-core:1.4.1-aio` (met de gemeten digest uit
+> `digests.json` van release `v1.4.1`). De losse containers uit `deploy/truenas/compose.yaml` zijn
 > uitsluitend de referentie- en ontwikkelroute, geen TrueNAS-installatieweg.
 > De gids bevat de stappen voor installatie, upgrade en terugzetten via de TrueNAS-webinterface.
 

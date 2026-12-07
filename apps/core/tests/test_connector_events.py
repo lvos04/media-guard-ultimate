@@ -273,3 +273,40 @@ def test_transactie_uit_refresh_payload_volgt_json_valid(payload):
         with closing(sqlite3.connect(":memory:")) as db:
             assert db.execute("SELECT json_valid(?)", (payload,)).fetchone() == (0,)
     assert _refresh_transaction('{"correlation_id": 7}') == 7
+
+
+def _diep(n: int, open_: str = "[", dicht: str = "]") -> str:
+    return '{"correlation_id": 7, "a": ' + open_ * n + dicht * n + "}"
+
+
+@pytest.mark.parametrize("payload", [
+    _diep(999),  # object + 999 = 1000 niveaus: de SQLite-grens zelf (1001 wijst SQLite af)
+    '{"correlation_id": 7, "a": ' + '{"b": ' * 998 + "1" + "}" * 998 + "}",
+    _diep(10),
+    '{"correlation_id": 7, "a": "' + "[" * 2000 + '"}',  # haken in een string tellen niet
+    '{"correlation_id": 7, "a": "' + "[" * 2000 + '\\\\"}',  # \\ sluit de string
+    '{"correlation_id": 7, "a": "' + "[" * 2000 + '\\\\\\\\"}',
+    '{"correlation_id": 7, "a": "\\"' + "[" * 2000 + '"}',  # \" blijft binnen de string
+])
+def test_transactie_diepte_binnen_grens_en_strings_geldig(payload):
+    """MG-141: tot 1000 niveaus en haken in strings (met escapes) zijn geldig, zoals json_valid."""
+    from mediaguard.connector.events import _refresh_transaction
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        assert db.execute("SELECT json_valid(?)", (payload,)).fetchone() == (1,)
+    assert _refresh_transaction(payload) == 7
+
+
+@pytest.mark.parametrize("payload", [
+    _diep(1000),  # object + 1000 = 1001 niveaus
+    "[" * 1001 + "]" * 1001,
+    '{"correlation_id": 7, "a": ' + '{"b": ' * 1000 + "1" + "}" * 1000 + "}",
+    '{"correlation_id": 7, "a": ' + '[{"b": ' * 500 + "1" + "}]" * 500 + "}",  # gemengd
+])
+def test_transactie_te_diep_genest_is_none_op_elke_python(payload):
+    """MG-141: dieper dan 1000 → None zonder RecursionError (Python 3.14 geeft die niet meer)."""
+    from mediaguard.connector.events import _refresh_transaction
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        assert db.execute("SELECT json_valid(?)", (payload,)).fetchone() == (0,)
+    assert _refresh_transaction(payload) is None
