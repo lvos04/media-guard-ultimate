@@ -971,7 +971,8 @@ def _pg_info(database_id="0f0e0d0c-0b0a-4908-8706-050403020100", **meta):
 
 def test_smoke_pg_vanaf_140_met_pg_migraties():
     smoke = _smoke()
-    assert not smoke.is_pg("1.3.8") and smoke.is_pg("1.4.0") and smoke.is_pg("1.4.2")
+    assert (not smoke.is_pg("1.3.8") and smoke.is_pg("1.4.0")
+            and smoke.is_pg("1.4.2") and smoke.is_pg("1.4.3"))
     assert smoke.is_pg(_manifest()["version"])
     assert "200_basis" in smoke.pg_schema_versions()
 

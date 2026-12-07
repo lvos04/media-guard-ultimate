@@ -27,6 +27,7 @@ from app.mediaguard.handoff import (
     STATUS_GECOMMIT,
     STATUS_GEWEIGERD,
     STATUS_WACHT_OP_COMMIT,
+    _hercontrole,
     remove_staging,
 )
 from app.mediaguard.inventory import stream_inventory
@@ -717,6 +718,8 @@ def mark_committed(
 ) -> dict[str, Any]:
     if _already(database, job_id, {STATUS_GECOMMIT}):
         return job_view(database, job_id)
+    if not _hercontrole(database, settings, job_id):
+        raise BridgeError(409, "spoelcontrole bij vrijgeven afgekeurd; origineel behouden")
     row = _require_awaiting(database, job_id)
     if not int(row["mg_vervangbaar"]):
         raise BridgeError(

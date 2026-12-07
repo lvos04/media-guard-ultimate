@@ -1,8 +1,8 @@
 # Installatie op TrueNAS SCALE — technische referentie
 
 > Gebruik voor TrueNAS **altijd** het [standaard Custom App-formulier](../deploy/truenas/CUSTOM_APP.md)
-> met het alles-in-één-image `ghcr.io/lvos04/mediaguard-core:1.4.2-aio@sha256:f810bb513107014757d566c306b204be6134a7658e2048a467cb2cd5284f839d`
-> (gelijk aan `digests.json` van release `v1.4.2`). De losse containers uit `deploy/truenas/compose.yaml` zijn
+> met het alles-in-één-image `ghcr.io/lvos04/mediaguard-core:1.4.3-aio`.
+> Vergelijk bij publicatie de digest met `digests.json` van release `v1.4.3`. De losse containers uit `deploy/truenas/compose.yaml` zijn
 > uitsluitend de referentie- en ontwikkelroute, geen TrueNAS-installatieweg.
 > De gids bevat de stappen voor installatie, upgrade en terugzetten via de TrueNAS-webinterface.
 
@@ -129,7 +129,7 @@ krijgen de bibliotheek schrijfbaar gekoppeld, maar schrijven wordt in software t
   sleutel `encoding.cache_min_free_gb`). Plan `/work` dus ruim boven 150 GB + de grootste bron
   plus de benodigde ruimte voor het wegwerpcluster.
 
-**Geheugenbudget en Stop Grace Period (1.4.0).**
+**Geheugenbudget en stoppen (1.4.3).**
 - **Geheugenbudget:** PostgreSQL 18 draait in de AIO met vaste, compacte limieten voor een
   4 GB-omgeving naast Emby, de vier forks en GPU-encodes (`shared_buffers = 64MB`,
   `effective_cache_size = 256MB`, `work_mem = 4MB`, `maintenance_work_mem = 32MB` / `64MB` tijdens
@@ -137,10 +137,11 @@ krijgen de bibliotheek schrijfbaar gekoppeld, maar schrijven wordt in software t
   `autovacuum_max_workers = 2`, `jit = off`, `huge_pages = off`). Lokale meting: leeg ~32 MB,
   onder belasting ~38 MB gedeeld; doel in productie is onder ~150 MB RSS. Houd naast Emby en GPU-taken
   rekening met dit extra geheugengebruik en zet bij de eerste installatie geen te krappe containerlimiet.
-- **Stop Grace Period: 60 seconden.** Stel in het Custom App-formulier een stoptermijn van
-  **60 seconden** in (en in compose `stop_grace_period: 60s` / `MG_STOP_TIMEOUT=60`). De bewaker
-  stopt dan eerst web, forks, encoder, recovery en core, en stuurt daarna `SIGINT` (*fast shutdown*)
-  naar PostgreSQL zodat die netjes kan checkpointen en afsluiten vóór een harde kill.
+- **Stoppen/bijwerken:** het TrueNAS Custom App-formulier biedt geen instelbare stoptermijn.
+  Pauzeer daarom lopende encodes in de MediaGuard-UI voordat je stopt of bijwerkt. Vanaf 1.4.3
+  stopt de bewaker de applicatieprocessen kort en netjes en geeft PostgreSQL direct `SIGINT`
+  (*fast shutdown*), zodat het binnen de standaard stoptijd schoon afsluit. Alleen bij Docker
+  Compose/YAML kun je optioneel extra marge geven met `stop_grace_period: 60s`.
 
 ## 3. Poorten
 
@@ -224,7 +225,7 @@ wachtwoorden.
 
 Volg [Terugzetten na een mislukte upgrade](../deploy/truenas/CUSTOM_APP.md#terugzetten-na-een-mislukte-upgrade)
 en [BIJWERKEN.md](../deploy/truenas/BIJWERKEN.md):
-- Vanuit **1.4.x** (1.4.2) met behoud van in 1.4.x opgebouwde voortgang kan je uitsluitend terug naar **1.3.8** (AIO) via **Instellingen › Systeem & back-ups → Terug naar 1.3.x voorbereiden**. Zonder die export start 1.3.8 veilig alleen-lezen vanwege het omzettingstoken.
+- Vanuit **1.4.x** (1.4.3) met behoud van in 1.4.x opgebouwde voortgang kan je uitsluitend terug naar **1.3.8** (AIO) via **Instellingen › Systeem & back-ups → Terug naar 1.3.x voorbereiden**. Zonder die export start 1.3.8 veilig alleen-lezen vanwege het omzettingstoken.
 - Naar **1.2.2** (en oudere `1.3.x` zonder tokenwacht) geldt uitsluitend route (a): zet de snapshotklonen van vóór de upgrade terug op de oude image + digest (alle voortgang sinds de upgrade vervalt dan; Emby blijft op zijn actuele bibliotheek).
 
 Als de kern of de AV1-engine in de huidige bronstand een onbekende schemaversie vindt,

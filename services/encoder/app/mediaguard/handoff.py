@@ -23,7 +23,7 @@ from app.config import Settings
 from app.db import Database
 from app.jobstatus import STATUS_GECOMMIT, STATUS_GEWEIGERD, STATUS_WACHT_OP_COMMIT
 from app.media.beslissen import Besluit
-from app.verificatie import VerificationResult
+from app.verificatie import VerificationResult, controleer_spoelbaarheid
 from app.vervanging import ReplacementError, file_sha256
 
 __all__ = [
@@ -31,10 +31,85 @@ __all__ = [
     "STATUS_GEWEIGERD",
     "STATUS_WACHT_OP_COMMIT",
     "remove_staging",
+    "hercontroleer_wachtende",
     "stage_for_commit",
     "staging_dir",
     "sweep_orphan_staging",
 ]
+
+
+def _json(value: object) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return value
+    try:
+        parsed = json.loads(str(value or "{}"))
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _hercontrole(database: Database, settings: Settings, job_id: int) -> bool:
+    """Fail-closed spoelpoort voor een reeds gestaged resultaat; origineel blijft ongemoeid."""
+    row = database.fetch_one("SELECT * FROM job WHERE id=? AND status=?",
+                             (job_id, STATUS_WACHT_OP_COMMIT))
+    if row is None:
+        return False
+    staged = Path(str(row["mg_staged_pad"] or ""))
+    if not staged.is_file():
+        import logging
+
+        logging.getLogger(__name__).warning(
+            "Hercontrole job %s overgeslagen: klaargezet bestand ontbreekt of is onbereikbaar",
+            job_id)
+        return True  # bereikbaarheid is geen inhoudelijk afkeuroordeel en breekt start niet
+    snapshot = _json(row["mg_snapshot"]) or {}
+    probe = snapshot.get("probe") or {}
+    uitslag = controleer_spoelbaarheid(staged, float(probe.get("duration") or 0))
+    tekst = uitslag.toelichting
+    report = _json(row["mg_verificatie"]) or {}
+    eerdere = str(report.get("hercontrole_spoelen") or "")
+    report["hercontrole_spoelen"] = tekst
+    report["passed"] = bool(report.get("passed", True)) and uitslag.passed
+    database.execute("UPDATE job SET mg_verificatie=? WHERE id=?",
+                     (json.dumps(report, ensure_ascii=False), job_id))
+    verification = database.fetch_one("SELECT toelichting FROM verificatie WHERE job_id=?",
+                                      (job_id,))
+    if verification is not None and tekst not in str(verification["toelichting"] or ""):
+        database.execute("UPDATE verificatie SET toelichting=toelichting || ? WHERE job_id=?",
+                         (f"; {tekst}", job_id))
+    import logging
+
+    logger = logging.getLogger(__name__)
+    if uitslag.passed:
+        if eerdere != tekst:
+            logger.info("Hercontrole job %s: %s", job_id, tekst)
+        return True
+    reden = f"Afgekeurd bij hercontrole: {tekst}"
+    logger.warning("Hercontrole job %s: %s", job_id, reden)
+    remove_staging(settings, job_id)
+    now = datetime.now(UTC).isoformat()
+    database.execute("UPDATE job SET status=?,mg_afgehandeld_op=?,fout=? WHERE id=?",
+                     (STATUS_GEWEIGERD, now, reden[:1000], job_id))
+    database.execute(
+        "INSERT INTO auditlog(soort,onderwerp,oud,nieuw,tijd) VALUES ('mediaguard',?,?,?,?)",
+        (f"job {job_id}", STATUS_WACHT_OP_COMMIT, STATUS_GEWEIGERD, now))
+    return False
+
+
+def hercontroleer_wachtende(database: Database, settings: Settings) -> dict[str, int]:
+    """Hercontrole bij start; één ontbrekend of beschadigd bestand stopt de dienst nooit."""
+    uitkomst = {"goedgekeurd": 0, "afgekeurd": 0, "ontbrekend": 0}
+    rows = database.fetch_all("SELECT id,mg_staged_pad FROM job WHERE status=? ORDER BY id",
+                              (STATUS_WACHT_OP_COMMIT,))
+    for row in rows:
+        if not Path(str(row["mg_staged_pad"] or "")).is_file():
+            uitkomst["ontbrekend"] += 1
+            _hercontrole(database, settings, int(row["id"]))
+        elif _hercontrole(database, settings, int(row["id"])):
+            uitkomst["goedgekeurd"] += 1
+        else:
+            uitkomst["afgekeurd"] += 1
+    return uitkomst
 
 
 def staging_dir(settings: Settings, job_id: int) -> Path:

@@ -396,6 +396,12 @@ def test_start_select1_rollen_en_nette_stop(echt):
                                                   "FROM pg_namespace WHERE nspname IN "
                                                   "('core', 'encode')"))
         assert eigenaren == {"core": "mg_core", "encode": "mg_encode"}
+        # Productierol, geen superuser: bibliotheeksync mag wel zijn sessielokale id-tabel
+        # maken. De andere app-rollen hebben dit databankrecht niet nodig.
+        _query(echt, "mg_core", "CREATE TEMP TABLE _mg_ids(id bigint PRIMARY KEY)")
+        _query(echt, "mg_core", "INSERT INTO _mg_ids VALUES (1)")
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            _query(echt, "mg_encode", "CREATE TEMP TABLE _niet_toegestaan(id bigint)")
         # leesrechten volgen zodra de tabellen er zijn (§2.4)
         _query(echt, "mg_core", "CREATE TABLE core.system_state (key text, value_json text)")
         _query(echt, "mg_core", "INSERT INTO core.system_state VALUES ('emergency_stop', '{}')")

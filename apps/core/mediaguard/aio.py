@@ -1620,7 +1620,9 @@ EXPORT_KLAAR = ("Export klaar: de gegevens staan nu in de SQLite-database van Me
 
 def stop_postgres(pg: Spec) -> None:
     if pg.proc is not None and pg.proc.poll() is None:
-        Supervisor._terminate(pg.proc, grace=60.0, sig=pg.stop_signal)
+        # SIGINT is PostgreSQL 'fast shutdown': verbindingen worden beëindigd en een schoon
+        # checkpoint wordt geschreven. Houd dit pad eveneens binnen Docker's standaardstop.
+        Supervisor._terminate(pg.proc, grace=8.0, sig=pg.stop_signal)
     pg.proc = None
     pg.next_start = time.monotonic() + 30
 

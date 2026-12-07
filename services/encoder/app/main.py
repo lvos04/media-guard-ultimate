@@ -44,7 +44,7 @@ from app.mediaguard.capabilities import (
     honest_dependencies,
 )
 from app.mediaguard.container import prepare_container_storage
-from app.mediaguard.handoff import sweep_orphan_staging
+from app.mediaguard.handoff import hercontroleer_wachtende, sweep_orphan_staging
 from app.mediaguard.holds import set_hold
 from app.metingen import system_metrics_loop
 from app.onderhoud import STORAGE_NOT_READY_PREFIX, maintenance_loop
@@ -219,6 +219,12 @@ def create_app(
             else:
                 if orphans:
                     LOGGER.warning("Verweesde stagingmappen opgeruimd voor jobs: %s", orphans)
+            try:
+                hercontrole = hercontroleer_wachtende(database, app_settings)
+                if any(hercontrole.values()):
+                    LOGGER.info("Hercontrole klaargezette encodes: %s", hercontrole)
+            except Exception:  # noqa: BLE001 - ontbrekende opslag breekt de start nooit
+                LOGGER.exception("Hercontrole van klaargezette encodes mislukt")
         gpu_enabled = database.fetch_one(
             "SELECT ingeschakeld FROM functie WHERE sleutel='gpu_monitor'"
         )

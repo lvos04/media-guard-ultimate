@@ -72,6 +72,28 @@ KORTE_CLIP_S = 15.0
 EERSTE_KEYFRAME_S = 10.0
 
 
+@dataclass(frozen=True, slots=True)
+class Spoelcontrole:
+    passed: bool
+    reason: str
+    keyframes: int
+    max_interval: float
+    cues_vooraan: bool
+
+    @property
+    def toelichting(self) -> str:
+        oordeel = "goedgekeurd" if self.passed else "afgekeurd"
+        cues = "Cues voorin" if self.cues_vooraan else "Cues niet voorin"
+        return (f"Spoelcontrole {oordeel}: {self.keyframes} keyframes, maximaal interval "
+                f"{self.max_interval:.1f} s, {cues}; {self.reason}")
+
+
+def _cues_vooraan(path: Path) -> bool:
+    """Matroska Cues-ID binnen de gereserveerde eerste MiB (na EBML/segmentheaders)."""
+    with path.open("rb") as stream:
+        return b"\x1c\x53\xbb\x6b" in stream.read(1024 * 1024)
+
+
 def _video_pakketten(path: Path, interval: list[str], timeout: float) -> list[tuple[float, bool]]:
     """(pts, keyframe) van de videopakketten; leest alleen pakketkoppen, decodeert niets."""
     result = subprocess.run(
@@ -88,8 +110,8 @@ def _video_pakketten(path: Path, interval: list[str], timeout: float) -> list[tu
     return pakketten
 
 
-def controleer_keyframes(path: Path, duration: float, gop: int = 0,
-                         timeout: float = 600) -> str | None:
+def controleer_spoelbaarheid(path: Path, duration: float, gop: int = 0,
+                             timeout: float = 600) -> Spoelcontrole:
     """Spoelbaarheid van een geëncodeerd resultaat (MG-141). None = goed, anders de reden.
 
     Eist minstens twee keyframes, de eerste binnen 10 s, geen gat tussen keyframes (en tot het
@@ -99,16 +121,21 @@ def controleer_keyframes(path: Path, duration: float, gop: int = 0,
     (audio of ondertitels mogen langer lopen dan het beeld). Clips van hooguit 15 s worden
     niet gecontroleerd."""
     if duration <= KORTE_CLIP_S:
-        return None
+        # De bestaande uitzondering leest bewust geen bestand; meld daarom de indexstatus als
+        # niet vastgesteld zonder de lookahead-poort met een kunstmatig testpad te breken.
+        return Spoelcontrole(True, "korte clip; Cues-positie niet vastgesteld", 0, 0.0, False)
     timeout = max(timeout, duration)  # trage opslag mag een lange film niet afkeuren
     try:
         pakketten = _video_pakketten(path, [], timeout)
         keys = sorted(t for t, key in pakketten if key)
+        cues = _cues_vooraan(path)
         if len(keys) < 2:
-            return f"{len(keys)} keyframe(s) in het videospoor"
+            return Spoelcontrole(False, f"{len(keys)} keyframe(s) in het videospoor",
+                                  len(keys), 0.0, cues)
         start = min(t for t, _ in pakketten)
         if keys[0] - start > EERSTE_KEYFRAME_S:
-            return f"eerste keyframe pas na {keys[0] - start:.1f} s"
+            return Spoelcontrole(False, f"eerste keyframe pas na {keys[0] - start:.1f} s",
+                                  len(keys), 0.0, cues)
         # GOP in seconden met de gemeten beeldsnelheid: r_frame_rate kan bij VFR misleiden.
         beeld = (max(t for t, _ in pakketten) - start) / max(1, len(pakketten) - 1)
         video_einde = max(t for t, _ in pakketten) + beeld
@@ -118,15 +145,28 @@ def controleer_keyframes(path: Path, duration: float, gop: int = 0,
         grenzen = zip(keys, [*keys[1:], video_einde], strict=True)
         gat, waar = max((b - a, a) for a, b in grenzen)
         if gat > drempel:
-            return f"{gat:.1f} s zonder keyframe vanaf {waar - start:.1f} s (grens {drempel:.1f} s)"
+            return Spoelcontrole(False, f"{gat:.1f} s zonder keyframe vanaf "
+                                  f"{waar - start:.1f} s (grens {drempel:.1f} s)",
+                                  len(keys), gat, cues)
         midden = start + video_duur / 2
         # Spoelproef: de demuxer moet op een keyframe vlak vóór het midden landen.
         eerste = _video_pakketten(path, ["-read_intervals", f"{midden:.3f}%+#1"], timeout)
         if not eerste or not eerste[0][1] or not midden - drempel <= eerste[0][0] <= midden + 1:
-            return f"spoelen naar {midden - start:.0f} s landt niet op een keyframe"
+            return Spoelcontrole(False, f"spoelen naar {midden - start:.0f} s landt niet op "
+                                  "een keyframe", len(keys), gat, cues)
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
-        return f"keyframes niet leesbaar ({exc})"
-    return None
+        return Spoelcontrole(False, f"keyframes niet leesbaar ({exc})", 0, 0.0, False)
+    if not cues:
+        return Spoelcontrole(False, "Matroska-zoekindex staat niet voorin", len(keys), gat, cues)
+    return Spoelcontrole(True, "keyframe-afstanden en middenzoekproef zijn goed",
+                          len(keys), gat, cues)
+
+
+def controleer_keyframes(path: Path, duration: float, gop: int = 0,
+                         timeout: float = 600) -> str | None:
+    """Compatibele buitenkant: None bij goedkeuring, anders de concrete afkeurreden."""
+    uitslag = controleer_spoelbaarheid(path, duration, gop, timeout)
+    return None if uitslag.passed else uitslag.reason
 
 
 def verify_result(
@@ -192,14 +232,6 @@ def verify_result(
         reason = ("speelduur wijkt af van de bron" if _known_duration(result.get("duration"))
                   else "speelduur van het resultaat is onbekend")
         return VerificationResult(False, reason, result, mastering_equal)
-    if decision.actie != "opschonen" and result_path.exists():
-        # Alleen bij een nieuwe videostroom; opschonen kopieert de bronvideo ongewijzigd.
-        gop = max(commandos.auto_gop(source_probe), commandos.gpu_gop(source_probe))
-        probleem = controleer_keyframes(result_path, float(source_probe.get("duration") or 0),
-                                        gop)
-        if probleem:
-            return VerificationResult(False, "resultaat is niet goed doorspoelbaar: " + probleem,
-                                      result, mastering_equal)
     if bool(source_probe.get("is_hdr10")) or int(source_probe.get("dv_profile") or 0):
         kleur_ok, kleur_reden = kleur_gelijk(source_probe.get("kleur"), result.get("kleur"))
         if not kleur_ok:
@@ -228,9 +260,18 @@ def verify_result(
             return VerificationResult(
                 False, reden, result, mastering_equal, dv_details, hdr10plus_details
             )
+    spoeltekst = ""
+    if decision.actie != "opschonen" and result_path.exists():
+        gop = max(commandos.auto_gop(source_probe), commandos.gpu_gop(source_probe))
+        spoel = controleer_spoelbaarheid(
+            result_path, float(source_probe.get("duration") or 0), gop)
+        spoeltekst = spoel.toelichting
+        if not spoel.passed:
+            return VerificationResult(False, spoeltekst, result, mastering_equal,
+                                      dv_details, hdr10plus_details)
     return VerificationResult(
         True,
-        "metadata en verplichte sporen zijn behouden",
+        "metadata en verplichte sporen zijn behouden" + (f"; {spoeltekst}" if spoeltekst else ""),
         result,
         mastering_equal,
         dv_details,

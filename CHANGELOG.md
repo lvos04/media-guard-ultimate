@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.4.3
+
+- PostgreSQL kent `mg_core` bij iedere clusterstart het tijdelijke-tabellenrecht toe; bestaande
+  1.4.2-clusters herstellen daardoor zonder handwerk en bibliotheeksync werkt onder de beperkte rol.
+- Retryverwerking gebruikt PostgreSQL `GREATEST`; een statische audit bewaakt de runtime-SQL tegen
+  SQLite-only scalaire functies en overige SQLite-dialectconstructies.
+- Iedere spoelcontrole legt keyframeaantal, grootste interval, Cues-positie en oordeel vast in log
+  en verificatietoelichting. Klaargezette `wacht_op_commit`-resultaten krijgen dezelfde controle bij
+  encoderstart en opnieuw vlak vóór vrijgave; afkeur ruimt alleen staging op en behoudt het origineel.
+- De AIO stopt PostgreSQL direct met fast shutdown binnen de standaard containerstoptijd. De
+  TrueNAS-documentatie verwijst niet langer naar een niet-bestaand formulierveld; pauzeer lopende
+  encodes in de UI. Compose/YAML kan optioneel `stop_grace_period: 60s` gebruiken.
+- De PostgreSQL-rolrooktests dekken de geregistreerde core-jobtypen en de foutpaden voor tijdelijke
+  tabellen en retries. De eerdere timingproef voor back-upherstel vergelijkt voortaan met gemeten
+  machineruis in plaats van een absolute, flakey grens.
+
 ## 1.4.2
 
 Eerste gepubliceerde PostgreSQL-18-release, met de AV1 GPU/CPU keyframe- en spoelbaarheidsfix van 1.4.1.

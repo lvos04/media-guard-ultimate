@@ -129,6 +129,7 @@ def _pakketten(monkeypatch: pytest.MonkeyPatch, keys: list[float], duur: float =
         return [(max(k for k in keys if k <= midden), True)]
 
     monkeypatch.setattr(verificatie, "_video_pakketten", nep)
+    monkeypatch.setattr(verificatie, "_cues_vooraan", lambda _path: True)
 
 
 @pytest.mark.parametrize("keys,reden", [
@@ -167,6 +168,7 @@ def test_spoelproef_moet_op_een_keyframe_landen(monkeypatch: pytest.MonkeyPatch)
 def test_korte_clip_wordt_niet_gecontroleerd(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(verificatie, "_video_pakketten",
                         lambda *_a: pytest.fail("korte clip hoort niet gelezen te worden"))
+    monkeypatch.setattr(verificatie, "_cues_vooraan", lambda _path: True)
     assert verificatie.controleer_keyframes(Path("x.mkv"), 15.0, 120) is None
 
 
@@ -206,7 +208,8 @@ def test_eindcontrole_vervangt_nooit_door_niet_spoelbaar_resultaat(
 ) -> None:
     uitslag = _verify(av1["kapot"], "hercoderen", 20.0, monkeypatch)
     assert not uitslag.passed
-    assert uitslag.reason == "resultaat is niet goed doorspoelbaar: 1 keyframe(s) in het videospoor"
+    assert "Spoelcontrole afgekeurd:" in uitslag.reason
+    assert "1 keyframe(s) in het videospoor" in uitslag.reason
     assert _verify(av1["goed"], "hercoderen", 20.0, monkeypatch).passed
     # Opschonen kopieert de bronvideo en korte clips (≤ 15 s) blijven buiten de controle.
     assert _verify(av1["kapot"], "opschonen", 20.0, monkeypatch).passed

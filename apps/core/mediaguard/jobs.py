@@ -385,7 +385,7 @@ class JobRunner:
             when = datetime.now(UTC) + timedelta(seconds=exc.delay_seconds)
             db.execute(
                 "UPDATE jobs SET status='retry_scheduled', run_after=?, error=?, "
-                "attempts=MAX(attempts-1,0) WHERE id=?",
+                "attempts=GREATEST(attempts-1,0) WHERE id=?",
                 (when.isoformat(timespec="seconds"), f"Wacht: {exc}", ctx.job_id),
             )
             ctx.log(f"Wacht: {exc}", "info")

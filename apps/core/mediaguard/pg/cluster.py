@@ -429,6 +429,11 @@ class Cluster:
                 ident(DATABASE)))
             conn.execute(sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(
                 ident(DATABASE), sql.SQL(", ").join(map(ident, gebruikers))))
+            # Bibliotheeksync gebruikt een sessielokale tabel voor grote id-lijsten. Dit
+            # databankrecht wordt ook bij iedere herstart gezet, zodat clusters van vóór
+            # 1.4.3 zonder handmatige ingreep worden hersteld.
+            conn.execute(sql.SQL("GRANT TEMP ON DATABASE {} TO {}").format(
+                ident(DATABASE), ident("mg_core")))
             conn.execute("REVOKE ALL ON SCHEMA public FROM PUBLIC")
             for naam, eigenaar in SCHEMA_EIGENAAR.items():
                 conn.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {} AUTHORIZATION {}").format(

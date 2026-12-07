@@ -6,13 +6,13 @@ owner_repo: lvos04/media-guard-ultimate
 category: media
 description_nl: >-
   MediaGuard bundelt webinterface, core, recovery, AV1-encoder en de vier Sonarr/Radarr-instanties in één image.
-version: "1.4.2"
+version: "1.4.3"
 install:
   method: custom_app
 image:
   repository: ghcr.io/lvos04/mediaguard-core
-  tag: 1.4.2-aio
-  digest: sha256:f810bb513107014757d566c306b204be6134a7658e2048a467cb2cd5284f839d
+  tag: 1.4.3-aio
+  digest: null
 custom_app:
   storage:
     - name: appdata

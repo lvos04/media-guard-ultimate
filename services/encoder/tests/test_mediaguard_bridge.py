@@ -25,6 +25,8 @@ from app.db import Database
 from app.main import create_app
 from app.media.probe import probe
 from app.mediaguard.capabilities import apply_lane_gates
+from app.mediaguard.handoff import hercontroleer_wachtende
+from app.verificatie import Spoelcontrole
 from app.vervanging import file_sha256
 
 pytestmark = pytest.mark.usefixtures("mg_testdata")
@@ -396,6 +398,43 @@ def test_hardlink_wordt_in_handoff_gemeld_niet_verbroken(
     job = client.get(f"/api/mediaguard/v1/jobs/{job_id}", headers=HEADERS).json()
     assert job["source_snapshot"]["nlink"] == 2
     assert source.stat().st_ino == seed.stat().st_ino  # hardlink intact
+
+
+def test_oude_staging_wordt_bij_start_afgekeurd_en_commit_geblokkeerd(
+    mg_client: MgClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, database, configured = mg_client
+    source = copy_into_media(configured, mg_fixture("mg-dual-audio.mkv"), "films/oud.mkv")
+    bron = source.read_bytes()
+    job_id = _create(client, source)
+    assert run_bridge_job(database, configured, job_id) is True
+    monkeypatch.setattr("app.mediaguard.handoff.controleer_spoelbaarheid", lambda *_a, **_k:
+                        Spoelcontrole(False, "geen tussentijdse keyframes", 1, 120.0, False))
+    assert hercontroleer_wachtende(database, configured)["afgekeurd"] == 1
+    row = database.fetch_one("SELECT status,fout FROM job WHERE id=?", (job_id,))
+    assert row is not None and row["status"] == "geweigerd"
+    assert "Afgekeurd bij hercontrole" in str(row["fout"])
+    assert source.read_bytes() == bron
+    assert not (configured.effective_staging_root / str(job_id)).exists()
+    response = client.post(f"/api/mediaguard/v1/jobs/{job_id}/committed", headers=HEADERS,
+                           json={})
+    assert response.status_code == 409
+
+
+def test_geldige_staging_blijft_idempotent_wachten(
+    mg_client: MgClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, database, configured = mg_client
+    source = copy_into_media(configured, mg_fixture("mg-dual-audio.mkv"), "films/nieuw.mkv")
+    job_id = _create(client, source)
+    assert run_bridge_job(database, configured, job_id) is True
+    monkeypatch.setattr("app.mediaguard.handoff.controleer_spoelbaarheid", lambda *_a, **_k:
+                        Spoelcontrole(True, "zoekproef goed", 24, 5.0, True))
+    assert hercontroleer_wachtende(database, configured)["goedgekeurd"] == 1
+    assert hercontroleer_wachtende(database, configured)["goedgekeurd"] == 1
+    row = database.fetch_one("SELECT status,mg_verificatie FROM job WHERE id=?", (job_id,))
+    assert row is not None and row["status"] == "wacht_op_commit"
+    assert str(row["mg_verificatie"]).count("Spoelcontrole goedgekeurd") == 1
 
 
 @pytest.mark.alleen_sqlite  # leest sqlite_master; PG-schema komt uit 100_basis
