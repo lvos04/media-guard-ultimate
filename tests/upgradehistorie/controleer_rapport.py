@@ -108,11 +108,19 @@ def vulling(pad: Path, *, eis_pg: bool = False) -> dict:
     standen = []
     for deel in delen:
         gevuld = {}
+        # Vermelde eigen S7b-hersteltest(s) van de update-dump: precies dat aantal extra jobs.
+        vermeld = re.findall(r"^Eigen S7b-hersteltest van de update-dump: (\d+) nieuwe job\(s\)",
+                             deel, re.MULTILINE)
+        assert len(vermeld) <= 1 and vermeld != ["0"], f"S7b-regel dubbel of nul: {vermeld}"
+        s7b = int(vermeld[0]) if vermeld else 0
         for regel in deel.splitlines():
             velden = [s.strip() for s in regel.strip("|").split("|")]
             if len(velden) == 7 and velden[2].isdigit():
                 voor, na, verloren, gewijzigd, nieuw = map(int, velden[2:])
                 assert 0 < voor <= na and verloren == gewijzigd == 0 and nieuw >= 0
+                if tuple(velden[:2]) == ("core/mediaguard.db", "jobs"):
+                    assert na - voor == s7b and (nieuw == s7b if s7b else True), (
+                        "jobs", voor, na, s7b)
                 naam = tuple(velden[:2])
                 assert naam not in gevuld
                 gevuld[naam] = (voor, na)
@@ -139,7 +147,8 @@ def vulling(pad: Path, *, eis_pg: bool = False) -> dict:
         # het er meer (run 271: 14 en 5). Minimum, en vóór == na (niets verloren).
         for tabel, minimum in (("jobs", 6 if bestandsproef else 4), ("outbox_events", 2)):
             voor, na = gevuld["core/mediaguard.db", tabel]
-            assert voor == na and voor >= minimum, (tabel, voor, na, minimum)
+            assert na - voor == (s7b if tabel == "jobs" else 0) and voor >= minimum, (
+                tabel, voor, na, minimum)
         if bestandsproef:
             for tabel, aantal in (("encoding_jobs", 2), ("replacement_transactions", 5),
                                  ("replacement_journal", 4), ("quarantine_items", 4)):

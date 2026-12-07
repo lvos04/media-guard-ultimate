@@ -1003,6 +1003,17 @@ def _hersteltests_update_dump(voor: dict[str, Any], na: dict[str, Any]) -> int:
                                 str(rij[kol.index("target_id")])))
 
 
+def s7b_regel(voor: dict[str, Any], na: dict[str, Any]) -> list[str]:
+    """Rapportregel (alleen bij N > 0) die de eigen S7b-jobs exact vermeldt; de
+    rapportcontrole (tests/upgradehistorie/controleer_rapport.py) eist precies dit aantal."""
+    n = _hersteltests_update_dump(voor, na)
+    if not n:
+        return []
+    tekst = (f"Eigen S7b-hersteltest van de update-dump: {n} nieuwe job(s) "
+             "(backup.hersteltest op mediaguard-update-*.dump), geteld bij core/mediaguard.db jobs.")
+    return [tekst]
+
+
 def tel_voortgang(voor: dict[str, Any], na: dict[str, Any]) -> list[str]:
     fouten = []
     eigen = _hersteltests_update_dump(voor, na)
@@ -2135,7 +2146,7 @@ print(json.dumps(controleer_bestanden(Path("/mnt"), sys.argv[1])))
         f_upg += open_upg
         fouten += [f"upgrade: {f}" for f in f_upg]
         tekst = rapport(f"Upgradebewijs {fixture['version']} → {self.a.versie}", f_upg, toegepast,
-                        overzicht, [regel_upg, *regels_vorige, *regels_pg])
+                        overzicht, [regel_upg, *s7b_regel(voor, na), *regels_vorige, *regels_pg])
         # 4. terugzetten = vorige image + snapshot van vóór de update (contract §2.3 regel 7a)
         self.stap("terugzetten: vorige release op de snapshot van vóór de update")
         self.shell("set -e; for d in config work data; do "
@@ -2170,7 +2181,7 @@ print(json.dumps(controleer_bestanden(Path("/mnt"), sys.argv[1])))
         f_terug += open_terug
         fouten += [f"terugzetten: {f}" for f in f_terug]
         tekst += "\n" + rapport("Terugzetten (vorige image + snapshot)", f_terug, t_terug, o_terug,
-                                [regel_terug, *regels_terug])
+                                [regel_terug, *s7b_regel(voor, terug), *regels_terug])
         backups = self.shell("ls -1 /mnt/config/core/backups/voor-update 2>/dev/null | head -5 "
                              "|| true")
         sets = backups or "geen (niets te migreren)"

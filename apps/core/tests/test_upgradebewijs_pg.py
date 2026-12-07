@@ -767,3 +767,65 @@ def test_deelproef_7_controleert_de_sqlite_bron_na_de_herstart() -> None:
     deel = bron.split("# -- 7 (initdb, omzetting)")[1]
     assert 'self.token_buiten("config-kill")["sqlite"]' in deel
     assert deel.count('token_buiten("config-kill")') >= 2  # vóór de start en na de herstart
+
+
+def _vol_rapport(jobs_na: int = 6, *, s7b: int | None = None, nieuw: int = 0, verloren: int = 0,
+                 gewijzigd: int = 0, tabel_na: int = 2, vorige: str = "1.3.0") -> str:
+    """Volledig synthetisch rapport voor ``vulling``; alleen de upgradekant wijkt af."""
+    def deel(afwijkend: bool) -> str:
+        rij = "| {} | {} | {} | {} | {} | {} | {} |".format
+        rijen = [rij("core/mediaguard.db", f"t{i}", 1, 1, 0, 0, 0) for i in range(149 - 9)]
+        for tabel, aantal in (("users", 4), ("mediaserver_pending", 3), ("outbox_events", 2),
+                              ("encoding_jobs", 2), ("replacement_transactions", 5),
+                              ("replacement_journal", 4), ("quarantine_items", 4)):
+            na = tabel_na if afwijkend and tabel == "outbox_events" else aantal
+            rijen.append(rij("core/mediaguard.db", tabel, aantal, na, 0, 0, 0))
+        rijen.append(rij("core/mediaguard.db", "jobs", 6, jobs_na if afwijkend else 6,
+                         verloren if afwijkend else 0, gewijzigd if afwijkend else 0,
+                         nieuw if afwijkend else 0))
+        rijen.append(rij("encode/app.db", "job", 2, 2, 0, 0, 0))
+        for fork in ("sonarr-series", "sonarr-anime", "radarr-films", "radarr-animefilms"):
+            db = f"{fork}/{fork.split('-')[0]}.db"
+            rijen += [rij(db, t, 1, 1, 0, 0, 0) for t in ("VersionInfo", "DelayProfiles")]
+        rijen.append(rij("radarr-films/radarr.db", "NamingConfig", 1, 1, 0, 0, 0))
+        rijen.append(rij("radarr-animefilms/radarr.db", "NamingConfig", 1, 1, 0, 0, 0))
+        extra = (f"\nEigen S7b-hersteltest van de update-dump: {s7b} nieuwe job(s) (x).\n"
+                 if afwijkend and s7b is not None else "")
+        return ("\n".join(rijen) + "\nOpen overdrachten (mediaserver_pending zonder done_at): "
+                "vóór 1, na 1.\n" + extra)
+
+    schema = "".join(
+        f"- {s}: Docker unhealthy, herstarts 0, gezondheidsstatus down. Gewijzigde tabellen: "
+        "geen.\n  SQLite-hulpbestanden gewijzigd: geen.\n" for s in ("core", "encode"))
+    return (f"## Upgradebewijs {vorige} → {vorige}\n\n" + deel(True)
+            + "\n## Terugzetten (vorige image + snapshot)\n\n" + deel(False)
+            + "\nUpgrade: niets verloren\n\nterugzetten: niets verloren\n\n"
+            "4/4 SHA-256 gelijk na update en op de drie terugvalklonen.\n\n" + schema)
+
+
+def _vulling(tmp_path: Path, tekst: str) -> dict:
+    pad = tmp_path / "r.md"
+    pad.write_text(tekst, encoding="utf-8")
+    return _controleer().vulling(pad)
+
+
+def test_controleer_rapport_s7b_hersteltest_vermeld_is_groen(tmp_path: Path) -> None:
+    assert _vulling(tmp_path, _vol_rapport())[("core/mediaguard.db", "jobs")] == 6
+    _vulling(tmp_path, _vol_rapport(7, s7b=1, nieuw=1))
+    _vulling(tmp_path, _vol_rapport(8, s7b=2, nieuw=2))
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"jobs_na": 7, "nieuw": 1},                        # onvermeld 6 → 7
+    {"jobs_na": 8, "s7b": 1, "nieuw": 2},              # 6 → 8 bij vermelde 1
+    {"jobs_na": 7, "s7b": 2, "nieuw": 1},              # vermeld 2, maar 1 gezien
+    {"jobs_na": 6, "s7b": 1},                          # vermeld, maar niet aanwezig
+    {"jobs_na": 7, "s7b": 1, "nieuw": 0},              # nieuw-kolom klopt niet
+    {"jobs_na": 7, "s7b": 1, "nieuw": 1, "verloren": 1},
+    {"jobs_na": 7, "s7b": 1, "nieuw": 1, "gewijzigd": 1},
+    {"tabel_na": 3},                                   # andere tabel (outbox_events) wijkt af
+    {"jobs_na": 7, "s7b": 0, "nieuw": 1},              # nul-regel is niet toegestaan
+])
+def test_controleer_rapport_s7b_hersteltest_afwijking_is_rood(tmp_path: Path, kwargs: Any) -> None:
+    with pytest.raises(AssertionError):
+        _vulling(tmp_path, _vol_rapport(**kwargs))
