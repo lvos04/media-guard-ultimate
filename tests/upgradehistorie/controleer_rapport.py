@@ -90,7 +90,7 @@ def vulling(pad: Path, *, eis_pg: bool = False) -> dict:
     # kerntabellen en de scanbijdragen van de encoder.
     aantal_tabellen = {"1.2.2": 134, "1.3.0": 149, "1.3.1": 149, "1.3.2": 149, "1.3.3": 149,
                        "1.3.5": 149, "1.3.6": 149, "1.3.7": 149, "1.3.8": 149, "1.4.0": 149,
-                       "1.4.1": 149, "1.4.2": 149}[vorige]
+                       "1.4.1": 149, "1.4.2": 149, "1.4.3": 149}[vorige]
     for uitkomst in ("Upgrade: niets verloren", "terugzetten: niets verloren"):
         assert tekst.splitlines().count(uitkomst) == 1
     bestandsproef = "4/4 SHA-256 gelijk na update en op de drie terugvalklonen." in tekst
@@ -98,7 +98,7 @@ def vulling(pad: Path, *, eis_pg: bool = False) -> dict:
         # Het bestaande historische rapport van 1.2.2 gebruikte alleen de vier fixturetaken.
         assert "## Upgradebewijs 1.2.2 → 1.2.2" in tekst
     if vorige in ("1.3.0", "1.3.1", "1.3.2", "1.3.3", "1.3.5", "1.3.6", "1.3.7", "1.3.8",
-                  "1.4.0", "1.4.1", "1.4.2"):
+                  "1.4.0", "1.4.1", "1.4.2", "1.4.3"):
         for schema in ("core", "encode"):
             regel = (f"- {schema}: Docker unhealthy, herstarts 0, gezondheidsstatus down. "
                      "Gewijzigde tabellen: geen.\n  SQLite-hulpbestanden gewijzigd: geen.")
