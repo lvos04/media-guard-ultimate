@@ -58,6 +58,16 @@ from app.vervanging import ReplacementError, recover_replacements
 LOGGER = logging.getLogger(__name__)
 
 
+async def _hercontrole_bij_start(database: Database, instellingen: Settings) -> None:
+    try:
+        uitkomst = await hercontroleer_wachtende(database, instellingen)
+    except Exception:  # noqa: BLE001 - ontbrekende opslag breekt de dienst nooit
+        LOGGER.exception("Hercontrole van klaargezette encodes mislukt")
+        return
+    if any(uitkomst.values()):
+        LOGGER.info("Hercontrole klaargezette encodes: %s", uitkomst)
+
+
 def _ensure_default_profile(database: Database) -> None:
     row = database.fetch_one("SELECT id FROM profiel LIMIT 1")
     if row is None:
@@ -209,6 +219,7 @@ def create_app(
         if decides_itself:
             application.state.scan_scheduler.initialize_schedule()
         recovery = recover_replacements(database, app_settings)
+        hercontrole_task: asyncio.Task[None] | None = None
         if recovery:
             LOGGER.warning("%d vervangtransacties beoordeeld bij opstart", len(recovery))
         if app_settings.replacement_mode == "handoff":
@@ -219,12 +230,9 @@ def create_app(
             else:
                 if orphans:
                     LOGGER.warning("Verweesde stagingmappen opgeruimd voor jobs: %s", orphans)
-            try:
-                hercontrole = hercontroleer_wachtende(database, app_settings)
-                if any(hercontrole.values()):
-                    LOGGER.info("Hercontrole klaargezette encodes: %s", hercontrole)
-            except Exception:  # noqa: BLE001 - ontbrekende opslag breekt de start nooit
-                LOGGER.exception("Hercontrole van klaargezette encodes mislukt")
+            # Achtergrond: het lezen van tientallen films mag /livez en de API niet ophouden.
+            hercontrole_task = asyncio.create_task(
+                _hercontrole_bij_start(database, app_settings))
         gpu_enabled = database.fetch_one(
             "SELECT ingeschakeld FROM functie WHERE sleutel='gpu_monitor'"
         )
@@ -277,6 +285,10 @@ def create_app(
         if ai_controller_task is not None:
             with suppress(SchemaTooNew):
                 await ai_controller_task
+        if hercontrole_task is not None:
+            hercontrole_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await hercontrole_task
         integration_task.cancel()
         with suppress(asyncio.CancelledError, SchemaTooNew):
             await integration_task

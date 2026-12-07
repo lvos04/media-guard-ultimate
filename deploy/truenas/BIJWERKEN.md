@@ -36,7 +36,7 @@ Een andere naam kan bij een eigen kopie horen. **STOP** als de herkomst, vorige 
 ## 3. Kies het pad voor de gevonden installatie
 
 Gebruik voor release **v1.4.3** de repository `ghcr.io/lvos04/mediaguard-core` en vul bij **Tag** `1.4.3-aio` in. Vergelijk na publicatie `app_id`, `version`, `image`, `tag` en de opgehaalde digest met **digests.json**. Lees ook **upgradebewijs.md**. Ontbreekt een bijlage of wijkt de digest af, stel de wijziging uit. Controleer vóór het opslaan dat:
-- lopende encodes in de MediaGuard-UI zijn gepauzeerd; 1.4.3 stopt PostgreSQL daarna direct en schoon via fast shutdown binnen de standaard stoptijd (alleen Compose/YAML: optioneel `stop_grace_period: 60s`);
+- lopende encodes in de MediaGuard-UI zijn gepauzeerd; 1.4.3 stopt binnen de standaard stoptijd van 10 s en geeft PostgreSQL na ongeveer 3,5 s een schone fast shutdown (alleen Compose/YAML: meer tijd met `stop_grace_period` én `MG_STOP_TIMEOUT` op dezelfde waarde);
 - op `/config` en `/work` voldoende vrije ruimte is voor de eenmalige omzetting (zie [CUSTOM_APP.md](CUSTOM_APP.md#vooraf));
 - op de appdata-dataset **Strip ACL** (recursief) met eigenaar `apps (568)` is uitgevoerd. Dit is **verplicht**, ook bij een bestaande privé-ACL: onder `aclmode=restricted` weigert de kernel `fchmod` op het PostgreSQL-token en de gegevensmap (`EPERM`);
 - op `/work` minstens ~2,5–3× de grootte van de huidige SQLite-databases vrij is (piek in de proef ~2,4×, daarna weer leeg) en op `/config` minstens ~4× (de originele SQLite blijft bewaard);

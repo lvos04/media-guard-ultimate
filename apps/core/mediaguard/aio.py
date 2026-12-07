@@ -169,22 +169,27 @@ class Spec:
                 *map(str, self.restricted_roots), self.name, *self.argv]
 
 
-# Stop Grace Period uit de README (60 s) min een marge, zodat de supervisor zelf klaar is
-# vóór Docker hard stopt. Andere waarde: MG_STOP_TIMEOUT (gelijk aan de Stop Grace Period).
-STOP_GRACE_DEFAULT = 60
-STOP_MARGIN = 5.0
-DEFAULT_STOP_BUDGET = STOP_GRACE_DEFAULT - STOP_MARGIN
-# Is de Stop Grace Period niet ingesteld, dan killt Docker/TrueNAS na 10 s. Daarom wachten
-# snelle diensten per rang hooguit FAST_STOP_WAIT, en krijgen recovery en core hun SIGTERM
-# uiterlijk LATE_SIGTERM_AT (+ één snelle rang) na het begin van de stop, ook als de encoder
-# nog afrondt. De encoder houdt daarna de rest van het budget.
+# Standaardstoptijd van Docker/TrueNAS (10 s; een TrueNAS Custom App heeft geen veld om die te
+# verlengen) min een marge, zodat de supervisor zelf klaar is vóór Docker hard stopt. Wie in
+# Compose/YAML ``stop_grace_period`` verlengt, zet MG_STOP_TIMEOUT op dezelfde waarde; de
+# encoder krijgt dan meer tijd om lopende jobs terug te zetten.
+STOP_GRACE_DEFAULT = 10
+STOP_MARGIN = 5.0  # bij korte stoptijden kleiner: hooguit 10 % van de stoptijd
+DEFAULT_STOP_BUDGET = STOP_GRACE_DEFAULT - min(STOP_MARGIN, STOP_GRACE_DEFAULT / 10)
+# Tijdlijn naast de stopvolgorde per rang: snelle diensten wachten per rang hooguit
+# FAST_STOP_WAIT; alle app-diensten (ook recovery en core) krijgen hun stopsignaal uiterlijk op
+# LATE_SIGTERM_AT, ook als de encoder nog afrondt (hij houdt daarna de rest van het budget).
+# PostgreSQL (DB_STOP_RANK) krijgt uiterlijk PG_STOP_RESERVE vóór het einde van het budget
+# SIGINT: fast shutdown met schoon checkpoint (nooit -m immediate). Bij 10 s: ±3,5 s.
 FAST_STOP_WAIT = 2.0
 LATE_SIGTERM_AT = 6.0
+PG_STOP_RESERVE = 5.5
+DB_STOP_RANK = 10
 
 
 def stop_budget(env: dict[str, str]) -> float:
     grace = _env_int(env, "MG_STOP_TIMEOUT", STOP_GRACE_DEFAULT)
-    return float(max(5.0, min(3600.0, grace - STOP_MARGIN)))
+    return float(max(5.0, min(3600.0, grace - min(STOP_MARGIN, grace / 10))))
 
 
 def _env_int(env: dict[str, str], name: str, default: int) -> int:
@@ -388,7 +393,7 @@ def build_specs(env: dict[str, str]) -> list[Spec]:
     specs.insert(0, Spec(
         "postgres", cluster.argv(), {**base, "HOME": str(cluster.base), "LC_ALL": "C.UTF-8"},
         check=cluster.ping, before_start=cluster.prepare, ready_wait=120, grace=60,
-        probe_timeout=2.0, max_fails=6, stop_rank=10, stop_signal=signal.SIGINT))
+        probe_timeout=2.0, max_fails=6, stop_rank=DB_STOP_RANK, stop_signal=signal.SIGINT))
     specs += core_specs
     specs.append(Spec(
         "web", [env.get("MG_AIO_NODE", "/usr/local/bin/node"), "server.mjs"],
@@ -1306,16 +1311,14 @@ class Supervisor:
 
     def stop(self, *_args: object, budget: float | None = None) -> None:
         """Afsluiten in afhankelijkheidsvolgorde: eerst web, dan Sonarr/Radarr, dan de
-        encoder (met ffmpeg-groepen), en als laatste recovery en core. Wat na het budget
-        nog leeft, wordt gekild.
+        encoder (met ffmpeg-groepen), dan recovery en core, en als laatste PostgreSQL. Wat na
+        het budget nog leeft, wordt gekild.
 
-        Budget: de stoptijd van de container (README: Stop Grace Period 60 s, instelbaar met
-        MG_STOP_TIMEOUT) min een marge, zodat lopende encodes netjes kunnen afbreken en hun
-        job terugzetten. Vroeger vast 8 s; de encoder kreeg daarvan maar een paar seconden
-        (verbeterpunt 30). Is die stoptijd niet ingesteld (Docker-standaard 10 s), dan krijgen
-        recovery en core toch hun SIGTERM binnen ±8 s: snelle diensten wachten per rang
-        hooguit FAST_STOP_WAIT en op de encoder wordt hooguit tot LATE_SIGTERM_AT gewacht; hij
-        rondt daarna verder af tot het einde van het budget."""
+        Budget: de stoptijd van de container (standaard Docker/TrueNAS 10 s; meer met
+        ``stop_grace_period`` + MG_STOP_TIMEOUT) min een marge. Binnen dat budget geldt een
+        tijdlijn (zie ``_stop_rangen``): app-diensten uiterlijk op LATE_SIGTERM_AT hun
+        SIGTERM, PostgreSQL uiterlijk PG_STOP_RESERVE vóór het einde SIGINT (fast shutdown),
+        zodat het ook bij 10 s schoon afsluit vóór Docker SIGKILL stuurt."""
         if self.stopping:
             return
         with self._start_lock:
@@ -1332,25 +1335,44 @@ class Supervisor:
     def _stop_rangen(self, specs: list[Spec], budget: float) -> None:
         start = time.monotonic()
         deadline = start + budget
-        late_at = start + min(budget, LATE_SIGTERM_AT)
-        ranks = sorted({s.stop_rank for s in specs})
-        for rank in ranks:
+        pg_at = start + max(0.5, budget - PG_STOP_RESERVE)
+        late_at = start + max(0.0, min(LATE_SIGTERM_AT, budget - PG_STOP_RESERVE - 1.5))
+        gestuurd: set[int] = set()
+
+        def sein(rij: list[Spec]) -> None:
+            for s in rij:
+                if id(s) not in gestuurd and s.proc is not None and s.proc.poll() is None:
+                    gestuurd.add(id(s))
+                    _signal_group(s.proc, s.stop_signal)
+
+        def wacht(proc: subprocess.Popen[bytes] | WebProcess, until: float) -> None:
+            """Wacht tot ``until``; onderweg de tijdlijn (late_at, pg_at) uitvoeren."""
+            while proc.poll() is None:
+                nu = time.monotonic()
+                if nu >= late_at:
+                    sein([s for s in specs if s.stop_rank < DB_STOP_RANK])
+                if nu >= pg_at:
+                    sein(specs)
+                if nu >= until:
+                    return
+                volgende = min(t for t in (until, late_at, pg_at) if t > nu)
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(max(0.05, volgende - nu))
+
+        for rank in sorted({s.stop_rank for s in specs}):
             in_rang = [s for s in specs
                        if s.stop_rank == rank and s.proc and s.proc.poll() is None]
-            for spec in in_rang:
-                _signal_group(spec.proc, spec.stop_signal)  # type: ignore[arg-type]
+            sein(in_rang)
             slow = any(s.slow_stop for s in in_rang)
             until = min(deadline, late_at if slow else time.monotonic() + FAST_STOP_WAIT)
             for spec in in_rang:
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    spec.proc.wait(max(0.05, until - time.monotonic()))  # type: ignore[union-attr]
+                wacht(spec.proc, until)  # type: ignore[arg-type]
         # Wie nog afrondt (de encoder zet lopende jobs terug), krijgt de rest van het budget;
         # pas daarna hard stoppen. Vroeger volgde de kill zodra core snel klaar was.
         for spec in specs:
             proc = spec.proc
             if proc is not None and proc.poll() is None:
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    proc.wait(max(0.05, deadline - time.monotonic()))
+                wacht(proc, deadline)
         for spec in specs:
             proc = spec.proc
             if proc is not None and proc.poll() is None:

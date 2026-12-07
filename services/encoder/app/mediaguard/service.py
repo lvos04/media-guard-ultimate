@@ -27,7 +27,7 @@ from app.mediaguard.handoff import (
     STATUS_GECOMMIT,
     STATUS_GEWEIGERD,
     STATUS_WACHT_OP_COMMIT,
-    _hercontrole,
+    hercontroleer,
     remove_staging,
 )
 from app.mediaguard.inventory import stream_inventory
@@ -718,8 +718,8 @@ def mark_committed(
 ) -> dict[str, Any]:
     if _already(database, job_id, {STATUS_GECOMMIT}):
         return job_view(database, job_id)
-    if not _hercontrole(database, settings, job_id):
-        raise BridgeError(409, "spoelcontrole bij vrijgeven afgekeurd; origineel behouden")
+    # Geen spoelcontrole meer hier: core meldt dit pas ná de vervanging; die wordt altijd
+    # bevestigd. Het vangnet zit vóór de vervanging in verify_staged.
     row = _require_awaiting(database, job_id)
     if not int(row["mg_vervangbaar"]):
         raise BridgeError(
@@ -755,6 +755,16 @@ def mark_committed(
         (f"job {job_id}", STATUS_WACHT_OP_COMMIT, STATUS_GECOMMIT, now),
     )
     return job_view(database, job_id)
+
+
+def verify_staged(database: Database, settings: Settings, job_id: int) -> dict[str, Any]:
+    """Spoelcontrole vlak vóór core de vervangingstransactie maakt (Bibliotheek vrijgeven).
+
+    ``uitkomst``: goedgekeurd (core mag vervangen), afgekeurd (job geweigerd, staging weg,
+    origineel onaangeroerd) of niet_vastgesteld (niets gewijzigd; core vervangt niet)."""
+    _require_awaiting(database, job_id)
+    uitkomst, toelichting = hercontroleer(database, settings, job_id)
+    return {"job_id": job_id, "uitkomst": uitkomst, "toelichting": toelichting}
 
 
 def mark_rejected(

@@ -42,7 +42,7 @@ staat met een uitleg in gewoon Nederlands en één knop op één plek. Status 0.
 | AV1: GPU > 30 min leeg terwijl er werk is | **nee** | Nog te doen + pushmelding (één per stilstand); alleen info als al het werk CPU-werk is | Nu proberen | autopilot zoekt elke ronde werk voor de GPU | nieuw zichtbaar |
 | AV1-encode 'te traag voor de CPU' | **nee** (nooit meer geprobeerd, ook na een noodstop) | — | — | na een dag opnieuw, hooguit 2×; telt niet als fout; noodstoptijd telt niet mee in de meting | — |
 | Kwaliteitsmeting (VMAF én SSIM) lukte op geen enkele steekproef | **nee** (ging zonder waarschuwing door) | Problemen (via mislukte job) | — | resultaat niet geplaatst, origineel blijft; opnieuw volgens de gewone regels | nieuw zichtbaar |
-| Encode afgebroken door een geplande stop/update | telde als herstartlus (na 3× 'mislukt') | — | — | terug in de wachtrij, telt niet mee; de stop krijgt 55 s (`MG_STOP_TIMEOUT`) | — |
+| Encode afgebroken door een geplande stop/update | telde als herstartlus (na 3× 'mislukt') | — | — | terug in de wachtrij, telt niet mee; de stop krijgt standaard 9 s; meer met `MG_STOP_TIMEOUT` (min 10 %, hooguit 5 s marge) | — |
 | Activatie geweigerd door het bestandssysteem (EPERM/ruimte) | encode weggegooid | AV1 Studio (wacht op activatie) | — | encode bewaard, opnieuw na 6 uur; eerder afgewezen 2× na 24 uur (0.2.11) | — |
 
 **KPI's:** de besparing in AV1 Studio en Overzicht noemt apart wat nog op activatie wacht

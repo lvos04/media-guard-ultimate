@@ -374,6 +374,16 @@ def _query(cluster: pgc.Cluster, role: str, sql: str, *params):
         return cur.fetchall() if cur.description else None
 
 
+def _temp_tabel(cluster: pgc.Cluster):
+    """Zoals library/sync: CREATE TEMP, vullen en lezen binnen één sessie als mg_core."""
+    import psycopg
+
+    with psycopg.connect(cluster.dsn("mg_core"), autocommit=True) as conn:
+        conn.execute("CREATE TEMP TABLE IF NOT EXISTS _mg_ids(id bigint PRIMARY KEY)")
+        conn.execute("INSERT INTO _mg_ids VALUES (1) ON CONFLICT DO NOTHING")
+        return conn.execute("SELECT id FROM _mg_ids").fetchall()
+
+
 def test_start_select1_rollen_en_nette_stop(echt):
     _psycopg()
     import psycopg
@@ -397,11 +407,18 @@ def test_start_select1_rollen_en_nette_stop(echt):
                                                   "('core', 'encode')"))
         assert eigenaren == {"core": "mg_core", "encode": "mg_encode"}
         # Productierol, geen superuser: bibliotheeksync mag wel zijn sessielokale id-tabel
-        # maken. De andere app-rollen hebben dit databankrecht niet nodig.
-        _query(echt, "mg_core", "CREATE TEMP TABLE _mg_ids(id bigint PRIMARY KEY)")
-        _query(echt, "mg_core", "INSERT INTO _mg_ids VALUES (1)")
+        # maken (één verbinding: een TEMP-tabel leeft per sessie). De andere app-rollen
+        # hebben dit databankrecht niet nodig.
+        assert _temp_tabel(echt) == [(1,)]
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             _query(echt, "mg_encode", "CREATE TEMP TABLE _niet_toegestaan(id bigint)")
+        # Upgrade vanaf 1.4.2: dat cluster had het TEMP-recht niet. Rood zonder, groen na
+        # ensure_roles (draait bij elke PostgreSQL-start in de AIO, ook bij een bestaand cluster).
+        _query(echt, "mg_admin", "REVOKE TEMP ON DATABASE mediaguard FROM mg_core")
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            _temp_tabel(echt)
+        echt.ensure_roles()
+        assert _temp_tabel(echt) == [(1,)]
         # leesrechten volgen zodra de tabellen er zijn (§2.4)
         _query(echt, "mg_core", "CREATE TABLE core.system_state (key text, value_json text)")
         _query(echt, "mg_core", "INSERT INTO core.system_state VALUES ('emergency_stop', '{}')")
@@ -424,6 +441,56 @@ def test_start_select1_rollen_en_nette_stop(echt):
     assert proc.returncode == 0 and time.monotonic() - begin < 10
     assert any("database system is shut down" in line for line in spec.recent)
     assert not (echt.data / "postmaster.pid").exists()
+
+
+def test_containerstop_geeft_postgres_fast_shutdown_binnen_tien_seconden(echt):
+    """MG-143: SIGTERM aan de container met de standaardstoptijd van Docker/TrueNAS (10 s).
+    Ook als de encoder en core hun SIGTERM negeren (slechtste geval), krijgt PostgreSQL rond
+    3,5 s SIGINT (fast shutdown, nooit -m immediate) en sluit het schoon af: exitcode 0, geen
+    SIGKILL, en de hele stop blijft binnen 10 s."""
+    _psycopg()
+    import psycopg
+
+    budget = aio.stop_budget({})
+    pg = _spec(echt)
+    koppig = "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"
+    env = {"PATH": os.environ["PATH"]}
+    web = aio.Spec("web", [sys.executable, "-c", "import time; time.sleep(60)"], env, stop_rank=1)
+    encode = aio.Spec("encode", [sys.executable, "-c", koppig], env, stop_rank=6, slow_stop=True)
+    core = aio.Spec("core", [sys.executable, "-c", koppig], env, stop_rank=9)
+    sup = aio.Supervisor([web, encode, core, pg], None, None, stop_budget=budget)
+    sup.start(pg)
+    try:
+        assert pg.proc is not None, pg.start_error
+        assert sup.wait_check(pg, 60), list(pg.recent)
+        echt.ensure_roles()
+        for spec in (web, encode, core):
+            sup.start(spec)
+        verbinding = psycopg.connect(echt.dsn("mg_core"), autocommit=True)  # open sessie
+        time.sleep(0.5)
+        proc = pg.proc
+        stempel: dict[str, float] = {}
+        klaar = threading.Event()
+
+        def meet() -> None:
+            proc.wait()
+            stempel["pg"] = time.monotonic()
+            klaar.set()
+
+        threading.Thread(target=meet, daemon=True).start()
+        begin = time.monotonic()
+    finally:
+        sup.stop()
+    totaal = time.monotonic() - begin
+    assert klaar.wait(5)
+    verbinding.close()
+    assert budget == 9.0 and totaal < 10, totaal
+    assert proc.returncode == 0, proc.returncode  # SIGINT-exit, geen SIGKILL (-9)
+    assert 3.0 <= stempel["pg"] - begin < 6.0, stempel["pg"] - begin
+    assert any("fast shutdown request" in regel for regel in pg.recent), list(pg.recent)[-10:]
+    assert any("database system is shut down" in regel for regel in pg.recent)
+    assert encode.proc.wait(5) == -signal.SIGKILL  # de koppige diensten pas aan het eind
+    print(f"stop {totaal:.2f} s; PostgreSQL schoon gestopt na {stempel['pg'] - begin:.2f} s")
 
 
 INITDB_KILL = """

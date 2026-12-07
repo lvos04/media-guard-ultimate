@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -72,26 +73,127 @@ KORTE_CLIP_S = 15.0
 EERSTE_KEYFRAME_S = 10.0
 
 
+OVERGESLAGEN = "Spoelcontrole overgeslagen (korte clip < 15 s)"
+#: Uitkomsten van de spoelcontrole: inhoudelijk goed, inhoudelijk fout, of niet te bepalen
+#: (lees-/time-outfout, ffprobe ontbreekt of faalt). Alleen "afgekeurd" mag werk weggooien.
+GOEDGEKEURD, AFGEKEURD, ONBESLIST = "ok", "afgekeurd", "onbeslist"
+_CUES_TEKST = {"voorin": "Cues voorin", "achteraan": "Cues achteraan (SeekHead aanwezig)",
+               "ontbreekt": "geen Cues", "onbekend": "Cues-positie onbekend"}
+
+
 @dataclass(frozen=True, slots=True)
 class Spoelcontrole:
-    passed: bool
+    status: str
     reason: str
-    keyframes: int
-    max_interval: float
-    cues_vooraan: bool
+    keyframes: int = 0
+    max_interval: float = 0.0
+    cues: str = "onbekend"
+
+    @property
+    def passed(self) -> bool:
+        return self.status == GOEDGEKEURD
 
     @property
     def toelichting(self) -> str:
+        if self.reason == OVERGESLAGEN:
+            return OVERGESLAGEN
+        if self.status == ONBESLIST:
+            return f"Spoelcontrole niet vastgesteld: {self.reason}"
         oordeel = "goedgekeurd" if self.passed else "afgekeurd"
-        cues = "Cues voorin" if self.cues_vooraan else "Cues niet voorin"
         return (f"Spoelcontrole {oordeel}: {self.keyframes} keyframes, maximaal interval "
-                f"{self.max_interval:.1f} s, {cues}; {self.reason}")
+                f"{self.max_interval:.1f} s, {_CUES_TEKST.get(self.cues, self.cues)}; "
+                f"{self.reason}")
 
 
-def _cues_vooraan(path: Path) -> bool:
-    """Matroska Cues-ID binnen de gereserveerde eerste MiB (na EBML/segmentheaders)."""
+_EBML, _SEGMENT, _SEEKHEAD, _SEEK = 0x1A45DFA3, 0x18538067, 0x114D9B74, 0x4DBB
+_SEEKID, _SEEKPOS, _CUES, _CLUSTER = 0x53AB, 0x53AC, 0x1C53BB6B, 0x1F43B675
+
+
+def _vint(stream: Any, als_id: bool) -> tuple[int, int] | None:
+    """EBML-VINT: (waarde, lengte); bij een ID blijft de lengtemarkering staan. -1 = onbekend."""
+    eerste = stream.read(1)
+    if not eerste or not eerste[0]:
+        return None
+    lengte = 9 - eerste[0].bit_length()
+    rest = stream.read(lengte - 1)
+    if len(rest) != lengte - 1:
+        return None
+    waarde = int.from_bytes(eerste + rest, "big")
+    if als_id:
+        return waarde, lengte
+    waarde &= (1 << (7 * lengte)) - 1
+    return (-1 if waarde == (1 << (7 * lengte)) - 1 else waarde), lengte
+
+
+def _uint(data: bytes) -> int:
+    return int.from_bytes(data, "big")
+
+
+def _cues_positie(path: Path) -> str:
+    """Positie van het echte Matroska-``Cues``-element t.o.v. het eerste ``Cluster``.
+
+    Loopt de top-level-kinderen van ``Segment`` af (geen bytezoektocht: de Cues-ID staat ook
+    als verwijzing in de SeekHead). "voorin": Cues vóór het eerste Cluster; "achteraan": na
+    het eerste Cluster, gevonden via de SeekHead (zoals ``mkvmerge`` bij ``herstel_hdr``);
+    "ontbreekt": geen Cues; "onbekend": geen (leesbare) Matroska. OSError gaat door."""
     with path.open("rb") as stream:
-        return b"\x1c\x53\xbb\x6b" in stream.read(1024 * 1024)
+        kop = _vint(stream, True)
+        grootte = _vint(stream, False) if kop else None
+        if not kop or kop[0] != _EBML or not grootte or grootte[0] < 0:
+            return "onbekend"
+        stream.seek(grootte[0], 1)
+        kop, grootte = _vint(stream, True), _vint(stream, False)
+        if not kop or kop[0] != _SEGMENT or not grootte:
+            return "onbekend"
+        segment = stream.tell()
+        verwijzing: int | None = None
+        for _ in range(10_000):
+            kop = _vint(stream, True)
+            grootte = _vint(stream, False) if kop else None
+            if not kop or not grootte:
+                break
+            if kop[0] == _CUES:
+                return "voorin"
+            if kop[0] == _CLUSTER or grootte[0] < 0:
+                break
+            if kop[0] == _SEEKHEAD and verwijzing is None and grootte[0] <= 1 << 20:
+                verwijzing = _seekhead_cues(stream.read(grootte[0]))
+            else:
+                stream.seek(grootte[0], 1)
+        if verwijzing is None:
+            return "ontbreekt"
+        stream.seek(segment + verwijzing)
+        kop = _vint(stream, True)
+        return "achteraan" if kop and kop[0] == _CUES else "ontbreekt"
+
+
+def _seekhead_cues(data: bytes) -> int | None:
+    """SeekPosition (relatief aan de Segment-data) van de Cues uit een SeekHead."""
+    stream, cues = io.BytesIO(data), None
+    while (kop := _vint(stream, True)) and (grootte := _vint(stream, False)):
+        inhoud = stream.read(max(0, grootte[0]))
+        if kop[0] != _SEEK:
+            continue
+        sub, seek_id, positie = io.BytesIO(inhoud), None, None
+        while (k := _vint(sub, True)) and (g := _vint(sub, False)):
+            waarde = sub.read(max(0, g[0]))
+            if k[0] == _SEEKID:
+                seek_id = _uint(waarde)
+            elif k[0] == _SEEKPOS:
+                positie = _uint(waarde)
+        if seek_id == _CUES and positie is not None:
+            cues = positie
+    return cues
+
+
+def _duur(path: Path, timeout: float) -> float:
+    """Containerduur via ffprobe (de snapshot van oude jobs mist hem soms)."""
+    result = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0",
+         str(path)], capture_output=True, text=True, timeout=timeout, check=False)
+    if result.returncode:
+        raise ValueError((result.stderr.strip() or f"exitcode {result.returncode}")[:200])
+    return float(result.stdout.strip() or 0)
 
 
 def _video_pakketten(path: Path, interval: list[str], timeout: float) -> list[tuple[float, bool]]:
@@ -110,32 +212,36 @@ def _video_pakketten(path: Path, interval: list[str], timeout: float) -> list[tu
     return pakketten
 
 
-def controleer_spoelbaarheid(path: Path, duration: float, gop: int = 0,
+def controleer_spoelbaarheid(path: Path, duration: float | None, gop: int = 0,
                              timeout: float = 600) -> Spoelcontrole:
-    """Spoelbaarheid van een geëncodeerd resultaat (MG-141). None = goed, anders de reden.
+    """Spoelbaarheid van een geëncodeerd resultaat (MG-141).
 
     Eist minstens twee keyframes, de eerste binnen 10 s, geen gat tussen keyframes (en tot het
     einde) groter dan max(15 s, 2,5 × de GOP-lengte) en een werkende spoelproef naar het
     midden.
     Gat, GOP en midden rekenen vanaf het laatste videopakket, niet vanaf de containerduur
     (audio of ondertitels mogen langer lopen dan het beeld). Clips van hooguit 15 s worden
-    niet gecontroleerd."""
-    if duration <= KORTE_CLIP_S:
-        # De bestaande uitzondering leest bewust geen bestand; meld daarom de indexstatus als
-        # niet vastgesteld zonder de lookahead-poort met een kunstmatig testpad te breken.
-        return Spoelcontrole(True, "korte clip; Cues-positie niet vastgesteld", 0, 0.0, False)
-    timeout = max(timeout, duration)  # trage opslag mag een lange film niet afkeuren
+    niet gecontroleerd (ook bij duur ≤ 0); ``None`` (onbekend, hercontrole) leest de duur
+    eerst uit het bestand.
+    De Cues-positie wordt gemeld maar keurt niet af: ``herstel_hdr`` (mkvmerge) zet de Cues
+    achteraan met een SeekHead voorin, en dat spoelt goed. Lees-, time-out- en
+    ffprobe-fouten geven ``onbeslist``, nooit ``afgekeurd``."""
     try:
+        if duration is None:
+            duration = _duur(path, timeout)
+        if duration <= KORTE_CLIP_S:
+            return Spoelcontrole(GOEDGEKEURD, OVERGESLAGEN)
+        timeout = max(timeout, duration)  # trage opslag mag een lange film niet afkeuren
         pakketten = _video_pakketten(path, [], timeout)
         keys = sorted(t for t, key in pakketten if key)
-        cues = _cues_vooraan(path)
+        cues = _cues_positie(path)
         if len(keys) < 2:
-            return Spoelcontrole(False, f"{len(keys)} keyframe(s) in het videospoor",
-                                  len(keys), 0.0, cues)
+            return Spoelcontrole(AFGEKEURD, f"{len(keys)} keyframe(s) in het videospoor",
+                                 len(keys), 0.0, cues)
         start = min(t for t, _ in pakketten)
         if keys[0] - start > EERSTE_KEYFRAME_S:
-            return Spoelcontrole(False, f"eerste keyframe pas na {keys[0] - start:.1f} s",
-                                  len(keys), 0.0, cues)
+            return Spoelcontrole(AFGEKEURD, f"eerste keyframe pas na {keys[0] - start:.1f} s",
+                                 len(keys), 0.0, cues)
         # GOP in seconden met de gemeten beeldsnelheid: r_frame_rate kan bij VFR misleiden.
         beeld = (max(t for t, _ in pakketten) - start) / max(1, len(pakketten) - 1)
         video_einde = max(t for t, _ in pakketten) + beeld
@@ -145,21 +251,19 @@ def controleer_spoelbaarheid(path: Path, duration: float, gop: int = 0,
         grenzen = zip(keys, [*keys[1:], video_einde], strict=True)
         gat, waar = max((b - a, a) for a, b in grenzen)
         if gat > drempel:
-            return Spoelcontrole(False, f"{gat:.1f} s zonder keyframe vanaf "
-                                  f"{waar - start:.1f} s (grens {drempel:.1f} s)",
-                                  len(keys), gat, cues)
+            return Spoelcontrole(AFGEKEURD, f"{gat:.1f} s zonder keyframe vanaf "
+                                 f"{waar - start:.1f} s (grens {drempel:.1f} s)",
+                                 len(keys), gat, cues)
         midden = start + video_duur / 2
         # Spoelproef: de demuxer moet op een keyframe vlak vóór het midden landen.
         eerste = _video_pakketten(path, ["-read_intervals", f"{midden:.3f}%+#1"], timeout)
         if not eerste or not eerste[0][1] or not midden - drempel <= eerste[0][0] <= midden + 1:
-            return Spoelcontrole(False, f"spoelen naar {midden - start:.0f} s landt niet op "
-                                  "een keyframe", len(keys), gat, cues)
+            return Spoelcontrole(AFGEKEURD, f"spoelen naar {midden - start:.0f} s landt niet "
+                                 "op een keyframe", len(keys), gat, cues)
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
-        return Spoelcontrole(False, f"keyframes niet leesbaar ({exc})", 0, 0.0, False)
-    if not cues:
-        return Spoelcontrole(False, "Matroska-zoekindex staat niet voorin", len(keys), gat, cues)
-    return Spoelcontrole(True, "keyframe-afstanden en middenzoekproef zijn goed",
-                          len(keys), gat, cues)
+        return Spoelcontrole(ONBESLIST, f"keyframes niet leesbaar ({exc})")
+    return Spoelcontrole(GOEDGEKEURD, "keyframe-afstanden en middenzoekproef zijn goed",
+                         len(keys), gat, cues)
 
 
 def controleer_keyframes(path: Path, duration: float, gop: int = 0,

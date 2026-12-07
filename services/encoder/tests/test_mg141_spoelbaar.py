@@ -129,7 +129,7 @@ def _pakketten(monkeypatch: pytest.MonkeyPatch, keys: list[float], duur: float =
         return [(max(k for k in keys if k <= midden), True)]
 
     monkeypatch.setattr(verificatie, "_video_pakketten", nep)
-    monkeypatch.setattr(verificatie, "_cues_vooraan", lambda _path: True)
+    monkeypatch.setattr(verificatie, "_cues_positie", lambda _path: "voorin")
 
 
 @pytest.mark.parametrize("keys,reden", [
@@ -168,8 +168,24 @@ def test_spoelproef_moet_op_een_keyframe_landen(monkeypatch: pytest.MonkeyPatch)
 def test_korte_clip_wordt_niet_gecontroleerd(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(verificatie, "_video_pakketten",
                         lambda *_a: pytest.fail("korte clip hoort niet gelezen te worden"))
-    monkeypatch.setattr(verificatie, "_cues_vooraan", lambda _path: True)
+    uitslag = verificatie.controleer_spoelbaarheid(Path("x.mkv"), 15.0, 120)
+    assert uitslag.passed and uitslag.toelichting == verificatie.OVERGESLAGEN
     assert verificatie.controleer_keyframes(Path("x.mkv"), 15.0, 120) is None
+
+
+@pytest.mark.parametrize("fout", [OSError("Input/output error"),
+                                  subprocess.TimeoutExpired("ffprobe", 600),
+                                  ValueError("ffprobe: exitcode 1")])
+def test_lees_of_timeoutfout_is_niet_vastgesteld_en_geen_afkeur(
+    monkeypatch: pytest.MonkeyPatch, fout: Exception,
+) -> None:
+    def kapot(*_a: Any) -> list[tuple[float, bool]]:
+        raise fout
+
+    monkeypatch.setattr(verificatie, "_video_pakketten", kapot)
+    uitslag = verificatie.controleer_spoelbaarheid(Path("x.mkv"), 60.0, 120)
+    assert uitslag.status == verificatie.ONBESLIST and not uitslag.passed
+    assert uitslag.toelichting.startswith("Spoelcontrole niet vastgesteld: keyframes niet leesbaar")
 
 
 def _ffmpeg(*args: str) -> None:
@@ -195,6 +211,55 @@ def test_echte_av1_kapot_af_en_goed_door(av1: dict[str, Path]) -> None:
     assert verificatie.controleer_keyframes(av1["goed"], 20.0, 120) is None
     weg = verificatie.controleer_keyframes(av1["bron"].parent / "weg.mkv", 20.0, 120)
     assert str(weg).startswith("keyframes niet leesbaar")
+    assert verificatie.controleer_spoelbaarheid(
+        av1["bron"].parent / "weg.mkv", 20.0, 120).status == verificatie.ONBESLIST
+
+
+def test_onbekende_duur_wordt_uit_het_bestand_gelezen(av1: dict[str, Path]) -> None:
+    """N4-A1: een snapshot zonder duur mag de korte-clip-uitzondering niet openzetten."""
+    kapot = verificatie.controleer_spoelbaarheid(av1["kapot"], None, 120)
+    assert kapot.status == verificatie.AFGEKEURD and "1 keyframe(s)" in kapot.reason
+    assert verificatie.controleer_spoelbaarheid(av1["goed"], None, 120).passed
+    # 0 (lookahead-poort zonder bekende duur) blijft de oude korte-clip-uitzondering: geen ffprobe
+    assert verificatie.controleer_spoelbaarheid(av1["kapot"], 0.0, 120).reason == \
+        verificatie.OVERGESLAGEN
+
+
+@pytest.fixture(scope="module")
+def cues(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
+    """Echte Matroska-bestanden (40 s, elke 2 s een keyframe) met de Cues op verschillende
+    plekken; ``mkvmerge`` zoals in ``herstel_hdr`` (SeekHead voorin, Cues achteraan)."""
+    folder = tmp_path_factory.mktemp("cues")
+    bron = ["-f", "lavfi", "-i", "testsrc2=s=160x96:r=24:d=40", "-c:v", "mpeg4", "-g", "48"]
+    achter, voor, mkvmerge = folder / "achter.mkv", folder / "voor.mkv", folder / "mkvmerge.mkv"
+    _ffmpeg(*bron, str(achter))
+    _ffmpeg(*bron, *commandos.CUES_VOORIN, str(voor))
+    subprocess.run(["mkvmerge", "-q", "-o", str(mkvmerge), str(voor)], check=True)
+    mp4 = folder / "geen.mp4"
+    _ffmpeg(*bron, str(mp4))
+    return {"achter": achter, "voor": voor, "mkvmerge": mkvmerge, "mp4": mp4}
+
+
+def test_cues_positie_echte_bestanden(cues: dict[str, Path]) -> None:
+    # De Cues-ID staat in alle drie de bestanden ook als SeekHead-verwijzing voorin: een
+    # bytezoektocht zag daarom overal "voorin" (N5-I1).
+    for naam in ("achter", "voor", "mkvmerge"):
+        assert b"\x1c\x53\xbb\x6b" in cues[naam].read_bytes()[:4096]
+    assert verificatie._cues_positie(cues["achter"]) == "achteraan"
+    assert verificatie._cues_positie(cues["voor"]) == "voorin"
+    assert verificatie._cues_positie(cues["mkvmerge"]) == "achteraan"
+    assert verificatie._cues_positie(cues["mp4"]) == "onbekend"
+
+
+def test_cues_achteraan_keurt_niet_af_maar_wordt_eerlijk_gemeld(cues: dict[str, Path]) -> None:
+    """herstel_hdr (mkvmerge) zet de Cues achteraan; spoelen werkt, dus geen afkeur."""
+    for naam, tekst in (("achter", "Cues achteraan (SeekHead aanwezig)"),
+                        ("mkvmerge", "Cues achteraan (SeekHead aanwezig)"),
+                        ("voor", "Cues voorin")):
+        uitslag = verificatie.controleer_spoelbaarheid(cues[naam], 40.0, 48)
+        assert uitslag.passed, uitslag
+        assert uitslag.toelichting.startswith("Spoelcontrole goedgekeurd: 20 keyframes")
+        assert tekst in uitslag.toelichting
 
 
 def _verify(path: Path, actie: str, duur: float, monkeypatch: pytest.MonkeyPatch) -> Any:

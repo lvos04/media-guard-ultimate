@@ -9,7 +9,7 @@ ondertitels) en je bibliotheek veilig naar AV1 omzet met behoud van HDR10, HDR10
 Dolby Vision. Alles bedien je vanuit de web-UI; je hoeft Sonarr/Radarr zelf niet meer te
 openen.
 
-> **MediaGuard 1.4.3.** PostgreSQL-rolrechten en SQL-portabiliteit zijn hersteld, de spoelcontrole is zichtbaar en oude klaargezette GPU-encodes worden vóór vrijgave opnieuw gecontroleerd. Pauzeer in TrueNAS lopende encodes in de UI vóór stoppen of bijwerken; PostgreSQL gebruikt daarna direct fast shutdown. Compose/YAML kan optioneel `stop_grace_period: 60s` gebruiken. Laat eerst 1.3.8 stabiel draaien; het terugvalpunt blijft 1.3.8. Keuze van image, opslag en terugweg: [Een bestaande MediaGuard bijwerken](deploy/truenas/BIJWERKEN.md).
+> **MediaGuard 1.4.3.** PostgreSQL-rolrechten en SQL-portabiliteit zijn hersteld, de spoelcontrole is zichtbaar en elk klaargezet resultaat wordt vlak vóór de vervanging opnieuw gecontroleerd. Pauzeer in TrueNAS lopende encodes in de UI vóór stoppen of bijwerken: de alles-in-één stopt standaard binnen 10 s en geeft PostgreSQL na ongeveer 3,5 s een fast shutdown. Wie bij Compose/YAML `stop_grace_period` verlengt, zet `MG_STOP_TIMEOUT` op dezelfde waarde. Laat eerst 1.3.8 stabiel draaien; het terugvalpunt blijft 1.3.8. Keuze van image, opslag en terugweg: [Een bestaande MediaGuard bijwerken](deploy/truenas/BIJWERKEN.md).
 
 > **Eerdere release 1.2.2** — gebouwd en getest in containers (zie [Testresultaten](#8-testen)) én in zes
 > testrondes op een echte TrueNAS SCALE-installatie met Intel Arc A310, Emby en Sonarr/Radarr

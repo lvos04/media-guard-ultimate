@@ -139,9 +139,11 @@ krijgen de bibliotheek schrijfbaar gekoppeld, maar schrijven wordt in software t
   rekening met dit extra geheugengebruik en zet bij de eerste installatie geen te krappe containerlimiet.
 - **Stoppen/bijwerken:** het TrueNAS Custom App-formulier biedt geen instelbare stoptermijn.
   Pauzeer daarom lopende encodes in de MediaGuard-UI voordat je stopt of bijwerkt. Vanaf 1.4.3
-  stopt de bewaker de applicatieprocessen kort en netjes en geeft PostgreSQL direct `SIGINT`
-  (*fast shutdown*), zodat het binnen de standaard stoptijd schoon afsluit. Alleen bij Docker
-  Compose/YAML kun je optioneel extra marge geven met `stop_grace_period: 60s`.
+  werkt de bewaker binnen de standaard stoptijd van 10 s (budget 9 s): de app-diensten krijgen
+  `SIGTERM`, PostgreSQL krijgt na ongeveer 3,5 s `SIGINT` (*fast shutdown*) en sluit schoon af;
+  wat daarna nog loopt, krijgt aan het einde `SIGKILL`. Alleen bij Docker Compose/YAML kun je
+  meer tijd geven: zet dan `stop_grace_period` (bijvoorbeeld `60s`) én `MG_STOP_TIMEOUT` op
+  dezelfde waarde.
 
 ## 3. Poorten
 

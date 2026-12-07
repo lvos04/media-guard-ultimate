@@ -461,11 +461,13 @@ def test_private_appdata_dirs_closed_for_other_users(tmp_path):
 
 
 def test_stop_budget_follows_documented_grace_period(tmp_path):
-    """Verbeterpunt 30: de README zegt 60 s stoptijd; de supervisor gebruikte vast 8 s."""
-    assert aio.stop_budget({}) == 55.0
+    """MG-143: standaard de Docker/TrueNAS-stoptijd van 10 s (een Custom App kan die niet
+    verlengen); met stop_grace_period + MG_STOP_TIMEOUT meer tijd (verbeterpunt 30)."""
+    assert aio.stop_budget({}) == 9.0
+    assert aio.stop_budget({"MG_STOP_TIMEOUT": "60"}) == 55.0
     assert aio.stop_budget({"MG_STOP_TIMEOUT": "120"}) == 115.0
     assert aio.stop_budget({"MG_STOP_TIMEOUT": "3"}) == 5.0  # nooit nul
-    assert aio.Supervisor([], None, None).stop_budget == 55.0
+    assert aio.Supervisor([], None, None).stop_budget == 9.0
     specs = {s.name: s for s in aio.build_specs(_env(tmp_path))}
     # zelfde map als CONFIG_ROOT van de encoder: daar zoekt hij het bestand
     assert specs["encode"].planned_stop_marker == str(

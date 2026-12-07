@@ -593,3 +593,25 @@ async def test_werkelijke_rij_bij_encoderuitval(client, ctx, fx, monkeypatch):
     hervat = await enc.sync_job(ctx, taak)
     assert hervat["id"] == taak and hervat["status"] == "awaiting_activation"
     assert hervat["progress"] == 1
+
+
+async def test_spoelpoort_voor_vervangen(client, ctx, fx):
+    """MG-143: zonder 'goedgekeurd' van de engine geen vervangingstransactie."""
+    fake, src, job = await _ready_job(client, ctx, fx)
+    fake.spoelcontrole = "niet_vastgesteld"
+    r = client.post(f"/api/v1/encoding/jobs/{job['id']}/activate", json={"confirm": True})
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "SEEK_CHECK_PENDING"
+    assert enc.get_job(ctx, job["id"])["status"] == "awaiting_activation"
+    fake.unavailable = True  # encoder onbereikbaar: ook fail-closed
+    r = client.post(f"/api/v1/encoding/jobs/{job['id']}/activate", json={"confirm": True})
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "SEEK_CHECK_PENDING"
+    fake.unavailable = False
+    assert ctx.db.fetch_one("SELECT COUNT(*) AS n FROM replacement_transactions")["n"] == 0
+    fake.spoelcontrole = "afgekeurd"
+    r = client.post(f"/api/v1/encoding/jobs/{job['id']}/activate", json={"confirm": True})
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "SEEK_CHECK_FAILED"
+    assert enc.get_job(ctx, job["id"])["status"] == "rejected"
+    assert ctx.db.fetch_one("SELECT COUNT(*) AS n FROM replacement_transactions")["n"] == 0
+    assert src.read_bytes() == SRC
+    assert [p for _m, p, _b in fake.calls if p.endswith("/verify-staged")] == [
+        f"/jobs/{fake.jobs[1]['job_id']}/verify-staged"] * 2

@@ -6,15 +6,25 @@
   1.4.2-clusters herstellen daardoor zonder handwerk en bibliotheeksync werkt onder de beperkte rol.
 - Retryverwerking gebruikt PostgreSQL `GREATEST`; een statische audit bewaakt de runtime-SQL tegen
   SQLite-only scalaire functies en overige SQLite-dialectconstructies.
-- Iedere spoelcontrole legt keyframeaantal, grootste interval, Cues-positie en oordeel vast in log
-  en verificatietoelichting. Klaargezette `wacht_op_commit`-resultaten krijgen dezelfde controle bij
-  encoderstart en opnieuw vlak vóór vrijgave; afkeur ruimt alleen staging op en behoudt het origineel.
-- De AIO stopt PostgreSQL direct met fast shutdown binnen de standaard containerstoptijd. De
-  TrueNAS-documentatie verwijst niet langer naar een niet-bestaand formulierveld; pauzeer lopende
-  encodes in de UI. Compose/YAML kan optioneel `stop_grace_period: 60s` gebruiken.
-- De PostgreSQL-rolrooktests dekken de geregistreerde core-jobtypen en de foutpaden voor tijdelijke
-  tabellen en retries. De eerdere timingproef voor back-upherstel vergelijkt voortaan met gemeten
-  machineruis in plaats van een absolute, flakey grens.
+- De spoelcontrole heeft drie uitkomsten: goedgekeurd, afgekeurd en niet vastgesteld (lees- of
+  time-outfout). Log (INFO bij goedkeuring, WARNING anders) en verificatietoelichting tonen
+  keyframeaantal, grootste interval en Cues-positie. Die positie komt uit een EBML-scan en is geen
+  afkeurreden meer (Cues achteraan, zoals na mkvmerge, is geldig). Korte clips (< 15 s) tonen
+  "Spoelcontrole overgeslagen"; mist de snapshot bij een hercontrole de duur, dan leest de
+  controle die uit het bestand.
+- Core vraagt vlak vóór het aanmaken van de vervangingstransactie `POST /jobs/{id}/verify-staged`.
+  Afgekeurd: geen transactie, job geweigerd, staging opgeruimd, origineel onaangeroerd. Niet
+  vastgesteld: geen transactie, niets weggegooid, later opnieuw. De terugmelding `/committed` na de
+  vervanging controleert niet meer en weigert dus nooit achteraf.
+- Bij encoderstart draait de hercontrole van wachtende resultaten op de achtergrond (start niet
+  geblokkeerd); een ongewijzigd, eerder goedgekeurd bestand wordt via een vingerafdruk overgeslagen.
+- De AIO-stop volgt een tijdlijn binnen het standaardbudget van 9 s: PostgreSQL krijgt na ongeveer
+  3,5 s fast shutdown en is ruim vóór de 10 s van Docker schoon gestopt (getest met tijdmeting).
+  Meer tijd alleen met `stop_grace_period` én `MG_STOP_TIMEOUT` op dezelfde waarde (Compose/YAML).
+- Nieuwe PostgreSQL-tests: elke geregistreerde core-jobhandler en elke periodieke lus onder
+  `mg_core`, de retry met `GREATEST`, de TEMP-tabel binnen één sessie plus herstel van een cluster
+  zonder TEMP-recht, en de encoder-SQL van de hercontrole onder `mg_encode`. De dialectaudit scant
+  nu ook de encoder, ziet SQL over meerdere regels en geneste `MAX`/`MIN`.
 
 ## 1.4.2
 

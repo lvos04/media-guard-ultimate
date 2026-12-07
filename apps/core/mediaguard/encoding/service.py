@@ -839,7 +839,12 @@ async def sync_job(ctx: AppContext, job_id: int) -> dict[str, Any]:
             and recovery_service.readiness(ctx)["ready"]
             and not ctx.emergency_stopped())
     if auto:
-        return await handoff(ctx, job_id, actor="svc:full-auto")
+        try:
+            return await handoff(ctx, job_id, actor="svc:full-auto")
+        except GateError as exc:
+            if exc.code not in ("SEEK_CHECK_FAILED", "SEEK_CHECK_PENDING"):
+                raise
+            return get_job(ctx, job_id) or {}
     _update(ctx, job_id, status="awaiting_activation")
     return get_job(ctx, job_id) or {}
 
@@ -880,6 +885,7 @@ async def handoff(ctx: AppContext, job_id: int, *, actor: str,
         (utcnow(), job_id, prev))
     if not claimed:
         raise GateError("STATE", "Activatie loopt al voor deze job")
+    await _spoelpoort(ctx, job, prev, actor)
     snap = job["source_snapshot"] or {}
     staged = job["staged_output"] or {}
     meta = job["decision"] or {}
@@ -900,6 +906,35 @@ async def handoff(ctx: AppContext, job_id: int, *, actor: str,
           target_id=job_id, instance_id=job["instance_id"],
           new_value={"transaction_id": txn_id})
     return get_job(ctx, job_id) or {}
+
+
+async def _spoelpoort(ctx: AppContext, job: dict[str, Any], prev: str, actor: str) -> None:
+    """Vangnet vóór de vervanging: de encoder controleert het klaargezette bestand opnieuw op
+    spoelbaarheid. Alleen 'goedgekeurd' laat de transactie toe; het origineel wordt anders
+    niet aangeraakt. Afgekeurd: de encoder weigerde de job al (staging weg) en core volgt.
+    Niet vastgesteld of encoder onbereikbaar: fail-closed uitstellen, staging blijft staan."""
+    try:
+        uitslag = await get_encoder_client(ctx).verify_staged(job["encoder_job_id"])
+        uitkomst = str(uitslag.get("uitkomst") or "")
+        toelichting = str(uitslag.get("toelichting") or "")
+    except EncoderError as exc:
+        uitkomst, toelichting = "niet_vastgesteld", str(exc)
+    if uitkomst == "goedgekeurd":
+        return
+    if uitkomst == "afgekeurd":
+        _update(ctx, job["id"], status="rejected",
+                error=f"Spoelcontrole bij vrijgeven afgekeurd, bron behouden. {toelichting}"[:2000])
+        audit(ctx.db, actor=actor, action="encoding.spoelcontrole_afgekeurd",
+              target_type="encoding_job", target_id=job["id"], instance_id=job["instance_id"],
+              new_value={"toelichting": toelichting[:500]})
+        raise GateError("SEEK_CHECK_FAILED", "Spoelcontrole afgekeurd: het resultaat is niet "
+                        "goed doorspoelbaar; het origineel blijft staan")
+    retry = datetime.now(UTC) + timedelta(minutes=AUTO_RETRY_MINUTES)
+    _update(ctx, job["id"], status="awaiting_activation" if prev == "awaiting_commit" else prev,
+            error=f"Activatie uitgesteld: spoelcontrole niet vastgesteld ({toelichting[:300]})"
+                  f" — {_retry_nl(retry)}")
+    raise GateError("SEEK_CHECK_PENDING", "Spoelcontrole kon niet worden vastgesteld; "
+                    "vrijgeven wacht tot de controle lukt")
 
 
 # Tijdelijke weigeringen: de geverifieerde encode blijft in staging staan en kan later
@@ -1024,6 +1059,8 @@ async def activate_waiting(ctx: AppContext) -> int:
             await handoff(ctx, int(r["id"]), actor="svc:full-auto")
             done += 1
         except GateError as exc:
+            if exc.code in ("SEEK_CHECK_FAILED", "SEEK_CHECK_PENDING"):
+                continue  # _spoelpoort zette status en reden al
             # opnieuw proberen na het interval; reden zichtbaar in de UI
             retry = datetime.now(UTC) + timedelta(minutes=AUTO_RETRY_MINUTES)
             _update(ctx, int(r["id"]),
