@@ -153,6 +153,19 @@ class EncoderClient:
         vastgesteld, de encoder bewaart een goedkeuring voor de volgende poging."""
         return await self._request("POST", f"/jobs/{job_id}/verify-staged", timeout=3600.0)
 
+    async def interleave_check(self, path: str) -> dict[str, Any]:
+        """MG-144: leest alle pakketkoppen van een bibliotheekbestand (ruime time-out)."""
+        return await self._request("POST", "/interleave/check", {"path": path}, timeout=3700.0)
+
+    async def interleave_remux(self, path: str, size: int, mtime_ns: int) -> dict[str, Any]:
+        """MG-144: verliesloze remux naar staging plus volledige verificatie."""
+        return await self._request("POST", "/interleave/remux",
+                                   {"path": path, "size": size, "mtime_ns": mtime_ns},
+                                   timeout=6 * 3600.0 + 4 * 3700.0)
+
+    async def interleave_discard(self, staged_path: str) -> dict[str, Any]:
+        return await self._request("POST", "/interleave/discard", {"path": staged_path})
+
     async def rejected(self, job_id: int | str, reason: str = "") -> dict[str, Any]:
         return await self._request("POST", f"/jobs/{job_id}/rejected",
                                    {"reason": (reason or "")[:1000]})

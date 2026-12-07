@@ -1,5 +1,39 @@
 # Changelog
 
+## 1.4.4
+
+- **AV1-hercontrole van de bibliotheek op interleaving.** Nieuwe achtergrondtaak (`interleave.scan`,
+  AV1-pagina › "Controleer AV1-bestanden" of `POST /api/v1/encoding/interleave/scan`) loopt alle
+  afgeronde encodes én alle AV1-bestanden uit Sonarr/Radarr langs (ontdubbeld op pad), één voor één
+  via de streamende interleavecontrole van de encoder. Uitkomst per bestand: in orde (≤ 5 s),
+  afwijkend (> 5 s, met grootste voorsprong en reden), onbeslist of ontbrekend; opgeslagen in de
+  nieuwe PostgreSQL-tabel `core.interleave_checks` (additieve migratie 201). Ongewijzigde bestanden
+  met een vaste uitkomst worden niet opnieuw gelezen. De noodstop pauzeert de controle; dubbel
+  starten geeft dezelfde taak terug.
+- **Verliesloos remuxherstel, per bestand en in bulk** (`POST …/interleave/{id}/repair`,
+  `POST …/interleave/repair-all` met optioneel `ids`). De encoder muxt het bestand in zijn
+  stagingmap opnieuw met `ffmpeg -copyts -c copy` (één invoer per geluidsspoor, Cues voorin;
+  empirisch vergeleken met mkvmerge, dat taalcodes omschreef en de duur inkortte) na een
+  schijfruimtecheck, en keurt pas goed bij: interleaving in orde, gelijke sporen, hoofdstukken,
+  duur en HDR-/DV-/kleurmetadata, een gelijke pakketvingerafdruk per spoor (data, dts, pts, duur)
+  en spoelbaarheid in orde. Had de bron zelf al te weinig keyframes, dan wordt dat eerlijk gemeld
+  en alleen vervangen als het resultaat niet slechter is. Daarna vervangt core het bestand
+  uitsluitend met een gewone vervangingstransactie (quarantaine, size/mtime-controle); bij elke
+  afkeuring blijft het bibliotheekbestand onaangeroerd en wordt de staging opgeruimd. Bulk draait
+  één bestand tegelijk op de achtergrond, stopt bij noodstop, ruimtetekort of containerstop en
+  volgt na een herstart een lopende transactie in plaats van opnieuw te vervangen.
+- **UI:** kaart "AV1-bestanden: geluid en beeld afgewisseld" op de AV1-pagina (`/av1#interleave`)
+  met controleknop en voortgang, per bestand pad, voorsprong, status en toelichting, knoppen
+  "Herstel" en "Herstel alles" (met bevestiging) en alle toestanden; aandachtspunt
+  `encoding.interleave_afwijkend` zodra er een afwijkend bestand is. NL en EN.
+- **Sonarr `manualimport` met `DirectoryNotFoundException` op `/data/media/tv/…`.** Stond het
+  sjabloonpad `/data/media/tv` nog als (ontoegankelijke) hoofdmap in Sonarr naast de echte
+  `/data/Media/TV`, dan nam MediaGuard het sjabloonpad als standaardmap; series die via MediaGuard
+  werden toegevoegd kregen zo een pad dat op Linux niet bestaat, en de diagnose vroeg
+  `manualimport` voor die map op. Nu kiezen standaardmap, inrichting, "serie/film toevoegen" en de
+  manualimport-diagnose altijd de echte, toegankelijke map met dezelfde letters
+  (`arr.client.real_path`).
+
 ## 1.4.3
 
 - **Kritiek herstel: AV1-resultaten van 1.4.2 hadden beeld en geluid niet afgewisseld** (GPU én CPU:

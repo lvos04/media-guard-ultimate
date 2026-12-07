@@ -143,6 +143,25 @@ def records_of(data: Any) -> list[dict[str, Any]]:
     return []
 
 
+def real_path(roots: list[dict[str, Any]], path: str) -> str:
+    """MG-144: het pad onder de echte hoofdmap van Sonarr/Radarr (``rootfolder``-antwoord).
+
+    Linux is hoofdlettergevoelig: staat het sjabloonpad /data/media/tv nog als
+    (ontoegankelijke) hoofdmap in Sonarr naast de echte /data/Media/TV, dan gaf een serie
+    onder /data/media/tv een DirectoryNotFoundException bij manualimport. Ligt het pad niet
+    onder een toegankelijke hoofdmap maar wel onder een toegankelijke map die alleen in
+    hoofdletters verschilt, dan dat echte pad; anders het pad zoals het is."""
+    p = path.rstrip("/")
+    ok = [str(r["path"]).rstrip("/") for r in roots
+          if r.get("path") and r.get("accessible") is not False]
+    if any(p == r or p.startswith(r + "/") for r in ok):
+        return p
+    for r in sorted(ok, key=len, reverse=True):
+        if p.lower() == r.lower() or p.lower().startswith(r.lower() + "/"):
+            return r + p[len(r):]
+    return p
+
+
 class ArrClient:
     """Eén client per instantie. Kan als ``async with`` gebruikt worden (verbinding
     hergebruiken) of los; dan wordt per verzoek een kortlevende verbinding gebruikt."""

@@ -43,7 +43,7 @@ WERKMAP = "mediaguard-omzetting"
 EXIT_PROBLEEM = 3
 GB = 1024**3
 MAX_WAL = 512 * 1024**2  # cluster.config_text: max_wal_size
-EXTRA_TABELLEN = ("core.pg_meta", "core.pg_omzetting")
+EXTRA_TABELLEN = ("core.pg_meta", "core.pg_omzetting", "core.interleave_checks")
 AFRONDEN = "@afronden"
 PY_TYPEOF = {int: "integer", float: "real", str: "text", bytes: "blob", type(None): "null"}
 

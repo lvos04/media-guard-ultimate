@@ -64,6 +64,7 @@ MODULES: list[str] = [
     "mediaguard.encoding.api",
     "mediaguard.encoding.gateway",
     "mediaguard.encoding.autopilot",
+    "mediaguard.encoding.interleave",
     "mediaguard.attention",
     # bewaking op de achtergrond: pusht problemen ook als niemand de app openheeft
     "mediaguard.monitor",

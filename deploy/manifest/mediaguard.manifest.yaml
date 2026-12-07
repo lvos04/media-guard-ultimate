@@ -6,13 +6,13 @@ owner_repo: lvos04/media-guard-ultimate
 category: media
 description_nl: >-
   MediaGuard bundelt webinterface, core, recovery, AV1-encoder en de vier Sonarr/Radarr-instanties in één image.
-version: "1.4.3"
+version: "1.4.4"
 install:
   method: custom_app
 image:
   repository: ghcr.io/lvos04/mediaguard-core
-  tag: 1.4.3-aio
-  digest: sha256:f86e72392e7e4689aa306fe8c9df20c3647445de24397d31cd0874045db49c27
+  tag: 1.4.4-aio
+  digest: null
 custom_app:
   storage:
     - name: appdata
@@ -183,3 +183,8 @@ accounts:
     aanmaak: eerste_gebruik
     controle: beheerder_ingesteld
     beschrijving_nl: De beheerder maakt het account aan in MediaGuard tijdens de eerste start.
+accepted_findings:
+  - code: digest_pending_release
+    reden_nl: >-
+      BLOK-06. Vul na publicatie de registerdigest voor de AIO-tag in vanuit de geverifieerde
+      releasebijlage digests.json en verwijder dan deze uitzondering. Installatie en update wachten op dit bewijs.

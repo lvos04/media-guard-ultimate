@@ -32,5 +32,6 @@ import { en as bewaking } from "./bewaking";
 import { en as beveiliging } from "./beveiliging";
 import { en as webpunten } from "./webpunten";
 import { en as peil } from "./peil";
+import { en as interleave } from "./interleave";
 
-export const en: Record<MessageKey, string> = { ...common, ...components, ...auth, ...pages, ...settings, ...av1, ...wiring, ...migration, ...provisioning, ...activity, ...simplify, ...r030, ...r031, ...r032, ...r033, ...r034, ...r035, ...r036, ...r037, ...r038, ...apikeys, ...delivery, ...mediaserver, ...notify, ...ledger, ...recovery, ...updates, ...onderhoud, ...bewaking, ...beveiliging, ...webpunten, ...peil };
+export const en: Record<MessageKey, string> = { ...common, ...components, ...auth, ...pages, ...settings, ...av1, ...wiring, ...migration, ...provisioning, ...activity, ...simplify, ...r030, ...r031, ...r032, ...r033, ...r034, ...r035, ...r036, ...r037, ...r038, ...apikeys, ...delivery, ...mediaserver, ...notify, ...ledger, ...recovery, ...updates, ...onderhoud, ...bewaking, ...beveiliging, ...webpunten, ...peil, ...interleave };

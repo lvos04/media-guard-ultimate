@@ -694,6 +694,26 @@ def _replace_failures(ctx: AppContext) -> list[dict[str, Any]]:
             for d in replace.attention_items(ctx)]
 
 
+def _interleave(ctx: AppContext) -> list[dict[str, Any]]:
+    """MG-144: AV1-bestanden waarvan beeld en geluid niet afgewisseld op schijf staan."""
+    if ctx.db.DIALECT != "postgres":  # de hercontroletabel bestaat alleen op PostgreSQL
+        return []
+    from mediaguard.encoding import interleave
+
+    n = interleave.te_herstellen(ctx)
+    if not n:
+        return []
+    return [_item(
+        "encoding.interleave_afwijkend", "warning",
+        f"{n} AV1-bestand(en) niet goed afgewisseld (interleaving)",
+        "Beeld en geluid staan niet afgewisseld in het bestand; afspelen kan haperen of traag "
+        "starten. Verliesloos te herstellen zonder hercodering: het oude bestand gaat naar "
+        "quarantaine en de AV1-besparing blijft.", "/av1#interleave", count=n,
+        actions=[_act("Herstel alles", "/encoding/interleave/repair-all", primary=True,
+                      confirm="Alle afwijkende AV1-bestanden verliesloos remuxen? Het oude "
+                              "bestand gaat naar quarantaine.")])]
+
+
 def _seerr_sync(ctx: AppContext) -> list[dict[str, Any]]:
     """Automatisch Seerr-herstel afgebroken: Seerr's eigen test met de nieuwe waarden faalde."""
     from mediaguard.provisioning import seerr_sync
@@ -709,7 +729,7 @@ def _seerr_sync(ctx: AppContext) -> list[dict[str, Any]]:
 
 SOURCES = (_sab_categories, _encoding, _recovery, _storage, _storage_forecast, _typos,
            _safety, _backup, _instances, _routing, _ai, _identity, _dv, _update, _maintenance,
-           _monitor, _security, _seerr_sync, _replace_failures)
+           _monitor, _security, _seerr_sync, _replace_failures, _interleave)
 
 
 def collect_local(ctx: AppContext) -> list[dict[str, Any]]:

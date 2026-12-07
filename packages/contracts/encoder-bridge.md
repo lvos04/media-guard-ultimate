@@ -106,3 +106,27 @@ Response job (GET):
   (hooguit elke 10 s, alleen als er een wachtende job in die baan staat).
 - Cache → staging: `rename`; bij `EXDEV` (aparte mounts) kopie + fsync + sha256-controle +
   verwijderen van het cache-resultaat (`app/mediaguard/handoff.py::move_to_staging`).
+
+### Interleave-hercontrole en remuxherstel (MG-144, 1.4.4)
+Voor bestaande AV1-bestanden waarvan het geluid niet afgewisseld met het beeld op schijf
+staat (hervatpunten uit 1.3.5–1.3.8, GPU-muxen uit 1.4.2). De encoder leest alleen de
+bibliotheek en schrijft alleen in zijn eigen stagingmap; vervangen doet uitsluitend core met
+een gewone vervangingstransactie (quarantaine, size/mtime-controle).
+
+| Methode | Pad | Doel |
+|---|---|---|
+| POST | `/api/mediaguard/v1/interleave/check` | `{path}` → `{status: ok\|afwijkend\|onbeslist\|ontbrekend, max_offset_s, toelichting, size, mtime_ns}`; grens 5 s, streamend (vast geheugen) |
+| POST | `/api/mediaguard/v1/interleave/remux` | `{path, size, mtime_ns}` → `{uitkomst: goedgekeurd\|afgekeurd\|onbeslist, toelichting, staged_path?, staged_size?, source_snapshot?, max_offset_s?, spoelbaarheid_beperkt?}` |
+| POST | `/api/mediaguard/v1/interleave/discard` | `{path}` (een `staged_path`) → `{removed}`; alleen eigen `interleave-*`-mappen direct onder de stagingroot (anders 403) |
+
+- Remux: `ffmpeg -copyts -c copy` met één invoer voor het beeld, één per geluidsspoor en
+  één gedeelde voor ondertitels/bijlagen/overige sporen, plus de Cues voorin. Alleen `.mkv`
+  (anders 422).
+- `goedgekeurd` pas na: interleaving ok, gelijke sporen/hoofdstukken/duur/HDR-/DV-/kleur-
+  metadata, gelijke pakketvingerafdruk per spoor (data-sha256, dts, pts, duur) en
+  spoelbaarheid ok. Had de bron zelf al te weinig keyframes en is het resultaat niet
+  slechter, dan `goedgekeurd` met `spoelbaarheid_beperkt: true` en een eerlijke toelichting.
+  Bij elke andere uitkomst is de stagingmap al verwijderd.
+- 409: bestand gewijzigd sinds de controle (`size`/`mtime_ns`), noodstop actief ("Noodstop
+  actief…") of er loopt al een remux. 507: te weinig vrije ruimte in de werkmap
+  (bron + max(1 GiB, 5 %)).

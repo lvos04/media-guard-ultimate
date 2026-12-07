@@ -22,7 +22,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from mediaguard.arr.client import ArrClient, ArrError, ArrNotFound
+from mediaguard.arr.client import ArrClient, ArrError, ArrNotFound, real_path
 from mediaguard.audit import audit
 from mediaguard.db import loads, utcnow
 from mediaguard.instances.registry import (
@@ -299,6 +299,11 @@ async def plan_rootfolders(t: Target) -> list[Change]:
                     f"{t.inst['name']} gebruikt al {adopted}. Die echte map wordt gebruikt; "
                     "er wordt geen nieuwe map aangemaakt."))
             path = adopted
+    real = real_path(roots, path)
+    if real != path and not t.cfg.instance(t.iid).root_folder:
+        # MG-144: sjabloonmap staat als ontoegankelijke tweeling naast de echte map
+        update_instance(t.ctx, t.iid, {"default_root_folder": real})
+        path = real
     match = existing.get(path)
     if match is not None:
         if match.get("accessible") is False:
@@ -1484,8 +1489,11 @@ async def set_instance_defaults(ctx: AppContext, iid: str) -> None:
             changes["default_quality_profile_id"] = pid
     paths = {str(r.get("path", "")).rstrip("/") for r in roots}
     cfg = store.load(ctx)
-    root = store.root_folder_for(ctx, iid, row["media_type"], cfg)
+    # MG-144: sjabloon of opgeslagen standaard met verkeerde hoofdletters → de echte map
+    root = real_path(roots, store.root_folder_for(ctx, iid, row["media_type"], cfg))
     current = str(row["default_root_folder"] or "").rstrip("/")
+    if current and real_path(roots, current) != current:
+        changes["default_root_folder"] = current = real_path(roots, current)
     if root in paths and not current:
         changes["default_root_folder"] = root
     elif paths and current not in paths and root not in paths:

@@ -30,7 +30,8 @@ import * as bewaking from "./bewaking";
 import * as beveiliging from "./beveiliging";
 import * as webpunten from "./webpunten";
 import * as peil from "./peil";
+import * as interleave from "./interleave";
 
 // Alleen Nederlands zit in de hoofdbundel; Engels laadt apart (./en) zodra iemand die taal kiest.
-export const nl = { ...common.nl, ...components.nl, ...auth.nl, ...pages.nl, ...settings.nl, ...av1.nl, ...wiring.nl, ...migration.nl, ...provisioning.nl, ...activity.nl, ...simplify.nl, ...r030.nl, ...r031.nl, ...r032.nl, ...r033.nl, ...r034.nl, ...r035.nl, ...r036.nl, ...r037.nl, ...r038.nl, ...apikeys.nl, ...delivery.nl, ...mediaserver.nl, ...notify.nl, ...ledger.nl, ...recovery.nl, ...updates.nl, ...onderhoud.nl, ...bewaking.nl, ...beveiliging.nl, ...webpunten.nl, ...peil.nl };
+export const nl = { ...common.nl, ...components.nl, ...auth.nl, ...pages.nl, ...settings.nl, ...av1.nl, ...wiring.nl, ...migration.nl, ...provisioning.nl, ...activity.nl, ...simplify.nl, ...r030.nl, ...r031.nl, ...r032.nl, ...r033.nl, ...r034.nl, ...r035.nl, ...r036.nl, ...r037.nl, ...r038.nl, ...apikeys.nl, ...delivery.nl, ...mediaserver.nl, ...notify.nl, ...ledger.nl, ...recovery.nl, ...updates.nl, ...onderhoud.nl, ...bewaking.nl, ...beveiliging.nl, ...webpunten.nl, ...peil.nl, ...interleave.nl };
 export type MessageKey = keyof typeof nl;
