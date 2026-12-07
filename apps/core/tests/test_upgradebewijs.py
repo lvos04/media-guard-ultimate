@@ -188,6 +188,7 @@ def test_vul_vult_een_lege_database_inert(tmp_path: Path) -> None:
         conn.close()
 
 
+@pytest.mark.sqlite_motor("SQLite-bestand vullen; PG heeft eigen bewijs")
 @pytest.mark.parametrize("revisie", [None, "z" * 32])
 def test_vul_weigert_onbruikbare_pooladresrevisie(ctx, revisie):
     if revisie is None:

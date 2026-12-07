@@ -537,6 +537,7 @@ def test_pre_update_backup_listed_staged_and_swapped(tmp_path, monkeypatch):
     _controleer_terugzetting(tmp_path, monkeypatch, extra_audit=False)
 
 
+@pytest.mark.sqlite_motor("SQLite .db-kopie")
 def test_checkpoint_met_extra_auditregel(tmp_path, monkeypatch):
     _controleer_terugzetting(tmp_path, monkeypatch, extra_audit=True)
 

@@ -874,6 +874,7 @@ def poolclient_na_migratie_159(settings, poolschema_158, monkeypatch, request):
     return client
 
 
+@pytest.mark.sqlite_motor("SQLite-migratie 159; PG start met 201 in de basis")
 def test_poolhub_gemengde_adressen_na_migratie_159(poolclient_na_migratie_159, request):
     from mediaguard import hub_pool
     from mediaguard import storage_forecast as storage
@@ -901,6 +902,7 @@ def test_poolhub_gemengde_adressen_na_migratie_159(poolclient_na_migratie_159, r
     assert simulator["calls"] == 1 and pauzeredenen() == [None, None]
 
 
+@pytest.mark.sqlite_motor("SQLite-migratie 159; PG start met 201 in de basis")
 @pytest.mark.parametrize("ontkoppelen", [{"value": ""}, {"reset": True}],
                          ids=["leegmaken", "herstel-standaard"])
 def test_poolhub_ontkoppelt_gemengde_adressen_na_migratie_159(

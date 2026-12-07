@@ -44,7 +44,9 @@ def migreer_kern(conn: sqlite3.Connection, core_dir: Path) -> list[str]:
     applied = schema.versions_in(conn, "schema_migrations", "version")
     if applied - {f.stem for f in files}:
         raise schema.SchemaTooNew()
-    pending = [f for f in files if f.stem not in applied]
+    # 158 t/m 160 zijn SQLite-only (PostgreSQL heeft er 201_hub_pool_en_job_revisie voor):
+    # de werkkopie blijft op het schema van 200_basis, de vervolgmigraties volgen na de omzetting.
+    pending = [f for f in files if f.stem not in applied and f.stem < "158_"]
     previous = max(applied, default="")
     first_protected = next((f for f in pending if f.stem >= "151_"), None)
     for file in pending:
@@ -102,7 +104,8 @@ def migreer_encoder(conn: sqlite3.Connection, migrations: Path) -> list[int]:
     if have - scripts.keys():
         raise schema.SchemaTooNew()
     done = []
-    for version in sorted(scripts.keys() - have):
+    # 028 en 029 zijn SQLite-only (PostgreSQL heeft er 101_veiligheidsmeting_en_poging voor).
+    for version in sorted(v for v in scripts.keys() - have if v <= 27):
         path = scripts[version]
         conn.executescript(path.read_text(encoding="utf-8"))  # zoals preupdate.migrate_encoders
         conn.execute("INSERT INTO schema_versie(versie, naam, toegepast_op) VALUES (?,?,?)",

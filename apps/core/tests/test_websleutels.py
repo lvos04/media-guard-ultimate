@@ -117,9 +117,10 @@ def test_alleen_web_mag_de_runtime_manifesten_openen(tmp_path, monkeypatch):
     env = {f"MG_AIO_{naam.upper()}": str(tmp_path / naam) for naam in ("config", "work", "data")}
     for pad in env.values():
         Path(pad).mkdir()
+    (tmp_path / "config" / "core" / "postgres").mkdir(parents=True)  # eigen datamap van postgres
     diensten = [s for s in aio.build_specs(env) if s.restricted_roots]
     assert {s.name for s in diensten} == {
-        "web", "encode", "hookguard", *(naam for naam, _, _ in aio.FORKS),
+        "web", "encode", "hookguard", "postgres", *(naam for naam, _, _ in aio.FORKS),
     }
 
     def open_proef(spec):
