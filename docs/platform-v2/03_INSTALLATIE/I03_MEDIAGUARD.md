@@ -3,7 +3,7 @@
 **Rol:** Bestaande primaire download/bibliotheek/AV1-app.  
 **Aanpak:** Upgrade alleen na versiecontrole.  
 **Bron:** https://github.com/lvos04/media-guard-ultimate.  
-**Installatieversie** 1.4.2. Gebruik `ghcr.io/lvos04/mediaguard-core:1.4.2-aio@sha256:f810bb513107014757d566c306b204be6134a7658e2048a467cb2cd5284f839d`. [Custom App-formulier](../../../deploy/truenas/CUSTOM_APP.md)
+**Installatieversie** 1.4.3. Gebruik `ghcr.io/lvos04/mediaguard-core:1.4.3-aio@sha256:f86e72392e7e4689aa306fe8c9df20c3647445de24397d31cd0874045db49c27`. [Custom App-formulier](../../../deploy/truenas/CUSTOM_APP.md)
 
 ## 1. Vooraf controleren
 MediaGuard draait mogelijk al; huidige tags, datasets, poorten, ACL en backup verifiëren.
@@ -17,7 +17,7 @@ MediaGuard draait mogelijk al; huidige tags, datasets, poorten, ACL en backup ve
 ## 2. Stappen in uitvoeringsvolgorde
 
 ### Stap 1. Release en huidige draaiende versie bepalen
-**Uitvoeren** Vergelijk de geïnstalleerde tag en digest met `digests.json` van release v1.4.2. Noteer de bestaande image voor terugval. [Releasebijlagen](https://github.com/lvos04/media-guard-ultimate/releases/tag/v1.4.2)
+**Uitvoeren** Vergelijk de geïnstalleerde tag en digest met `digests.json` van release v1.4.3. Noteer de bestaande image voor terugval. [Releasebijlagen](https://github.com/lvos04/media-guard-ultimate/releases/tag/v1.4.3)
 **Verifiëren:** Installed en latest beide bekend, verschillen geregistreerd.
 **Bewijs:** noteer NAS-versie, appimage digest, datum, gemaskeerde output, eventuele screenshot en status in Excel (ID `I03-03-01`).
 **Als dit mislukt:** stop hier; maak oorzaak en rollbackpad inzichtelijk. Geen volgende stap starten zolang deze test of de back-upgate rood is.
@@ -34,7 +34,7 @@ MediaGuard draait mogelijk al; huidige tags, datasets, poorten, ACL en backup ve
 **Bewijs:** noteer NAS-versie, appimage digest, datum, gemaskeerde output, eventuele screenshot en status in Excel (ID `I03-03-03`).
 **Als dit mislukt:** stop hier; maak oorzaak en rollbackpad inzichtelijk. Geen volgende stap starten zolang deze test of de back-upgate rood is.
 
-### Stap 4. Veilige update naar 1.4.2
+### Stap 4. Veilige update naar 1.4.3
 **Uitvoeren** Gebruik na de controles en de back-up de image uit **Installatieversie**. Kies een stoptermijn van minstens 60 seconden waar ondersteund. Behoud een eerder geverifieerde hostnetwerkinstelling. [Bijwerken en terugzetten](../../../deploy/truenas/BIJWERKEN.md)
 **Verifiëren:** Core, web, recovery, encoder, forks healthy na migratie.
 **Bewijs:** noteer NAS-versie, appimage digest, datum, gemaskeerde output, eventuele screenshot en status in Excel (ID `I03-03-04`).

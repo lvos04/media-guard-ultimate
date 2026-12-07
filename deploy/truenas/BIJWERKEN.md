@@ -35,7 +35,7 @@ Een andere naam kan bij een eigen kopie horen. **STOP** als de herkomst, vorige 
 
 ## 3. Kies het pad voor de gevonden installatie
 
-Gebruik voor release **v1.4.3** de repository `ghcr.io/lvos04/mediaguard-core` en vul bij **Tag** `1.4.3-aio` in. Vergelijk na publicatie `app_id`, `version`, `image`, `tag` en de opgehaalde digest met **digests.json**. Lees ook **upgradebewijs.md**. Ontbreekt een bijlage of wijkt de digest af, stel de wijziging uit. Controleer vóór het opslaan dat:
+Gebruik voor release **v1.4.3** de repository `ghcr.io/lvos04/mediaguard-core` en vul bij **Tag** `1.4.3-aio` in (digest `sha256:f86e72392e7e4689aa306fe8c9df20c3647445de24397d31cd0874045db49c27`). Vergelijk `app_id`, `version`, `image`, `tag` en de opgehaalde digest met **digests.json**. Lees ook **upgradebewijs.md**. Ontbreekt een bijlage of wijkt de digest af, stel de wijziging uit. Controleer vóór het opslaan dat:
 - lopende encodes in de MediaGuard-UI zijn gepauzeerd; 1.4.3 stopt binnen de standaard stoptijd van 10 s en geeft PostgreSQL na ongeveer 3,5 s een schone fast shutdown (alleen Compose/YAML: meer tijd met `stop_grace_period` én `MG_STOP_TIMEOUT` op dezelfde waarde);
 - op `/config` en `/work` voldoende vrije ruimte is voor de eenmalige omzetting (zie [CUSTOM_APP.md](CUSTOM_APP.md#vooraf));
 - op de appdata-dataset **Strip ACL** (recursief) met eigenaar `apps (568)` is uitgevoerd. Dit is **verplicht**, ook bij een bestaande privé-ACL: onder `aclmode=restricted` weigert de kernel `fchmod` op het PostgreSQL-token en de gegevensmap (`EPERM`);
