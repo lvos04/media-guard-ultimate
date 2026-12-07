@@ -21,6 +21,9 @@ class BackupError(RuntimeError):
 
 
 def create_backup(database: Database, settings: Settings) -> dict[str, Any]:
+    if database.dialect != "sqlite":
+        raise BackupError("de encoder-back-up van app.db bestaat niet op PostgreSQL; "
+                          "de databaseback-up dekt het schema encode")
     with ExitStack() as work:
         with database.startup_lock():
             database.require_writable()

@@ -16,6 +16,7 @@ from uuid import uuid4
 from weakref import finalize
 
 from mediaguard.context import AppContext
+from mediaguard.db import Error as DbError
 from mediaguard.db import dumps, loads, utcnow
 
 _PREFIX = "pool_worker_v1:"
@@ -148,7 +149,8 @@ def _generation(ctx: AppContext, stream: io.FileIO, pending: dict[int, str],
         for slot, owner in pending.items():
             if owner != "afgesloten":
                 ctx.db.execute(
-                    "INSERT OR IGNORE INTO system_state(key,value_json,updated_at) VALUES(?,?,?)",
+                    "INSERT INTO system_state(key,value_json,updated_at) VALUES(?,?,?) "
+                    "ON CONFLICT DO NOTHING",
                     (_RESERVED + str(slot), dumps(owner), utcnow()))
         ctx.db.execute("DELETE FROM system_state WHERE key=?", (CLEANUP_REQUEST,))
         ctx.state_set(_ADMISSIONS_STATE, _stamp(os.fstat(stream.fileno()), generation))
@@ -332,14 +334,14 @@ def register(ctx: AppContext) -> WorkerVote:
                                        (vote.key, _RESERVED + str(vote.slot))):
                     vote = WorkerVote((uuid4().int % (1 << 61) + 1) * 2)
                 ctx.state_set(vote.key, {"owner": vote.owner, "directory": None})
-        except (OSError, sqlite3.Error):
+        except (OSError, sqlite3.Error, DbError):
             vote.unregistered = True
             LOGGER.warning("SQLite-inschrijving van de poolwerker uitgesteld")
             _reserve(ctx, vote)
         if not vote.unregistered:
             try:
                 vote.report(ctx)
-            except (OSError, sqlite3.Error):
+            except (OSError, sqlite3.Error, DbError):
                 LOGGER.exception("Poolwerker ingeschreven, meldbaarheid nog niet bevestigd")
     ctx.services[SERVICE] = vote
     return vote
@@ -440,16 +442,18 @@ def _registered_reported(ctx: AppContext, fd: int, new_measurement: bool, exited
                 return False
             closed[int(slot)] = name
     pending.difference_update(closed)
-    reservations = ctx.db.fetch_all("SELECT key, value_json FROM system_state WHERE key GLOB ?",
-                                    (_RESERVED + "*",))
+    reservations = ctx.db.fetch_all(
+        "SELECT key, value_json FROM system_state WHERE substr(key, 1, ?) = ?",
+        (len(_RESERVED), _RESERVED))
     if reservations and not new_measurement:
         return False
     for row in reservations:
         slot = int(row["key"][len(_RESERVED):])
         if slot not in closed and slot not in exited and not _exited(loads(row["value_json"])):
             pending.add(slot)
-    rows = ctx.db.fetch_all("SELECT key, value_json FROM system_state WHERE key GLOB ?",
-                            (_PREFIX + "*",))
+    rows = ctx.db.fetch_all(
+        "SELECT key, value_json FROM system_state WHERE substr(key, 1, ?) = ?",
+        (len(_PREFIX), _PREFIX))
     directory_info = os.fstat(fd)
     channel = ctx.db.path.with_suffix(".pool-fifo")
     for row in rows:

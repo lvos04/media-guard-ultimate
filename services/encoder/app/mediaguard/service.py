@@ -27,6 +27,7 @@ from app.mediaguard.handoff import (
     STATUS_GECOMMIT,
     STATUS_GEWEIGERD,
     STATUS_WACHT_OP_COMMIT,
+    hercontroleer,
     remove_staging,
 )
 from app.mediaguard.inventory import stream_inventory
@@ -556,27 +557,32 @@ def apply_replan(database: Database, result: dict[str, Any]) -> bool:
     """Leg een ``replan``-uitkomst vast in besluit en job, alleen als de job nog dezelfde
     status heeft (anders is hij intussen gestart). Het commando wordt bij de start opnieuw
     opgebouwd; de oude opbouw (``commando``) en de herkansingsvlaggen vervallen."""
-
-    decision: Besluit = result["decision"]
     with database.connection() as conn:
-        changed = conn.execute(
-            """
-            UPDATE job SET baan=?,mg_policy=?,mg_inst=?,mg_vervangbaar=?,mg_waarschuwingen=?,
-                           commando=NULL,omgeleid=0,kwaliteit_herkansd=0,route_wissel=0
-            WHERE id=? AND status=?
-            """,
-            (decision.baan or "cpu", result["policy"].model_dump_json(),
-             json.dumps(result["plan"]["profile_overrides"], ensure_ascii=False),
-             int(result["replace_eligible"]),
-             json.dumps(result["plan"]["warnings"], ensure_ascii=False),
-             result["job_id"], result["status"]),
-        ).rowcount
-        if changed:
-            conn.execute(
-                "UPDATE besluit SET actie=?,baan=?,encoder=?,reden=?,payload=? WHERE id=?",
-                (decision.actie, decision.baan or None, decision.encoder or None,
-                 decision.reden, decision.model_dump_json(), result["besluit_id"]))
+        changed = apply_replan_in(conn, result)
         conn.commit()
+    return changed
+
+
+def apply_replan_in(conn: Any, result: dict[str, Any]) -> bool:
+    """Als :func:`apply_replan`, binnen de transactie van de aanroeper (geen commit)."""
+    decision: Besluit = result["decision"]
+    changed = conn.execute(
+        """
+        UPDATE job SET baan=?,mg_policy=?,mg_inst=?,mg_vervangbaar=?,mg_waarschuwingen=?,
+                       commando=NULL,omgeleid=0,kwaliteit_herkansd=0,route_wissel=0
+        WHERE id=? AND status=?
+        """,
+        (decision.baan or "cpu", result["policy"].model_dump_json(),
+         json.dumps(result["plan"]["profile_overrides"], ensure_ascii=False),
+         int(result["replace_eligible"]),
+         json.dumps(result["plan"]["warnings"], ensure_ascii=False),
+         result["job_id"], result["status"]),
+    ).rowcount
+    if changed:
+        conn.execute(
+            "UPDATE besluit SET actie=?,baan=?,encoder=?,reden=?,payload=? WHERE id=?",
+            (decision.actie, decision.baan or None, decision.encoder or None,
+             decision.reden, decision.model_dump_json(), result["besluit_id"]))
     return bool(changed)
 
 
@@ -628,7 +634,8 @@ def job_view(database: Database, job_id: int) -> dict[str, Any]:
         "status": STATUS_MAP.get(status, status),
         "status_internal": status,
         "skip_reason": row["fout"] if status == "overgeslagen" else None,
-        "error": row["fout"] if status == "mislukt" else None,
+        # B-N1: ook de afkeurreden, zodat core een weigering met reden kan volgen
+        "error": row["fout"] if status in ("mislukt", STATUS_GEWEIGERD) else None,
         "progress": round(min(percent, 100.0) / 100, 4),
         "fps": row["fps"],
         "eta_seconds": row["eta_seconden"],
@@ -712,6 +719,8 @@ def mark_committed(
 ) -> dict[str, Any]:
     if _already(database, job_id, {STATUS_GECOMMIT}):
         return job_view(database, job_id)
+    # Geen spoelcontrole meer hier: core meldt dit pas ná de vervanging; die wordt altijd
+    # bevestigd. Het vangnet zit vóór de vervanging in verify_staged.
     row = _require_awaiting(database, job_id)
     if not int(row["mg_vervangbaar"]):
         raise BridgeError(
@@ -733,12 +742,13 @@ def mark_committed(
     if library is not None and snapshot.get("size") and row["mg_staged_grootte"]:
         database.execute(
             "INSERT INTO besparing(job_id,library_id,bytes_voor,bytes_na,dag) "
-            "VALUES (?,?,?,?,date('now'))",
+            "VALUES (?,?,?,?,?)",
             (
                 job_id,
                 int(library["library_id"]),
                 int(snapshot["size"]),
                 int(row["mg_staged_grootte"]),
+                datetime.now(UTC).date().isoformat(),
             ),
         )
     database.execute(
@@ -746,6 +756,16 @@ def mark_committed(
         (f"job {job_id}", STATUS_WACHT_OP_COMMIT, STATUS_GECOMMIT, now),
     )
     return job_view(database, job_id)
+
+
+def verify_staged(database: Database, settings: Settings, job_id: int) -> dict[str, Any]:
+    """Spoelcontrole vlak vóór core de vervangingstransactie maakt (Bibliotheek vrijgeven).
+
+    ``uitkomst``: goedgekeurd (core mag vervangen), afgekeurd (job geweigerd, staging weg,
+    origineel onaangeroerd) of niet_vastgesteld (niets gewijzigd; core vervangt niet)."""
+    _require_awaiting(database, job_id)
+    uitkomst, toelichting = hercontroleer(database, settings, job_id)
+    return {"job_id": job_id, "uitkomst": uitkomst, "toelichting": toelichting}
 
 
 def mark_rejected(

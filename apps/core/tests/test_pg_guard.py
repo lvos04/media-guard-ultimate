@@ -17,6 +17,8 @@ from mediaguard.config import Settings
 from mediaguard.db import Database
 from mediaguard.maintenance import preupdate
 
+pytestmark = pytest.mark.sqlite_motor("1.3.8 SQLite alleen-lezen bescherming tegen PG-tokens")
+
 DB_ID, EXPORT_ID = "0b3c2a8e-1111-4c4c-9d9d-000000000001", "7e7e7e7e-2222-4b4b-8a8a-000000000002"
 EXPORT = {"export_id": EXPORT_ID, "geexporteerd_op": "2026-12-03T10:00:00Z", "door": "1.4.0"}
 
@@ -190,6 +192,8 @@ def test_alleen_een_tokenbestand_vraagt_inspectie(tmp_path: Path) -> None:
 # -- bewaker (aio) ---------------------------------------------------------------------------
 
 def test_bewaker_start_alleen_lezen_zonder_herstel(core: Path, monkeypatch) -> None:
+    """1.4.0 (S5): omgezet maar PostgreSQL ontbreekt in het image: probleem, geen klaargezet
+    herstel, geen mapvoorbereiding, niets aangeraakt (shortcut tot S8: probleempagina)."""
     made = preupdate.make_set(core / "backups" / preupdate.FOLDER, core / "mediaguard.db",
                               encode_dir=None)
     preupdate.stage(core, made, actor="fixture")
@@ -199,26 +203,30 @@ def test_bewaker_start_alleen_lezen_zonder_herstel(core: Path, monkeypatch) -> N
     monkeypatch.setattr(aio, "prepare", lambda _env: pytest.fail("mapvoorbereiding aangeroepen"))
     monkeypatch.setattr(aio, "apply_staged_restore",
                         lambda *_a, **_k: pytest.fail("klaargezet herstel uitgevoerd"))
-    env: dict[str, str] = {}
-    assert aio.prepare_start(env, core.parent, None) == [schema.PG_MESSAGE]
-    assert env[schema.AIO_RECOVERY_ENV] == "pg"
-    assert aio.before_services({}, core.parent, None, migrate_core=True) == [schema.PG_MESSAGE]
-    specs = aio.build_specs(env)
-    assert {spec.name for spec in specs} == {"core", "web", "hookguard"}
-    assert {spec.env[schema.AIO_RECOVERY_ENV] for spec in specs} == {"pg"}
+    env: dict[str, str] = {"MG_PG_BIN": str(core / "geen-postgres")}
+    out = aio.prepare_start(env, core.parent, None)
+    assert len(out) == 1 and "PostgreSQL ontbreekt" in out[0]
+    assert env["MG_AIO_SCHEMA_CHECK_FAILED"] == "1"
     assert meet(core) == voor
 
 
 def test_bewaker_met_passende_export_start_gewoon(core: Path, monkeypatch) -> None:
+    """1.4.0 (S5): met tokenbestanden en PostgreSQL opent de bewaker de SQLite niet meer (ook
+    niet bij een export); de toestandsmachine (pg_fase) beslist na de start van PostgreSQL."""
+    from mediaguard.pg.cluster import Cluster
+
     rij(core / "mediaguard.db")
     leg(core, token(), token())
+    voor = meet(core)
+    monkeypatch.setattr(Cluster, "available", lambda _self: True)
     monkeypatch.setattr(aio, "prepare", lambda _env: [])
-    env: dict[str, str] = {}
+    monkeypatch.setattr(aio, "_preupdate", lambda *_a, **_k: pytest.fail("SQLite geopend"))
+    monkeypatch.setattr(aio, "apply_staged_restore",
+                        lambda *_a, **_k: pytest.fail("klaargezet herstel uitgevoerd"))
+    env: dict[str, str] = {"MG_AIO_SCHEMA_CHECK_FAILED": "1"}
     assert aio.prepare_start(env, core.parent, None) == []
-    assert not env.get(schema.AIO_RECOVERY_ENV)
-    assert aio.before_services(env, core.parent, None, migrate_core=True) == []
-    assert "core" in {spec.name for spec in aio.build_specs(env)}
-    assert len(aio.build_specs(env)) > 3
+    assert not env.get(schema.AIO_RECOVERY_ENV) and "MG_AIO_SCHEMA_CHECK_FAILED" not in env
+    assert meet(core) == voor
 
 
 # -- losse core: Database en API -------------------------------------------------------------
@@ -272,37 +280,42 @@ def test_zet_klaar_wacht_op_het_token(core: Path) -> None:
 
 
 def test_oude_herstelset_na_geldige_terugweg_wordt_geweigerd(core: Path) -> None:
+    """1.4.0 (S5): met een tokenbestand is PostgreSQL de waarheid. Een nieuwe SQLite-set
+    maken weigert (alleen-lezen) en een oude set klaarzetten blijft geweigerd."""
     oud = preupdate.make_set(core / "backups" / preupdate.FOLDER, core / "mediaguard.db",
                              encode_dir=None)
     rij(core / "mediaguard.db")
     leg(core, token(), token())
-    nieuw = preupdate.make_set(core / "backups" / preupdate.FOLDER, core / "mediaguard.db",
-                               encode_dir=None)
+    with pytest.raises(schema.SchemaTooNew):
+        preupdate.make_set(core / "backups" / preupdate.FOLDER, core / "mediaguard.db",
+                           encode_dir=None)
     with pytest.raises(preupdate.SetError, match="vóór de terugweg"):
         preupdate.stage(core, oud, actor="fixture")
     assert not (core / preupdate.STAGE_MARKER).exists()
     assert not (core / ("mediaguard.db" + preupdate.STAGED_SUFFIX)).exists()
-    assert preupdate.stage(core, nieuw, actor="fixture")["set"] == nieuw.name
 
 
 def test_eerder_klaargezette_oude_set_wordt_na_terugweg_niet_ingewisseld(
         core: Path, monkeypatch) -> None:
+    """1.4.0 (S5): een vóór de omzetting klaargezette SQLite-set wordt niet uitgevoerd; de set,
+    de markering en de SQLite blijven staan (1.3.8 weigert haar later zelf)."""
+    from mediaguard.pg.cluster import Cluster
+
     oud = preupdate.make_set(core / "backups" / preupdate.FOLDER, core / "mediaguard.db",
                              encode_dir=None)
     preupdate.stage(core, oud, actor="fixture")  # nog vóór de omzetting
     rij(core / "mediaguard.db")
     leg(core, token(), token())
+    voor = meet(core)
+    monkeypatch.setattr(Cluster, "available", lambda _self: True)
     monkeypatch.setattr(aio, "prepare", lambda _env: [])
+    monkeypatch.setattr(aio, "apply_staged_restore",
+                        lambda *_a, **_k: pytest.fail("klaargezet herstel uitgevoerd"))
     env: dict[str, str] = {}
-    out = aio.prepare_start(env, core.parent, None)
-    assert any(preupdate.PG_RESTORE_REFUSED in regel for regel in out)
+    assert aio.prepare_start(env, core.parent, None) == []
     assert not env.get(schema.AIO_RECOVERY_ENV)
-    assert not (core / preupdate.STAGE_MARKER).exists()
-    assert aio.before_services(env, core.parent, None, migrate_core=True) == []
-    assert not env.get(schema.AIO_RECOVERY_ENV)
-    assert oud.exists()
-    with closing(sqlite3.connect(core / "mediaguard.db")) as conn:
-        assert conn.execute("SELECT 1 FROM system_state WHERE key='pg_export'").fetchone()
+    assert (core / preupdate.STAGE_MARKER).exists() and oud.exists()
+    assert meet(core) == voor
 
 
 @pytest.mark.parametrize("soort", ["fifo", "symlink", "te groot"])
@@ -322,6 +335,9 @@ def test_tokenbestand_wordt_begrensd_gelezen(core: Path, tmp_path: Path, soort: 
 
 
 def test_bezette_sqlite_houdt_core_niet_blijvend_alleen_lezen(core: Path) -> None:
+    """1.4.0 (S5): de kern leest het token alleen met lstat. Een bezette SQLite blokkeert
+    check_schema niet, en met een tokenbestand blijft de SQLite alleen-lezen (ook bij een
+    passende export: 1.4.0 schrijft nooit op SQLite)."""
     db_path = core / "mediaguard.db"
     rij(db_path)
     with closing(sqlite3.connect(db_path)) as conn:
@@ -331,9 +347,8 @@ def test_bezette_sqlite_houdt_core_niet_blijvend_alleen_lezen(core: Path) -> Non
     with closing(sqlite3.connect(db_path, isolation_level=None)) as houder:
         houder.execute("BEGIN EXCLUSIVE")
         assert db.check_schema() and db.read_only_message == schema.PG_MESSAGE
-        assert not db.read_only
         houder.execute("ROLLBACK")
-    assert not db.check_schema()
+    assert db.check_schema()
     db.close()
 
 

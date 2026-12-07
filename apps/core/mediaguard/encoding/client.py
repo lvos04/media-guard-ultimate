@@ -147,6 +147,12 @@ class EncoderClient:
     async def committed(self, job_id: int | str) -> dict[str, Any]:
         return await self._request("POST", f"/jobs/{job_id}/committed")
 
+    async def verify_staged(self, job_id: int | str) -> dict[str, Any]:
+        """Spoelcontrole op het klaargezette bestand vlak vóór vervangen. De encoder leest het
+        hele bestand (twee keer op trage opslag): ruime time-out; een time-out = niet
+        vastgesteld, de encoder bewaart een goedkeuring voor de volgende poging."""
+        return await self._request("POST", f"/jobs/{job_id}/verify-staged", timeout=3600.0)
+
     async def rejected(self, job_id: int | str, reason: str = "") -> dict[str, Any]:
         return await self._request("POST", f"/jobs/{job_id}/rejected",
                                    {"reason": (reason or "")[:1000]})

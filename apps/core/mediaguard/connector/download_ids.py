@@ -124,11 +124,13 @@ def download_ids(ctx: AppContext, rows: list[dict[str, Any]], measured: datetime
     """
     path = ctx.settings.download_index_path
     with ctx.db.startup_lock():
-        origin = ctx.db.fetch_one("SELECT schema_version, hex(generation) AS generation "
+        origin = ctx.db.fetch_one("SELECT schema_version, generation "
                                   "FROM connector_evidence_origin CROSS JOIN outbox_generation")
         if not origin or not origin["generation"]:
             raise ValueError("Herkomst van de downloadmeting ontbreekt")
-        generation = content_hash(origin["generation"])
+        raw = origin["generation"]  # hex() zoals SQLite: hoofdletters, tekst als UTF-8
+        generation = content_hash((raw.encode() if isinstance(raw, str) else bytes(raw))
+                                  .hex().upper())
         sources = _sources(ctx, rows, origin["schema_version"])
         last, previous = _read_index(path, generation)
         assigned: dict[int, str] = {}

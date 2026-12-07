@@ -3,6 +3,8 @@ from __future__ import annotations
 import io
 import zipfile
 
+import pytest
+
 
 def test_backuplijst_laat_een_ontbrekende_map_ongemoeid(client, ctx, tmp_path, monkeypatch):
     map_pad = tmp_path / "nog-niet-aangemaakt" / "backups"
@@ -15,6 +17,8 @@ def test_backuplijst_laat_een_ontbrekende_map_ongemoeid(client, ctx, tmp_path, m
         assert not map_pad.parent.exists()
 
 
+
+@pytest.mark.sqlite_motor("SQLite hot-restore vóór PG; PG in test_terugzetten_pg.py")
 def test_backup_create_list_restore(client, ctx):
     ctx.config.set("global", "", "ui.theme", "light", "t")
     meta = client.post("/api/v1/backups").json()
@@ -90,8 +94,13 @@ def test_version_reads_release_manifest_from_repo(client, ctx, monkeypatch):
     assert manifest["upstream"]["sonarr"]["sha"] == "bc54afbdd0e38bdb0fca4785fcf7d7a6af77bf9a"
     assert manifest["upstream"]["radarr"]["sha"] == "a96bf7c3ecb23cb76993770727285dc17a613fbc"
     assert manifest["upstream"]["av1"]["sha"] == "4b31986b8e91bc3d03f5372436e02644efe0c41d"
-    # Het manifest moet de echt toegepaste core-migraties noemen (geen verouderde lijst).
-    assert data["schema_versions"] == manifest["schema_versions"]["core"]
+    from mediaguard.db import PG_MIGRATIONS_DIR
+
+    # Het manifest moet de echt toegepaste core-migraties noemen (of op PG het PG-basisschema).
+    if ctx.db.DIALECT == "postgres":
+        assert data["schema_versions"] == sorted(p.stem for p in PG_MIGRATIONS_DIR.glob("*.sql"))
+    else:
+        assert data["schema_versions"] == manifest["schema_versions"]["core"]
     assert "manifest_warning" not in data
 
 
@@ -119,3 +128,34 @@ def test_encoder_migrations_in_manifest_match_repo():
     files = sorted(int(p.name.split("_")[0])
                    for p in (root / "services/encoder/app/migrations").glob("*.sql"))
     assert manifest["schema_versions"]["encoder"] == files
+
+
+def test_terug_naar_1_3_alleen_op_pg_met_bevestiging_als_beheerder(client, ctx, monkeypatch,
+                                                                   viewer_client):
+    """MG-140 S6: de knop schrijft alleen het verzoekbestand; de bewaker doet de rest."""
+    import json
+
+    from mediaguard.pg import export
+
+    pad = ctx.settings.data_dir.joinpath(export.VERZOEK[1])
+    monkeypatch.delenv("MG_PG_DSN", raising=False)
+    assert client.get("/api/v1/backups/terug-naar-1-3").json()["beschikbaar"] is False
+    assert client.post("/api/v1/backups/terug-naar-1-3",
+                       json={"confirm": "1.3.8"}).status_code == 409
+    monkeypatch.setenv("MG_PG_DSN", "host=/nergens")
+    assert client.post("/api/v1/backups/terug-naar-1-3",
+                       json={"confirm": "1.3.7"}).status_code == 400
+    assert viewer_client.post("/api/v1/backups/terug-naar-1-3",
+                              json={"confirm": "1.3.8"}).status_code == 403
+    assert not pad.exists()
+    r = client.post("/api/v1/backups/terug-naar-1-3", json={"confirm": "1.3.8"})
+    assert r.status_code == 200 and r.json() == {"aangevraagd": True}
+    assert json.loads(pad.read_text())["door"] == "user:admin"
+    staat = viewer_client.get("/api/v1/backups/terug-naar-1-3").json()
+    assert staat["beschikbaar"] and staat["verzoek"] and staat["uitkomst"] is None
+    ctx.settings.data_dir.joinpath(export.UITKOMST[1]).write_text(json.dumps(
+        {"status": "mislukt", "melding": "fout in /een/pad", "op": "nu"}))
+    staat = viewer_client.get("/api/v1/backups/terug-naar-1-3").json()
+    assert staat["uitkomst"]["status"] == "mislukt" and "melding" not in staat["uitkomst"]
+    staat = client.get("/api/v1/backups/terug-naar-1-3").json()
+    assert staat["uitkomst"]["melding"] == "fout in /een/pad"  # alleen voor beheerders

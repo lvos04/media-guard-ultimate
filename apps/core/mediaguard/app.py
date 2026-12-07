@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import logging
+import os
 import sqlite3
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
@@ -26,7 +27,8 @@ from mediaguard import __version__, pool_workers, schema
 from mediaguard.config import Settings, load_settings
 from mediaguard.context import AppContext
 from mediaguard.correlation import CorrelationId
-from mediaguard.db import Database
+from mediaguard.db import Database, PgDatabase
+from mediaguard.db import Error as DbError
 from mediaguard.events import EventBus
 from mediaguard.jobs import JobRunner
 from mediaguard.secrets_store import SecretStore, install_log_redaction, redact
@@ -114,7 +116,9 @@ def _load_modules() -> list[ModuleType]:
 
 def build_context(settings: Settings) -> AppContext:
     # recovery schrijft het vervangingsjournaal: daar elke commit direct naar schijf
-    db = Database(settings.db_path,
+    # De bewaker geeft MG_PG_DSN alleen mee als het omzettingstoken in orde is (pg_fase).
+    database = PgDatabase if os.environ.get("MG_PG_DSN") else Database
+    db = database(settings.db_path,
                   synchronous="FULL" if settings.role == "recovery" else "NORMAL")
     db.initialize()
     return AppContext(settings=settings, db=db,
@@ -254,7 +258,7 @@ class SchemaRecovery:
                     return
             else:
                 recovery = await run_in_threadpool(self.database.check_schema)
-        except sqlite3.OperationalError as exc:
+        except (sqlite3.OperationalError, DbError) as exc:
             from mediaguard.connector.errors import database_failure
 
             response = database_failure(scope["path"], exc)

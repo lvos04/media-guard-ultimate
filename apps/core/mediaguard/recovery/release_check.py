@@ -16,6 +16,7 @@ import json
 import os
 import subprocess
 from collections import Counter
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -381,12 +382,16 @@ def due_for_check(ctx: AppContext) -> list[int]:
     """Herstelbare items zonder geslaagde controle; een gefaalde controle wordt na 24 uur
     opnieuw geprobeerd (bv. na een tijdelijke I/O-fout), de eerste 5 keer dagelijks en daarna
     wekelijks — nooit voorgoed stil (staat ook in 'Wacht op jou')."""
+    # Grenzen als tekst in de vorm van SQLite datetime('now', ...): dezelfde vergelijking als
+    # vroeger, nu ook op PostgreSQL.
+    now = datetime.now(UTC)
+    day, week = ((now - timedelta(days=n)).strftime("%Y-%m-%d %H:%M:%S") for n in (1, 7))
     rows = ctx.db.fetch_all(
         "SELECT q.id FROM quarantine_items q LEFT JOIN quarantine_release_checks c "
         "ON c.item_id=q.id WHERE q.status='restorable' AND (c.item_id IS NULL OR "
-        "(c.status='failed' AND ((c.attempts<5 AND c.checked_at < datetime('now','-1 day')) "
-        "OR c.checked_at < datetime('now','-7 days'))))"
-        " ORDER BY q.id")
+        "(c.status='failed' AND ((c.attempts<5 AND c.checked_at < ?) "
+        "OR c.checked_at < ?)))"
+        " ORDER BY q.id", (day, week))
     return [int(r["id"]) for r in rows]
 
 

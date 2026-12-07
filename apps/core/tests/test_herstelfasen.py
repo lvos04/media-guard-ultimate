@@ -293,6 +293,7 @@ def test_fase_bewaakt_ook_de_aanmaak_van_de_set(tmp_path, installatie, punt):
         assert punten.stand(core / "mediaguard.db", enc)[3] == [(90,)]
 
 
+@pytest.mark.sqlite_motor("SQLite preupdate-herstelset; PG staat in test_terugzetten_pg.py")
 def test_hub_toont_een_historische_aanvraag_ook_binnen_de_cachetermijn(client, ctx):
     from test_connector_lezen import key
 

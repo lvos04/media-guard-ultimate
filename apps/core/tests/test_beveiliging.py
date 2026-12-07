@@ -602,8 +602,12 @@ def test_guard_defers_upgrade_import_during_emergency_stop(guard, tmp_path):  # 
 
 def test_guard_reads_database_without_flag_file(guard, tmp_path, ctx):  # type: ignore[no-untyped-def]
     ctx.state_set("emergency_stop", {"active": True})
+    from mediaguard.db import PgDatabase
+
+    bron = ({"MG_HOOKGUARD_PG_DSN": ctx.db.dsn} if isinstance(ctx.db, PgDatabase)  # MG-140 S3b
+            else {"MG_HOOKGUARD_DB": str(ctx.settings.db_path)})
     base = guard(f"127.0.0.1:{_free_port()}", MG_HOOKGUARD_FLAG=str(tmp_path / "ontbreekt.json"),
-                 MG_HOOKGUARD_DB=str(ctx.settings.db_path))
+                 **bron)
     assert _grab(base).json()["reason_code"] == "EMERGENCY_STOP"
     ctx.state_set("emergency_stop", {"active": False})
     assert _grab(base).status_code == 503
@@ -789,8 +793,11 @@ def _cli(*args: str, stdin: str | None = None, monkeypatch=None) -> tuple[int, s
 
 
 def test_emergency_access_cli(app, client, ctx, monkeypatch):  # type: ignore[no-untyped-def]
+    from mediaguard import db as dbmod
     from mediaguard.security import totp
 
+    if isinstance(ctx.db, dbmod.PgDatabase):  # 1.4.0: de CLI gebruikt de verbinding van core
+        monkeypatch.setenv("MG_PG_DSN", ctx.db.dsn)
     db = str(ctx.settings.db_path)
     secret = client.post("/api/v1/security/totp/setup").json()["secret"]
     client.post("/api/v1/security/totp/enable", json={"code": totp.hotp(secret, totp.counter_at())})

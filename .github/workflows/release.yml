@@ -181,31 +181,39 @@ jobs:
           python3 scripts/aio-smoke.py --image "$IMAGE@$DIGEST" --version "$VERSION"
 
   upgradebewijs:
-    name: Gegevensbehoud en terugweg
+    # MG-140 (ONTWERP-PG §5.3): één poort per vorige versie uit vorige-release.json (poorten),
+    # elk met alle deelproeven; publish wacht op alle drie.
+    name: Gegevensbehoud en terugweg (${{ matrix.vorige }})
     needs: [meta, aio-image]
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        vorige: ["1.2.2", "1.3.6", "1.3.8"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Vorige release, kandidaat en terugweg op de herstelset
+      - name: Vorige release, kandidaat, deelproeven en terugweg op de herstelset
         env:
           VERSION: ${{ needs.meta.outputs.version }}
           DIGEST: ${{ needs.aio-image.outputs.digest }}
+          VV: ${{ matrix.vorige }}
+          MG_EIS_PG_BEWIJS: "1"
         run: |
           B=deploy/upgradebewijs/vorige-release.json
           python3 scripts/upgradebewijs.py volgorde --vorige-release "$B" --versie "$VERSION"
-          vorige="$(jq -er '.image + "@" + .digest' "$B")"
+          vorige="$(jq -er --arg v "$VV" '.poorten[] | select(.versie == $v) | .image + "@" + .digest' "$B")"
           docker pull "$vorige"
           docker pull "$IMAGE@$DIGEST"
-          python3 scripts/upgradebewijs.py poort --vorige "$vorige" --vorige-versie "$(jq -er .versie "$B")" \
+          python3 scripts/upgradebewijs.py poort --vorige "$vorige" --vorige-versie "$VV" \
             --nieuw "$IMAGE@$DIGEST" --versie "$VERSION" --werkmap "$RUNNER_TEMP/upgradeproef" \
-            --rapport "$RUNNER_TEMP/upgradebewijs.md"
-          python3 tests/upgradehistorie/controleer_rapport.py "$RUNNER_TEMP/upgradebewijs.md"
+            --rapport "$RUNNER_TEMP/upgradebewijs-$VV.md"
+          python3 tests/upgradehistorie/controleer_rapport.py --eis-pg "$RUNNER_TEMP/upgradebewijs-$VV.md"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: upgradebewijs
-          path: ${{ runner.temp }}/upgradebewijs.md
+          name: upgradebewijs-${{ matrix.vorige }}
+          path: ${{ runner.temp }}/upgradebewijs-${{ matrix.vorige }}.md
           if-no-files-found: error
 
   release-bewijs:
@@ -255,7 +263,8 @@ jobs:
           path: release
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: upgradebewijs
+          pattern: upgradebewijs-*
+          merge-multiple: true
           path: release
       - name: AIO op dezelfde digest publiceren
         env:
@@ -271,6 +280,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          # één bijlage zoals voorheen: de drie poortrapporten achter elkaar
+          cat release/upgradebewijs-1.2.2.md release/upgradebewijs-1.3.6.md \
+            release/upgradebewijs-1.3.8.md > release/upgradebewijs.md
           bestanden=(release/digests.json release/aio.spdx.json release/upgradebewijs.md)
           if gh release view "$GITHUB_REF_NAME" --json assets,isDraft > "$RUNNER_TEMP/bijlagen.json"; then
             for bestand in "${bestanden[@]}"; do

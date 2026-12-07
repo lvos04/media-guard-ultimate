@@ -9,7 +9,7 @@ ondertitels) en je bibliotheek veilig naar AV1 omzet met behoud van HDR10, HDR10
 Dolby Vision. Alles bedien je vanuit de web-UI; je hoeft Sonarr/Radarr zelf niet meer te
 openen.
 
-> **Hotfix 1.3.8.** Afscherming van de appdata per meegeleverde dienst, alleen-lezen na een omzetting door 1.4.0, duidelijkere AV1-wachtrij, een kloppende proefstuk-VMAF op de GPU en bij mp4-bronnen, en geen haperingen meer tijdens het nachtonderhoud. Laat eerst 1.3.7 stabiel draaien en werk daarna bij naar 1.3.8; het terugvalpunt is 1.3.7, en anders 1.3.6. Voor een bestaande installatie staan de keuze van de image, opslag en terugweg in [Een bestaande MediaGuard bijwerken](deploy/truenas/BIJWERKEN.md).
+> **MediaGuard 1.4.3.** PostgreSQL-rolrechten en SQL-portabiliteit zijn hersteld, de spoelcontrole is zichtbaar en elk klaargezet resultaat wordt vlak vóór de vervanging opnieuw gecontroleerd. Pauzeer in TrueNAS lopende encodes in de UI vóór stoppen of bijwerken: de alles-in-één stopt standaard binnen 10 s en geeft PostgreSQL na ongeveer 3,5 s een fast shutdown. Wie bij Compose/YAML `stop_grace_period` verlengt, zet `MG_STOP_TIMEOUT` op dezelfde waarde. Laat eerst 1.3.8 stabiel draaien; het terugvalpunt blijft 1.3.8. Keuze van image, opslag en terugweg: [Een bestaande MediaGuard bijwerken](deploy/truenas/BIJWERKEN.md).
 
 > **Eerdere release 1.2.2** — gebouwd en getest in containers (zie [Testresultaten](#8-testen)) én in zes
 > testrondes op een echte TrueNAS SCALE-installatie met Intel Arc A310, Emby en Sonarr/Radarr
@@ -125,7 +125,8 @@ Details, ACL-plan en GPU: [`docs/INSTALL_TRUENAS.md`](docs/INSTALL_TRUENAS.md).
 ### 3.2 Installeren als standaard Custom App
 
 Gebruik het [Custom App-formulier](deploy/truenas/CUSTOM_APP.md#formulier) voor de
-alles-in-één-image `ghcr.io/lvos04/mediaguard-core:1.3.8-aio@sha256:87f2e05bad1c7eb78a0eda6dad04ed6e90625cc612afa61f2a79a41257296e25`.
+alles-in-één-image `ghcr.io/lvos04/mediaguard-core:1.4.3-aio@sha256:f86e72392e7e4689aa306fe8c9df20c3647445de24397d31cd0874045db49c27`
+(gelijk aan `digests.json` van release `v1.4.3`).
 Vergelijk de opgehaalde digest met de releasebijlage `digests.json`. Voor een draaiende MediaGuard
 volg je [Een bestaande installatie bijwerken](deploy/truenas/BIJWERKEN.md).
 Het formulier en de bestaande NAS-installatie zijn **NIET GEVALIDEERD (echte NAS)**.

@@ -19,6 +19,9 @@ het auditlog (actor ``cli:noodtoegang``).
 
 Draai je dit als root, dan schakelt het eerst over naar de eigenaar van de database
 (standaard 568), zodat core de bestanden daarna gewoon kan blijven schrijven.
+
+Vanaf 1.4.0 (``MG_PG_DSN`` gezet, de verbinding van core als ``mg_core`` via de socket) werkt
+het op PostgreSQL; de datamap (secret.key, het bestandswerk-slot) blijft dezelfde.
 """
 
 from __future__ import annotations
@@ -56,11 +59,15 @@ def _drop_root(db: Path) -> None:  # pragma: no cover - vereist root
     os.setuid(st.st_uid)
 
 
+def _pg() -> bool:
+    return bool(os.environ.get("MG_PG_DSN"))
+
+
 def _open(db: Path):  # type: ignore[no-untyped-def]
     """Bestaande database openen; geen migraties (dat doet core zelf bij de start)."""
-    from mediaguard.db import Database
+    from mediaguard.db import Database, PgDatabase
 
-    return Database(db)
+    return PgDatabase(db) if _pg() else Database(db)
 
 
 def _user(database, username: str):  # type: ignore[no-untyped-def]
@@ -160,16 +167,21 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     db = find_db(args.db)
-    if db is None or not db.exists():
+    if db is None and _pg():
+        db = Path(os.environ.get("MG_DATA_DIR") or Path(CANDIDATES[0]).parent) / "mediaguard.db"
+    # Op PostgreSQL hoeft het SQLite-bestand niet te bestaan, de datamap wel (secret.key).
+    if db is None or not (db.parent.is_dir() if _pg() else db.exists()):
         print("Database niet gevonden. Geef het pad op met --db /config/core/mediaguard.db",
               file=sys.stderr)
         return 2
-    _drop_root(db)
+    _drop_root(db if db.exists() else db.parent)
     data_dir = db.parent
-    from mediaguard.db import Database
-
-    with Database(db).startup_lock():
-        return _run(args, db, data_dir)
+    locker = _open(db)
+    try:
+        with locker.startup_lock():
+            return _run(args, db, data_dir)
+    finally:
+        locker.close()
 
 
 def _run(args: argparse.Namespace, db: Path, data_dir: Path) -> int:

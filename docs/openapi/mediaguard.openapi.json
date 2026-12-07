@@ -3960,6 +3960,20 @@
         "title": "PathPreviewBody",
         "type": "object"
       },
+      "PgExportBody": {
+        "properties": {
+          "confirm": {
+            "description": "Typ 1.3.8 ter bevestiging",
+            "title": "Confirm",
+            "type": "string"
+          }
+        },
+        "required": [
+          "confirm"
+        ],
+        "title": "PgExportBody",
+        "type": "object"
+      },
       "PolicyBody": {
         "properties": {
           "notify_new_login": {
@@ -7038,7 +7052,7 @@
   "info": {
     "description": "Rollen: viewer < operator < admin. API-sleutels (header X-Api-Key) hebben rol viewer of operator, nooit admin.",
     "title": "MediaGuard Ultimate API",
-    "version": "1.3.8"
+    "version": "1.4.3"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -9221,7 +9235,7 @@
     },
     "/api/v1/backups": {
       "get": {
-        "description": "Gewone back-ups én de sets van vóór een update (nieuwste eerst). Alleen metadata; de\nhersteltest loopt apart op de achtergrond (``verification``: ok, mislukt of bezig).",
+        "description": "Gewone back-ups én de sets van vóór een update (nieuwste eerst). Alleen metadata; de\nhersteltest loopt apart op de achtergrond (``verification``: ok, mislukt of bezig). Op\nPostgreSQL start de lijst nooit een test: een dump krijgt zijn uitkomst van de job.",
         "operationId": "list_backups_api_v1_backups_get",
         "responses": {
           "200": {
@@ -9395,6 +9409,72 @@
         ]
       }
     },
+    "/api/v1/backups/terug-naar-1-3": {
+      "get": {
+        "description": "Terug naar 1.3.x (MG-140 §4.3): kan het (kern op PostgreSQL), staat er een verzoek en\nwat was de laatste uitkomst?",
+        "operationId": "pg_export_status_api_v1_backups_terug_naar_1_3_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Pg Export Status Api V1 Backups Terug Naar 1 3 Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Pg Export Status",
+        "tags": [
+          "maintenance"
+        ]
+      },
+      "post": {
+        "description": "Alleen het verzoek: de bewaker stopt daarna alle diensten behalve PostgreSQL,\nexporteert naar SQLite (1.3.8-schema) en start de diensten niet opnieuw.",
+        "operationId": "pg_export_request_api_v1_backups_terug_naar_1_3_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PgExportBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Pg Export Request Api V1 Backups Terug Naar 1 3 Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Pg Export Request",
+        "tags": [
+          "maintenance"
+        ]
+      }
+    },
     "/api/v1/backups/terugzetten": {
       "get": {
         "description": "Staat er een back-up van vóór een update klaar om terug te zetten?",
@@ -9484,7 +9564,7 @@
     },
     "/api/v1/backups/{name}/hersteltest": {
       "post": {
-        "description": "Nieuwe hersteltest op verzoek; de lijst toont tot dan 'bezig'.",
+        "description": "Nieuwe hersteltest op verzoek; de lijst toont tot dan 'bezig'. Op PostgreSQL alleen\neen job in de wachtrij (één knop, §5.2).",
         "operationId": "retest_backup_api_v1_backups__name__hersteltest_post",
         "parameters": [
           {

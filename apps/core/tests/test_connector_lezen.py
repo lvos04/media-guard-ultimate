@@ -192,7 +192,8 @@ def test_public_health_has_no_information(machine, path):
 
 def test_readiness_pending_migration_and_database_failure(machine, ctx, monkeypatch):
     assert "retry-after" not in machine.get("/readyz").headers
-    ctx.db.execute("DELETE FROM schema_migrations WHERE version='005_api_key_scopes'")
+    versie = "200_basis" if ctx.db.DIALECT == "postgres" else "005_api_key_scopes"
+    ctx.db.execute("DELETE FROM schema_migrations WHERE version=?", (versie,))
     r = machine.get("/readyz")
     assert r.status_code == 503 and r.json() == {"status": "unavailable"}
     assert r.headers["retry-after"] == "5"
@@ -304,7 +305,14 @@ def test_connector_openapi_documents_only_current_routes(app):
 
 def database_snapshot(ctx, *, allow_auth_timestamps=False):
     snapshot = {}
-    for table in ctx.db.fetch_all("SELECT name, sql FROM sqlite_schema WHERE type='table'"):
+    tables = ("SELECT name, sql FROM sqlite_schema WHERE type='table'"
+              if ctx.db.DIALECT == "sqlite" else  # MG-140 S3b: kolommen en typen per tabel
+              "SELECT c.relname AS name, string_agg(a.attname || ' ' || format_type("
+              "a.atttypid, a.atttypmod), ',' ORDER BY a.attnum) AS sql FROM pg_class c "
+              "JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_attribute a ON "
+              "a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped "
+              "WHERE n.nspname=current_schema() AND c.relkind='r' GROUP BY c.relname")
+    for table in ctx.db.fetch_all(tables):
         name = table["name"]
         quoted_name = '"' + name.replace('"', '""') + '"'
         ignored = AUTH_TIMESTAMP_COLUMNS.get(name) if allow_auth_timestamps else None
@@ -385,6 +393,7 @@ def geverifieerde_offsite(client, ctx, respx_mock, herstelbronnen):
     return target
 
 
+@pytest.mark.sqlite_motor("SQLite herstelbronnen; PG staat in test_backup_pg.py")
 def test_herstelrapport_geverifieerde_dekking_en_alleen_lezen(
     client, machine, ctx, respx_mock, herstelbronnen, geverifieerde_offsite
 ):
@@ -432,6 +441,7 @@ def test_herstelrapport_geverifieerde_dekking_en_alleen_lezen(
                      if path.is_file()}
 
 
+@pytest.mark.sqlite_motor("SQLite herstelbronnen; PG staat in test_backup_pg.py")
 @pytest.mark.parametrize(
     "variant", ["afwezig", "beschadigd", "deflate", "extern_pad", "toekomst"]
 )
@@ -473,6 +483,7 @@ def test_herstelrapport_fork_zonder_actuele_verificatie_is_degraded(
     assert sum(instance == iid for instance, _, _ in calls) == downloads
 
 
+@pytest.mark.sqlite_motor("SQLite herstelbronnen; PG staat in test_backup_pg.py")
 def test_herstelrapport_offsite_hoort_bij_huidige_doel(
     client, machine, ctx, geverifieerde_offsite
 ):
@@ -487,6 +498,7 @@ def test_herstelrapport_offsite_hoort_bij_huidige_doel(
     assert geverifieerde_offsite not in response.text
 
 
+@pytest.mark.sqlite_motor("SQLite herstelbronnen; PG staat in test_backup_pg.py")
 def test_herstelrapport_s3_doel_met_zelfde_bucket_blijft_onbevestigd(
     client, machine, ctx, monkeypatch, herstelbronnen
 ):
@@ -511,6 +523,7 @@ def test_herstelrapport_s3_doel_met_zelfde_bucket_blijft_onbevestigd(
     assert report["offsite"]["verified"] is False
 
 
+@pytest.mark.sqlite_motor("SQLite herstelbronnen; PG staat in test_backup_pg.py")
 def test_herstelrapport_bundel_met_oude_sleutel_is_degraded(
     client, machine, ctx, geverifieerde_offsite
 ):
@@ -524,6 +537,7 @@ def test_herstelrapport_bundel_met_oude_sleutel_is_degraded(
     assert report["offsite"]["verified"] is True
 
 
+@pytest.mark.sqlite_motor("SQLite herstelbronnen; PG staat in test_backup_pg.py")
 def test_herstelrapport_corrupt_lokaal_en_offsite_zonder_readback(
     client, machine, ctx, herstelbronnen
 ):
@@ -547,6 +561,7 @@ def test_herstelrapport_corrupt_lokaal_en_offsite_zonder_readback(
     assert report["offsite"]["age_seconds"] is None
 
 
+@pytest.mark.sqlite_motor("SQLite herstelbronnen en preupdate-set")
 def test_herstelrapport_kiest_geverifieerde_set_voor_update(
     client, machine, ctx, tmp_path, herstelbronnen
 ):
@@ -609,6 +624,7 @@ def populated_installation(settings):
         yield ctx, client, machine
 
 
+@pytest.mark.sqlite_motor("laadt SQLite releasefixture core-1.2.2.sql")
 @pytest.mark.parametrize("herkomst", ["release", "opvolger", "156", "156_arr_naam"])
 def test_arr_download_behoudt_id_bij_wisselende_clientwachtrij(populated_installation, herkomst):
     from test_arr_fakes import FakeArr, wire
@@ -666,6 +682,7 @@ def test_arr_download_behoudt_id_bij_wisselende_clientwachtrij(populated_install
         assert (item["id"], item["progress"]) == (content_hash(source), 37.0)
 
 
+@pytest.mark.sqlite_motor("laadt SQLite releasefixture core-1.2.2.sql")
 @pytest.mark.parametrize("foutplek", ["id_toewijzing", "audit"])
 def test_geweigerde_inrichting_behoudt_sleutel_en_voortgang(
     populated_installation, settings, monkeypatch, foutplek,
@@ -761,6 +778,7 @@ _TWEE = {"eerste": 37, "tweede": 14}
 _RESTANT = {"tweede": 14}
 
 
+@pytest.mark.sqlite_motor("laadt SQLite releasefixture core-1.2.2.sql")
 @pytest.mark.parametrize(("schema", "historische_naam", "metingen"), [
     # Inrichting, Arr-rijen, clientmeting op adres, verwachte connector-ID's.
     pytest.param(100, None, [("eerste", (), _EEN, {37: "A"})] * 2, id="basis"),
@@ -1006,12 +1024,13 @@ def test_onvolledige_downloadmeting_behoudt_de_uitgegeven_ids(client, ctx, monke
     visible, = read([{**transfer, "client": "Bron"}], datetime.now(UTC))["items"]
     assert visible["id"] == first["id"] and visible["progress"] == 37
     # Een andere database in dezelfde datamap heeft een eigen uitgiftegeschiedenis.
-    ctx.db.execute("UPDATE outbox_generation SET generation=randomblob(16)")
+    ctx.db.execute("UPDATE outbox_generation SET generation=?", (secrets.token_bytes(16),))
     other, = read([{**transfer, "client": "Bron"}], datetime.now(UTC))["items"]
     assert other["id"] == download_ids.content_hash(["torrent", "PROEFRIJ", "Bron"])
     assert other["id"] != first["id"]
 
 
+@pytest.mark.sqlite_motor("laadt SQLite releasefixture core-1.2.2.sql")
 @pytest.mark.parametrize(("method", "route"), [
     ("GET", "discover"), ("GET", "health"), ("POST", "propose"), ("POST", "apply"),
     ("POST", "rollback"), ("GET", "events"),
@@ -1070,6 +1089,7 @@ def test_action_payloads_never_dispatch_or_change_progress(populated_installatio
         assert_database_preserved(ctx, before, allow_auth_timestamps=True)
 
 
+@pytest.mark.sqlite_motor("laadt SQLite releasefixture core-1.2.2.sql")
 def test_public_routes_and_oversized_request_do_not_write(populated_installation):
     ctx, client, machine = populated_installation
     headers = key(client)
@@ -1214,6 +1234,7 @@ def measure_empty_wanted_sources(ctx):
     )
 
 
+@pytest.mark.sqlite_motor("laadt SQLite releasefixture core-1.2.2.sql")
 def test_items_wanted_pagination(populated_installation):
     ctx, client, machine = populated_installation
     headers = key(client)
@@ -1289,6 +1310,7 @@ def test_evidence_versions_and_audit_job_identity(client, machine, ctx, caplog):
     assert supplied not in response.text and supplied not in caplog.text
 
 
+@pytest.mark.sqlite_motor("laadt SQLite releasefixture core-1.2.2.sql")
 def test_items_five_sources_and_exact_fields(populated_installation, monkeypatch, caplog):
     from test_arr_fakes import FakeArr, wire
 
@@ -1583,6 +1605,7 @@ def rapport(machine, headers):
     return item
 
 
+@pytest.mark.sqlite_motor("SQLite herstelbronnen; PG staat in test_backup_pg.py")
 @pytest.mark.parametrize("variant", ["sleutelbestand", "bundelinhoud"])
 def test_onherstelbare_bundel(client, machine, ctx, herstelbronnen, tmp_path, variant):
     _, inrichting, archief, _, _ = herstelbronnen
@@ -1619,6 +1642,7 @@ def test_onherstelbare_bundel(client, machine, ctx, herstelbronnen, tmp_path, va
     assert dekking["status"] == item["status"] == "degraded" and not dekking["verified"]
 
 
+@pytest.mark.sqlite_motor("SQLite herstelbronnen; PG staat in test_backup_pg.py")
 def test_encoder_zonder_actieve_voortgang(
     client, machine, ctx, tmp_path, monkeypatch, herstelbronnen, geverifieerde_offsite
 ):
@@ -1660,6 +1684,7 @@ def test_encoder_zonder_actieve_voortgang(
     assert dekking["status"] == item["status"] == "degraded" and not dekking["verified"]
 
 
+@pytest.mark.sqlite_motor("SQLite herstelbronnen; PG staat in test_backup_pg.py")
 def test_fork_met_lege_config(client, machine, herstelbronnen, geverifieerde_offsite, tmp_path):
     _, _, _, forks, _ = herstelbronnen
     iid, fork = next(iter(forks.items()))
@@ -1694,6 +1719,7 @@ def test_fork_met_lege_config(client, machine, herstelbronnen, geverifieerde_off
     assert dekking["status"] == item["status"] == "degraded" and not dekking["verified"]
 
 
+@pytest.mark.sqlite_motor("SQLite herstelbronnen; PG staat in test_backup_pg.py")
 @pytest.mark.parametrize("variant", ["sleutelupload", "doelreset"])
 def test_offsite_bewijs_voor_huidig_doel(client, machine, ctx, herstelbronnen, variant):
     # De simulatiedienst geeft elke identiteit een eigen lege opslagruimte.
@@ -1759,6 +1785,7 @@ def test_rechten_en_foutcontract(client, machine, ctx, monkeypatch):
     assert int(antwoord.headers["Retry-After"]) >= 1 and "database is locked" not in antwoord.text
 
 
+@pytest.mark.sqlite_motor("SQLite herstelbronnen; PG staat in test_backup_pg.py")
 @pytest.mark.parametrize("versie", ["999_toekomst", "999_toekomst-v2"])
 def test_kernschema_en_herstelroute(
     client, machine, ctx, herstelbronnen, geverifieerde_offsite, versie
@@ -1787,6 +1814,7 @@ def test_kernschema_en_herstelroute(
     assert dekking["status"] == item["status"] == "degraded" and not dekking["verified"]
 
 
+@pytest.mark.sqlite_motor("SQLite herstelbronnen; PG staat in test_backup_pg.py")
 def test_onvolledige_terugzetmarkering(client, machine, ctx, tmp_path, geverifieerde_offsite):
     marker = ctx.settings.data_dir / preupdate.STAGE_MARKER
     marker.write_text("{}")
@@ -1801,6 +1829,7 @@ def test_onvolledige_terugzetmarkering(client, machine, ctx, tmp_path, geverifie
     assert staged is None and item["status"] == "degraded"
 
 
+@pytest.mark.sqlite_motor("SQLite preupdate-set; PG staat in test_terugzetten_pg.py")
 def test_terugzetrapport_controleert_klaargezet_bestand(client, machine, ctx, monkeypatch):
     headers = key(client)
     monkeypatch.setattr(backups, "CACHE_SECONDS", 0)
@@ -1818,6 +1847,7 @@ def test_terugzetrapport_controleert_klaargezet_bestand(client, machine, ctx, mo
     assert marker.read_bytes() == stored
 
 
+@pytest.mark.sqlite_motor("SQLite herstelbronnen; PG staat in test_backup_pg.py")
 def test_offsite_reset_naar_dezelfde_doelwaarde_vervalt_direct(
     client, machine, ctx, geverifieerde_offsite
 ):
@@ -1833,6 +1863,7 @@ def test_offsite_reset_naar_dezelfde_doelwaarde_vervalt_direct(
     assert rapport(machine, headers)["offsite"]["verified"] is True
 
 
+@pytest.mark.sqlite_motor("SQLite herstelbronnen; PG staat in test_backup_pg.py")
 def test_offsite_sleutel_verdwijnt_op_hetzelfde_doel(
     client, machine, ctx, respx_mock, geverifieerde_offsite, monkeypatch
 ):
@@ -1845,6 +1876,7 @@ def test_offsite_sleutel_verdwijnt_op_hetzelfde_doel(
     assert report["status"] == "degraded"
 
 
+@pytest.mark.sqlite_motor("SQLite herstelbronnen (encode/app.db)")
 def test_encoder_mist_tabel_van_geregistreerde_versie(client, machine, ctx, herstelbronnen):
     backup, *_ = herstelbronnen
     engine, = backup["extra_files"]
@@ -1860,6 +1892,7 @@ def test_encoder_mist_tabel_van_geregistreerde_versie(client, machine, ctx, hers
     assert not rapport(machine, key(client))["encoder"]["verified"]
 
 
+@pytest.mark.sqlite_motor("laadt SQLite releasefixture core-1.2.2.sql")
 def test_lezen_op_gevulde_release(populated_installation):
     ctx, admin, viewer = populated_installation
     headers = key(admin)
@@ -1895,6 +1928,7 @@ def _av1_taken(path):
         return db.execute("SELECT id,status,percent FROM job ORDER BY id").fetchall()
 
 
+@pytest.mark.sqlite_motor("SQLite herstelbronnen; PG staat in test_backup_pg.py")
 @pytest.mark.parametrize("gebrek", ["kernsleutel", "andere_sleutel", "primair", "taaktabel"])
 def test_herstelde_bundel_is_bruikbaar(client, machine, ctx, herstelbronnen, tmp_path,
                                       monkeypatch, gebrek):
@@ -1969,6 +2003,7 @@ def test_herstelde_bundel_is_bruikbaar(client, machine, ctx, herstelbronnen, tmp
             assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='job'").fetchone()
 
 
+@pytest.mark.sqlite_motor("SQLite herstelbronnen en preupdate-set")
 @pytest.mark.parametrize("fase", ["klaarzetten", "zonder-primair", "omwisselen", "andere-primair"])
 def test_klaargezette_primaire_database_behoudt_taken(client, machine, ctx, herstelbronnen,
                                                       tmp_path, monkeypatch, fase):
@@ -2038,6 +2073,7 @@ def test_klaargezette_primaire_database_behoudt_taken(client, machine, ctx, hers
     assert not (ctx.settings.backup_dir / preupdate.ASIDE_FOLDER).exists()
 
 
+@pytest.mark.sqlite_motor("SQLite preupdate-set; PG staat in test_terugzetten_pg.py")
 def test_kernset_zonder_ingestelde_primaire_kopie(client, machine, ctx, tmp_path, monkeypatch):
     monkeypatch.setenv("MG_AIO_SUPERVISOR", "1")
     primair = tmp_path / "encode" / "taken.db"
@@ -2052,6 +2088,7 @@ def test_kernset_zonder_ingestelde_primaire_kopie(client, machine, ctx, tmp_path
     assert item["core"]["sha256"] is None and item["status"] == "degraded"
 
 
+@pytest.mark.sqlite_motor("SQLite herstelbronnen en preupdate-set")
 def test_set_met_afwijkend_herstelpad(client, machine, ctx, herstelbronnen, tmp_path, monkeypatch):
     monkeypatch.setenv("MG_AIO_SUPERVISOR", "1")
     backup, *_ = herstelbronnen
@@ -2069,6 +2106,7 @@ def test_set_met_afwijkend_herstelpad(client, machine, ctx, herstelbronnen, tmp_
     assert item["core"]["status"] == item["encoder"]["status"] == item["status"] == "degraded"
 
 
+@pytest.mark.sqlite_motor("SQLite herstelbronnen en preupdate-set")
 def test_deels_gemaakte_set_met_andere_geldige_kopie(
     client, machine, ctx, herstelbronnen, tmp_path, monkeypatch,
 ):
@@ -2100,6 +2138,7 @@ def test_deels_gemaakte_set_met_andere_geldige_kopie(
     assert client.post(f"/api/v1/backups/{naam}/restore", json={"confirm": naam}).status_code == 200
 
 
+@pytest.mark.sqlite_motor("laadt SQLite releasefixture core-1.2.2.sql")
 def test_direct_herstel_voor_migratie_120(populated_installation, tmp_path):
     from mediaguard.apikeys import KEY_PREFIX, key_hash
 
@@ -2140,6 +2179,7 @@ def test_direct_herstel_voor_migratie_120(populated_installation, tmp_path):
     assert [tuple(r) for r in na] == overdrachten
 
 
+@pytest.mark.sqlite_motor("SQLite herstelbronnen; PG staat in test_backup_pg.py")
 @pytest.mark.parametrize("ontbreekt", ["complete", "proefherstel"])
 def test_oud_aanmaakbewijs_bewijst_geen_bundelinhoud(
     client, machine, ctx, herstelbronnen, tmp_path, monkeypatch, respx_mock, ontbreekt,

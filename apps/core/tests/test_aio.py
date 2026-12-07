@@ -122,7 +122,7 @@ def test_specs_cover_all_services_with_generated_keys(tmp_path, monkeypatch):
     assert any("/config" in w for w in warnings)
     specs = {s.name: s for s in aio.build_specs(env)}
     assert set(specs) == {"core", "recovery", "encode", "web", "sonarr-series", "sonarr-anime",
-                          "radarr-films", "radarr-animefilms", "hookguard"}
+                          "radarr-films", "radarr-animefilms", "hookguard", "postgres"}
     secrets = tmp_path / "config" / "secrets"
     sonarr = specs["sonarr-series"].env
     keys = secrets / "sonarr-series"
@@ -209,11 +209,12 @@ def test_ready_and_problem_page(tmp_path, monkeypatch):
 def test_start_order_fork_settings_and_health_urls(tmp_path):
     specs = aio.build_specs(_env(tmp_path))
     names = [s.name for s in specs]
-    # hookwacht, dan Sonarr/Radarr, dan encoder, core (wacht op de forks), recovery, web
-    assert names[0] == "hookguard"
-    assert set(names[1:5]) == {"sonarr-series", "sonarr-anime", "radarr-films",
+    # PostgreSQL, hookwacht, dan Sonarr/Radarr, dan encoder, core (wacht op de forks), recovery,
+    # web
+    assert names[:2] == ["postgres", "hookguard"]
+    assert set(names[2:6]) == {"sonarr-series", "sonarr-anime", "radarr-films",
                                "radarr-animefilms"}
-    assert names[5:] == ["encode", "core", "recovery", "web"]
+    assert names[6:] == ["encode", "core", "recovery", "web"]
     by = {s.name: s for s in specs}
     assert sorted(by["core"].wait_for) == [37878, 37879, 38989, 38990]
     assert by["core"].ready_wait == 90 and by["sonarr-anime"].ready_wait == 0
@@ -224,9 +225,11 @@ def test_start_order_fork_settings_and_health_urls(tmp_path):
     assert by["sonarr-series"].health == "http://127.0.0.1:38989/ping"
     assert by["web"].health.endswith("/login") and by["encode"].health.endswith("/livez")
     assert by["encode"].busy_aware and by["encode"].probe_timeout >= 15
-    # stopvolgorde: web → forks → encoder → recovery → core
+    # stopvolgorde: web → forks → encoder → recovery → core → PostgreSQL (fast shutdown)
     assert by["web"].stop_rank < by["sonarr-series"].stop_rank < by["encode"].stop_rank \
-        < by["recovery"].stop_rank < by["core"].stop_rank
+        < by["recovery"].stop_rank < by["core"].stop_rank < by["postgres"].stop_rank
+    assert by["postgres"].stop_signal == signal.SIGINT
+    assert {s.stop_signal for s in specs if s.name != "postgres"} == {signal.SIGTERM}
 
 
 def test_hung_service_is_restarted_and_state_written(tmp_path):
@@ -342,8 +345,8 @@ def test_bewaker_wordt_ongezond_bij_schemawijziging_tijdens_bedrijf(tmp_path):
     )), patch.object(sup, "_stop_writers") as stop:
         sup.write_state()
     assert sup.schema_recovery
-    assert {s.name for s in sup.specs} == {"core", "web", "hookguard"}
-    assert stop.call_count == 1 and len(stop.call_args.args[0]) == len(specs) - 3
+    assert {s.name for s in sup.specs} == {"postgres", "core", "web", "hookguard"}
+    assert stop.call_count == 1 and len(stop.call_args.args[0]) == len(specs) - 4
     assert state.read_text() == "voor de schemaverandering"
     assert health.read_text() == "fail schema_nieuwer\n"
 
@@ -458,11 +461,13 @@ def test_private_appdata_dirs_closed_for_other_users(tmp_path):
 
 
 def test_stop_budget_follows_documented_grace_period(tmp_path):
-    """Verbeterpunt 30: de README zegt 60 s stoptijd; de supervisor gebruikte vast 8 s."""
-    assert aio.stop_budget({}) == 55.0
+    """MG-143: standaard de Docker/TrueNAS-stoptijd van 10 s (een Custom App kan die niet
+    verlengen); met stop_grace_period + MG_STOP_TIMEOUT meer tijd (verbeterpunt 30)."""
+    assert aio.stop_budget({}) == 9.0
+    assert aio.stop_budget({"MG_STOP_TIMEOUT": "60"}) == 55.0
     assert aio.stop_budget({"MG_STOP_TIMEOUT": "120"}) == 115.0
     assert aio.stop_budget({"MG_STOP_TIMEOUT": "3"}) == 5.0  # nooit nul
-    assert aio.Supervisor([], None, None).stop_budget == 55.0
+    assert aio.Supervisor([], None, None).stop_budget == 9.0
     specs = {s.name: s for s in aio.build_specs(_env(tmp_path))}
     # zelfde map als CONFIG_ROOT van de encoder: daar zoekt hij het bestand
     assert specs["encode"].planned_stop_marker == str(
@@ -694,6 +699,8 @@ sys.exit(18)
         spec.argv = [sys.executable, "-I", "-c", script, str(marker), str(shared / marker.name),
                      str(private / spec.name), spec.name]
         spec.cwd = str(config)
+        spec.before_start = None  # PostgreSQL: geen initdb in deze proef, alleen de afscherming
+        (config / "core" / "postgres").mkdir(parents=True, exist_ok=True)
         supervisor.start(spec)
         assert spec.proc is not None
         codes[spec.name] = spec.proc.wait(timeout=10)
@@ -756,3 +763,69 @@ def test_forks_stoppen_bij_schemaherstel_netjes_en_pas_daarna_hard(tmp_path):
     assert netjes.read_text() == "dicht" and procs[0].returncode == 0
     assert procs[1].returncode == -signal.SIGKILL
     assert time.monotonic() - started < 5
+
+
+@pytest.mark.parametrize("herstel", [False, True])
+def test_vroege_supervisor_op_pg_schrijft_pas_na_de_schemabeslissing(
+        tmp_path, monkeypatch, herstel):
+    """MG-140 PG → PG: een te nieuw schema blijkt pas na de start van PostgreSQL. In
+    herstelmodus blijft /config/logs/supervisor.log onaangeroerd; anders volgen de regels."""
+    from mediaguard import schema
+
+    env = _env(tmp_path)
+    config = Path(env["MG_AIO_CONFIG"])
+    (config / "core").mkdir(parents=True)
+    (config / "logs").mkdir()
+    schema.pg_status_files(config / "core")[0].write_text("{}")
+    log = config / "logs" / "supervisor.log"
+
+    def tot_gezond(_env, _config, _stop, _show, early):  # type: ignore[no-untyped-def]
+        early.log("PostgreSQL gestart")
+        assert not log.exists()
+        return SimpleNamespace()
+
+    def na(env_, *_a, **_k):  # type: ignore[no-untyped-def]
+        if herstel:
+            env_[schema.AIO_RECOVERY_ENV] = "1"
+        return 0
+    monkeypatch.setattr(aio, "postgres_tot_gezond", tot_gezond)
+    monkeypatch.setattr(aio, "pg_fase", lambda *_a: None)
+    monkeypatch.setattr(aio, "_run_after_postgres", na)
+    monkeypatch.setattr(aio, "ready", lambda _env: True)
+    monkeypatch.setattr(aio.subprocess, "run", Mock(return_value=SimpleNamespace(returncode=0)))
+    assert aio._run_services(env, config, aio.threading.Event(), tmp_path / "web.json", None,
+                             []) == 0
+    assert log.exists() is not herstel
+    if not herstel:
+        assert "PostgreSQL gestart" in log.read_text()
+
+
+@pytest.mark.parametrize("herstel", ["1", "pg"])
+def test_te_nieuw_sqlite_schema_start_geen_postgresql_en_biedt_geen_weggooien(
+        tmp_path, monkeypatch, herstel):
+    """S7d: herstelmodus "1" (te nieuw SQLite-schema vóór de omzetting): geen PostgreSQL-start,
+    dus geen 'wachtwoordbestand … ontbreekt' en geen keuze 'cluster-weggooien' op de
+    probleempagina; de diensten starten met de schemamelding. "pg" start PostgreSQL wel."""
+    from mediaguard import schema
+
+    env = _env(tmp_path, **{schema.AIO_RECOVERY_ENV: herstel})
+    config = Path(env["MG_AIO_CONFIG"])
+    getoond: list[str] = []
+    tot_gezond = Mock(side_effect=lambda *_a: _a[3]("PostgreSQL: wachtwoordbestand ontbreekt; "
+                                                    "kies 'cluster-weggooien'"))
+    na = Mock(return_value=0)
+    monkeypatch.setattr(aio, "postgres_tot_gezond", tot_gezond)
+    monkeypatch.setattr(aio, "_run_after_postgres", na)
+    monkeypatch.setattr(aio, "problem_page", lambda regels: getoond.extend(regels) or b"")
+    monkeypatch.setattr(aio, "_ProblemServer", lambda _port: SimpleNamespace(close=Mock()))
+    monkeypatch.setattr(aio.subprocess, "run", Mock(return_value=SimpleNamespace(returncode=0)))
+
+    code = aio._run_services(env, config, aio.threading.Event(), tmp_path / "web.json", None,
+                             [schema.MESSAGE])
+    assert code == 0
+    if herstel == "1":
+        tot_gezond.assert_not_called()
+        assert na.call_args.args[-1] is None  # geen PostgreSQL-dienst
+        assert not any("cluster-weggooien" in r or "wachtwoordbestand" in r for r in getoond)
+    else:
+        tot_gezond.assert_called_once()

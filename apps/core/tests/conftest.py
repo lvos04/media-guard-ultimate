@@ -4,16 +4,186 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import os
 import secrets
+import shutil
+import subprocess
+import tempfile
+import uuid
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
+from mediaguard import db as dbmod
 from mediaguard import storage_forecast
 from mediaguard.app import create_app
 from mediaguard.config import load_settings
+
+# -- PostgreSQL-harnas (MG-140 S9, ontwerp §7) ----------------------------------------------
+_PG_BIN_KANDIDATEN = ("/usr/lib/postgresql/18/bin",)
+_STANDAARD_PG_MIGRATIES = dbmod.PG_MIGRATIONS_DIR
+
+
+def _pg_bin() -> Path | None:
+    for candidate in (os.environ.get("MG_PG_BIN"), *_PG_BIN_KANDIDATEN):
+        if candidate and (Path(candidate) / "initdb").is_file():
+            return Path(candidate)
+    return None
+
+
+def _geen_pg(reden: str) -> None:
+    if os.environ.get("MG_PG_VERPLICHT") == "1":
+        pytest.fail(f"PostgreSQL verplicht (MG_PG_VERPLICHT=1): {reden}")
+    pytest.skip(f"geen PostgreSQL 18 voor de facadetests: {reden}")
+
+
+@pytest.fixture(scope="session")
+def pg_server() -> Iterator[str]:
+    """Wegwerpcluster (PostgreSQL 18) met alleen een Unix-socket; geeft de beheer-DSN.
+
+    ``MG_TEST_PG_DSN`` gebruikt een bestaande wegwerpserver (bijvoorbeeld een eigen container).
+    Anders initdb + pg_ctl uit ``MG_PG_BIN`` of /usr/lib/postgresql/18/bin."""
+    if dsn := os.environ.get("MG_TEST_PG_DSN"):
+        yield dsn
+        return
+    bindir = _pg_bin()
+    if bindir is None:
+        _geen_pg("initdb niet gevonden (zet MG_PG_BIN of MG_TEST_PG_DSN)")
+    versie = subprocess.run([bindir / "postgres", "--version"], capture_output=True, text=True,
+                            check=True).stdout
+    if " 18." not in versie:
+        _geen_pg(f"verkeerde versie: {versie.strip()}")
+    root = Path(tempfile.mkdtemp(prefix="mgpg-"))  # kort pad: Unix-socket max ±100 tekens
+    data, sock = root / "data", root / "sock"
+    sock.mkdir(mode=0o700)
+    subprocess.run([bindir / "initdb", "-D", data, "-U", "mg_test", "-A", "trust", "-E", "UTF8",
+                    "--locale=C.UTF-8", "--no-sync"], check=True, capture_output=True)
+    options = (f"-k {sock} -c listen_addresses='' -F -c max_connections=200 "
+               "-c shared_buffers=32MB")
+    subprocess.run([bindir / "pg_ctl", "-D", data, "-w", "-l", root / "log", "-o", options,
+                    "start"], check=True, capture_output=True)
+    try:
+        yield f"host={sock} user=mg_test dbname=postgres"
+    finally:
+        subprocess.run([bindir / "pg_ctl", "-D", data, "-m", "immediate", "stop"],
+                       capture_output=True)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+@pytest.fixture
+def pg_dsn(pg_server: str) -> Iterator[str]:
+    """Een eigen, lege database per test."""
+    import psycopg
+    from psycopg.conninfo import conninfo_to_dict, make_conninfo
+
+    name = f"t_{uuid.uuid4().hex[:12]}"
+    with psycopg.connect(pg_server, autocommit=True) as admin:
+        admin.execute(f'CREATE DATABASE "{name}" TEMPLATE template0 ENCODING \'UTF8\' '
+                      "LOCALE_PROVIDER builtin BUILTIN_LOCALE 'C.UTF-8'")  # ontwerp §2.3
+    try:
+        yield make_conninfo(**{**conninfo_to_dict(pg_server), "dbname": name})
+    finally:
+        with psycopg.connect(pg_server, autocommit=True) as admin:
+            admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+
+
+def _pg_mogelijk() -> bool:
+    if os.environ.get("MG_TEST_PG_DSN"):
+        return True
+    bindir = _pg_bin()
+    return bindir is not None and " 18." in subprocess.run(
+        [bindir / "postgres", "--version"], capture_output=True, text=True).stdout
+
+
+def _maak_core_db(server: str, name: str, template: str = "template0") -> None:
+    import psycopg
+
+    with psycopg.connect(server, autocommit=True) as admin:
+        admin.execute(f'CREATE DATABASE "{name}" TEMPLATE "{template}" ENCODING \'UTF8\' '
+                      "LOCALE_PROVIDER builtin BUILTIN_LOCALE 'C.UTF-8'")  # ontwerp §2.3
+
+
+@pytest.fixture(scope="session")
+def pg_sjabloon(pg_server: str, tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
+    """Eén kern-database met het basisschema als sjabloon voor testapps."""
+    import psycopg
+    from psycopg.conninfo import conninfo_to_dict, make_conninfo
+
+    name = f"core_sjabloon_{uuid.uuid4().hex[:8]}"
+    _maak_core_db(pg_server, name)
+    dsn = make_conninfo(**{**conninfo_to_dict(pg_server), "dbname": name})
+    database = dbmod.PgDatabase(tmp_path_factory.mktemp("sjabloon") / "mediaguard.db", dsn=dsn)
+    try:
+        database.initialize()
+    finally:
+        database.close()
+    try:
+        yield name
+    finally:
+        with psycopg.connect(pg_server, autocommit=True) as admin:
+            admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+
+
+@pytest.fixture(autouse=True)
+def domein_op_postgres(request: pytest.FixtureRequest,
+                       monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """MG-140 S9: elke test draait op PostgreSQL (``PgDatabase``), behalve expliciete
+    ``sqlite_motor``-proeven. Zonder PostgreSQL 18 draaien tests op SQLite, tenzij
+    MG_PG_VERPLICHT=1 staat (CI 3.14). Per databasepad een eigen PG-database."""
+    if (marker := request.node.get_closest_marker("sqlite_motor")) is not None:
+        assert marker.args and marker.args[0], "sqlite_motor vraagt een reden"
+        yield
+        return
+    if not _pg_mogelijk():
+        if os.environ.get("MG_PG_VERPLICHT") == "1":
+            pytest.fail("PostgreSQL verplicht (MG_PG_VERPLICHT=1)")
+        yield
+        return
+    import psycopg
+    from psycopg.conninfo import conninfo_to_dict, make_conninfo
+
+    from mediaguard import app as appmod
+    from mediaguard import event_keys, schema
+
+    server: str | None = None
+    namen: dict[Path, str] = {}
+
+    def maak(path: Path, **kwargs):  # type: ignore[no-untyped-def]
+        nonlocal server
+        path = Path(path).resolve()
+        aangepast = (bool(os.environ.get(schema.AIO_RECOVERY_ENV))
+                     or dbmod.PG_MIGRATIONS_DIR != _STANDAARD_PG_MIGRATIES)
+        if path not in namen:
+            server = request.getfixturevalue("pg_server")
+            template = "template0" if aangepast else request.getfixturevalue("pg_sjabloon")
+            namen[path] = f"t_{uuid.uuid4().hex[:12]}"
+            _maak_core_db(server, namen[path], template)
+        assert server is not None
+        dsn = make_conninfo(**{**conninfo_to_dict(server), "dbname": namen[path]})
+        if aangepast:
+            return dbmod.PgDatabase(path, dsn=dsn, **kwargs)
+
+        class _SjabloonPgDatabase(dbmod.PgDatabase):
+            def initialize(self, *, pre_update_set: Path | None = None,
+                           encoder_migrations: Path | None = None) -> None:
+                folder = self.path.parent
+                folder.mkdir(parents=True, exist_ok=True)
+                event_keys.ensure_key(event_keys.key_path(folder), dbmod._owner_of(folder))
+                super().initialize(pre_update_set=pre_update_set,
+                                   encoder_migrations=encoder_migrations)
+
+        return _SjabloonPgDatabase(path, dsn=dsn, **kwargs)
+
+    monkeypatch.setattr(appmod, "Database", maak)
+    try:
+        yield
+    finally:
+        if namen and server is not None:
+            with psycopg.connect(server, autocommit=True) as admin:
+                for naam in namen.values():
+                    admin.execute(f'DROP DATABASE IF EXISTS "{naam}" WITH (FORCE)')
 
 
 @pytest.fixture(scope="module", autouse=True)

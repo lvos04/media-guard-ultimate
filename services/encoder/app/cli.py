@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from app.config import settings
-from app.db import SCHEMA_EXIT, Database, SchemaTooNew
+from app.db import SCHEMA_EXIT, SchemaTooNew, open_database
 from app.media import commandos
 from app.media.beslissen import STANDAARD, Besluit, beslis
 from app.media.probe import probe
@@ -77,7 +77,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _catalog_command(args: argparse.Namespace) -> object:
-    database = Database(settings)
+    database = open_database(settings)
     database.initialize()
     database.require_writable()
     if args.opdracht == "scan":
@@ -129,7 +129,7 @@ def _catalog_command(args: argparse.Namespace) -> object:
 
 
 def _execution_command(args: argparse.Namespace) -> object:
-    database = Database(settings)
+    database = open_database(settings)
     database.initialize()
     database.require_writable()
     job_id = (
@@ -145,7 +145,7 @@ def _execution_command(args: argparse.Namespace) -> object:
 
 
 def _planner_command(args: argparse.Namespace) -> object:
-    database = Database(settings)
+    database = open_database(settings)
     database.initialize()
     database.require_writable()
     if args.opdracht == "wachtrij":

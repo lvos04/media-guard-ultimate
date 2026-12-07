@@ -15,6 +15,7 @@ from starlette.exceptions import HTTPException
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from mediaguard.auth import SCOPE_DENIED_DETAIL
+from mediaguard.db import Busy, Error
 
 MAX_BYTES = 1048576
 
@@ -68,6 +69,8 @@ def cursor_expired() -> JSONResponse:
 
 
 def temporary_database_error(exc: Exception) -> bool:
+    if isinstance(exc, Busy):  # PostgreSQL: slot- of wachttijd verstreken, server weg
+        return True
     if not isinstance(exc, sqlite3.OperationalError):
         return False
     code = getattr(exc, "sqlite_errorcode", None)
@@ -90,7 +93,8 @@ def database_failure(path: str, exc: Exception) -> JSONResponse | None:
 
 def install(app: FastAPI) -> None:
     @app.exception_handler(sqlite3.OperationalError)
-    async def sqlite_error(request: Request, exc: sqlite3.OperationalError):
+    @app.exception_handler(Error)
+    async def sqlite_error(request: Request, exc: Exception):
         # Ook de sessie- en API-sleutelcontrole lopen vóór de SSE-response opent.
         if response := database_failure(request.url.path, exc):
             return response

@@ -17,10 +17,24 @@ def source_id(position: int, generation: bytes, birth: bytes | None) -> str:
     return str(int.from_bytes(identity, "big"))
 
 
+def _running_loop() -> asyncio.AbstractEventLoop | None:
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+
+
+def _put(queue: asyncio.Queue[dict[str, Any]], event: dict[str, Any]) -> None:
+    with contextlib.suppress(asyncio.QueueFull):
+        queue.put_nowait(event)
+
+
 class EventBus:
     def __init__(self, db: Database) -> None:
         self.db = db
-        self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
+        # per abonnee de loop waarop hij leest (None: abonnee zonder loop, zoals in tests)
+        self._subscribers: dict[asyncio.Queue[dict[str, Any]],
+                                asyncio.AbstractEventLoop | None] = {}
 
     def publish(self, topic: str, payload: dict[str, Any], *, instance_id: str | None = None,
                 persist: bool = True) -> None:
@@ -30,14 +44,18 @@ class EventBus:
                 "INSERT INTO outbox_events(ts,topic,instance_id,payload) VALUES (?,?,?,?)",
                 (event["ts"], topic, instance_id, dumps(payload)),
             )
-        for queue in list(self._subscribers):
-            with contextlib.suppress(asyncio.QueueFull):
-                queue.put_nowait(event)
+        here = _running_loop()
+        for queue, loop in list(self._subscribers.items()):
+            if loop is None or loop is here:
+                _put(queue, event)
+            else:  # vanuit een rondedraad (MG-140 §2.9): asyncio.Queue is niet draadveilig
+                with contextlib.suppress(RuntimeError):  # loop van de abonnee is al dicht
+                    loop.call_soon_threadsafe(_put, queue, event)
 
     def subscribe(self) -> asyncio.Queue[dict[str, Any]]:
         queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=500)
-        self._subscribers.add(queue)
+        self._subscribers[queue] = _running_loop()
         return queue
 
     def unsubscribe(self, queue: asyncio.Queue[dict[str, Any]]) -> None:
-        self._subscribers.discard(queue)
+        self._subscribers.pop(queue, None)

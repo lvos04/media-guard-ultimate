@@ -50,9 +50,15 @@ def test_geheim_wordt_versleuteld_en_nooit_platte_tekst(tmp_path: Path) -> None:
 
     row = database.fetch_one("SELECT ciphertext FROM geheim")
     assert row is not None and "heel-geheim" not in str(row["ciphertext"])
-    assert "heel-geheim" not in configured.database_path.read_bytes().decode(
-        "utf-8", errors="ignore"
-    )
+    if database.dialect == "postgresql":  # geen bestand: de hele schemadump als tekst
+        dump = database.fetch_one(
+            "SELECT string_agg(t::text, ' ') AS alles FROM "
+            "(SELECT row_to_json(g)::text AS t FROM geheim g) x")
+        assert "heel-geheim" not in str(dump["alles"])
+    else:
+        assert "heel-geheim" not in configured.database_path.read_bytes().decode(
+            "utf-8", errors="ignore"
+        )
     assert store.get("jellyfin_api_sleutel") == "heel-geheim"
 
 

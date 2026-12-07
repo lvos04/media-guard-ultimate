@@ -53,6 +53,8 @@ REFUSALS_NL: tuple[tuple[str, str], ...] = (
     ("unknown movie", "Download hoort bij geen bekende film"),
     ("no files found are eligible", "Geen importeerbaar bestand in de download"),
     ("geen verbetering", "Geen verbetering in custom formats"),
+    # MediaGuard pre-import (hooks.released_before_airing): weg + blocklist, Sonarr zoekt opnieuw
+    ("oudere nummering", "Andere aflevering met hetzelfde nummer (oudere nummering)"),
 )
 
 

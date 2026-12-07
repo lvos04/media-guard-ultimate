@@ -26,6 +26,9 @@ from mediaguard.db import utcnow
 from mediaguard.maintenance import api as maint
 from mediaguard.mediaserver import service as S
 
+pytestmark = pytest.mark.sqlite_motor(
+    "SQLite .db-hersteltestworker en BEGIN IMMEDIATE; PG in test_backup_pg/test_looplag_pg")
+
 _IOPRIO_GET = {"x86_64": 252, "aarch64": 31}
 
 

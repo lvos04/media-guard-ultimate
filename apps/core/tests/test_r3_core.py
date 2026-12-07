@@ -162,7 +162,10 @@ def test_av1_history_marks_rollback_and_current_mediainfo():
 def test_twin_item_count_is_case_sensitive(ctx):
     from mediaguard.storage_typos import _items_under
 
-    ctx.db.execute("PRAGMA foreign_keys=OFF")
+    ctx.db.execute(
+        "INSERT INTO instances(id,app,media_type,name,url,created_at,updated_at) "
+        "VALUES ('sonarr-series','sonarr','tv','Sonarr','http://sonarr:8989',"
+        "'2026-11-05','2026-11-05') ON CONFLICT(id) DO NOTHING")
     ctx.db.execute_insert(
         "INSERT INTO lib_items(instance_id,kind,provider_id,title,path,root_folder_path,synced_at) "
         "VALUES ('sonarr-series','series',1,'X','/data/Media/TV/X','/data/Media/TV','2026-11-05')")

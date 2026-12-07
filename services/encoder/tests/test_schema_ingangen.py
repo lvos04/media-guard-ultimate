@@ -9,6 +9,9 @@ import pytest
 from app.config import settings
 from app.db import Database
 
+# SQLite-schemacontrole tussen app.db en mediaguard.db; PG: test_db_pg.py
+pytestmark = pytest.mark.alleen_sqlite
+
 
 @pytest.mark.parametrize("onbekend", ["core", "encode"])
 @pytest.mark.parametrize("ingang", [

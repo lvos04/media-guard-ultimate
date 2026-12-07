@@ -76,6 +76,10 @@ def restrict(config: Path, work: Path, data: Path, service: str = "") -> None:
                 paths.extend(root.iterdir())
             else:
                 paths.append(root)
+        if service == "postgres":
+            # PostgreSQL heeft niets te zoeken in media of werkmap (ontwerp MG-140 §2.2).
+            shut = {work.resolve(), data.resolve()}
+            paths = [p for p in paths if p.resolve() not in shut]
         readable = []
         if service in {"encode", "hookguard"}:
             # Alleen de actieve SQLite-bestanden voor de schemavoorcontrole. De bewaker
@@ -83,6 +87,9 @@ def restrict(config: Path, work: Path, data: Path, service: str = "") -> None:
             readable = [core / ("mediaguard.db" + tail) for tail in ("", "-wal", "-shm")]
         if service == "hookguard":
             readable.append(core / "hookguard")
+        if service in {"encode", "hookguard"}:
+            # Alleen het eigen PostgreSQL-wachtwoord (passfile), alleen lezend (§2.4).
+            readable.append(config / "secrets" / service)
         if service == "encode":
             # Alleen de encoder gebruikt de interne token (MG_INTERNAL_TOKEN_FILE), alleen lezend.
             # Regel op de map: een vervangen token (nieuwe inode) blijft leesbaar.
@@ -115,10 +122,22 @@ def restrict(config: Path, work: Path, data: Path, service: str = "") -> None:
                 continue
             try:
                 mode = os.fstat(fd).st_mode
-                expected = stat.S_ISDIR if path.name in {"hookguard", "internal"} else stat.S_ISREG
+                expected = (stat.S_ISDIR if path.name in {"hookguard", "internal", "encode"}
+                            else stat.S_ISREG)
                 if not expected(mode):
                     raise OSError("ongeldig bestand voor de alleen-lezen kerncontrole")
                 rule = PathRule(1 << 2, fd)  # LANDLOCK_ACCESS_FS_READ_FILE
+                _checked(libc.syscall(ADD_RULE, rules, PATH_BENEATH, ctypes.byref(rule), 0))
+            finally:
+                os.close(fd)
+        if service == "postgres":
+            # Uitzondering op de privémap, alleen voor deze dienst: de eigen datamap.
+            own = core / "postgres"
+            if own.resolve() != own:
+                raise OSError("ongeldig pad voor de PostgreSQL-datamap")
+            fd = os.open(own, os.O_PATH | os.O_NOFOLLOW | os.O_DIRECTORY)
+            try:
+                rule = PathRule(DIRECTORY_ACCESS, fd)
                 _checked(libc.syscall(ADD_RULE, rules, PATH_BENEATH, ctypes.byref(rule), 0))
             finally:
                 os.close(fd)

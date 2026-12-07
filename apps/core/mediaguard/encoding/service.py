@@ -695,7 +695,10 @@ async def cancel(ctx: AppContext, job_id: int, actor: str) -> dict[str, Any]:
         try:
             enc = await get_encoder_client(ctx).cancel_job(job["encoder_job_id"])
         except EncoderError as exc:
-            if exc.status != 404:
+            # 409 bij een engine-job die al geweigerd/geannuleerd/mislukt is (B-N1): niets
+            # loopt meer door, dus lokaal afronden mag
+            if exc.status != 404 and not (exc.status == 409 and await _encoder_already(
+                    get_encoder_client(ctx), job["encoder_job_id"], ENGINE_AFGEROND)):
                 # niet lokaal als geannuleerd markeren: anders loopt de encode ongezien door
                 raise GateError("ENCODER_UNAVAILABLE",
                                 f"Annuleren bij de encoder mislukt: {exc}") from exc
@@ -885,7 +888,13 @@ async def sync_job(ctx: AppContext, job_id: int) -> dict[str, Any]:
               target_type="encoding_job", target_id=job_id, instance_id=job["instance_id"],
               new_value=[c for c in verification["checks"] if not c["passed"]])
     elif auto:
-        return await handoff(ctx, job_id, actor="svc:full-auto", expected_revision=revision + 1)
+        try:
+            return await handoff(ctx, job_id, actor="svc:full-auto",
+                                 expected_revision=revision + 1)
+        except GateError as exc:
+            # Spoel-/seekcontrole nog niet rond: de job blijft klaar voor een latere ronde.
+            if exc.code not in ("SEEK_CHECK_FAILED", "SEEK_CHECK_PENDING"):
+                raise
     return get_job(ctx, job_id) or {}
 
 
@@ -938,6 +947,15 @@ async def handoff(ctx: AppContext, job_id: int, *, actor: str,
         if expected_revision is not None:
             return get_job(ctx, job_id) or {}
         raise GateError("STATE", "Activatie loopt al voor deze job")
+    try:
+        await _spoelpoort(ctx, job, prev, actor)
+    except BaseException:
+        # I-N1: ook bij CancelledError (containerstop) nooit op 'handing_off' blijven staan;
+        # heeft _spoelpoort de status al gezet, dan verandert dit niets
+        ctx.db.execute("UPDATE encoding_jobs SET status=?, updated_at=? WHERE id=? AND "
+                       "status='handing_off' AND transaction_id IS NULL",
+                       (_wachtstand(prev), utcnow(), job_id))
+        raise
     snap = job["source_snapshot"] or {}
     staged = job["staged_output"] or {}
     meta = job["decision"] or {}
@@ -958,6 +976,79 @@ async def handoff(ctx: AppContext, job_id: int, *, actor: str,
           target_id=job_id, instance_id=job["instance_id"],
           new_value={"transaction_id": txn_id})
     return get_job(ctx, job_id) or {}
+
+
+async def _spoelpoort(ctx: AppContext, job: dict[str, Any], prev: str, actor: str) -> None:
+    """Vangnet vóór de vervanging: de encoder controleert het klaargezette bestand opnieuw op
+    spoelbaarheid. Alleen 'goedgekeurd' laat de transactie toe; het origineel wordt anders
+    niet aangeraakt. Afgekeurd: de encoder weigerde de job al (staging weg) en core volgt.
+    Niet vastgesteld of encoder onbereikbaar: fail-closed uitstellen, staging blijft staan."""
+    try:
+        uitslag = await get_encoder_client(ctx).verify_staged(job["encoder_job_id"])
+        uitkomst = str(uitslag.get("uitkomst") or "")
+        toelichting = str(uitslag.get("toelichting") or "")
+    except EncoderError as exc:
+        if exc.status in (404, 409) and await _volg_engine(ctx, job, "handing_off", actor):
+            raise GateError("SEEK_CHECK_FAILED", "De encoder heeft dit resultaat al "
+                            "afgesloten; het origineel blijft staan") from exc
+        uitkomst, toelichting = "niet_vastgesteld", str(exc)
+    if uitkomst == "goedgekeurd":
+        return
+    if uitkomst == "afgekeurd":
+        _update(ctx, job["id"], status="rejected",
+                error=f"Spoelcontrole bij vrijgeven afgekeurd, bron behouden. {toelichting}"[:2000])
+        audit(ctx.db, actor=actor, action="encoding.spoelcontrole_afgekeurd",
+              target_type="encoding_job", target_id=job["id"], instance_id=job["instance_id"],
+              new_value={"toelichting": toelichting[:500]})
+        raise GateError("SEEK_CHECK_FAILED", "Spoelcontrole afgekeurd: het resultaat is niet "
+                        "goed doorspoelbaar; het origineel blijft staan")
+    retry = datetime.now(UTC) + timedelta(minutes=AUTO_RETRY_MINUTES)
+    _update(ctx, job["id"], status=_wachtstand(prev),
+            error=f"Activatie uitgesteld: spoelcontrole niet vastgesteld ({toelichting[:300]})"
+                  f" — {_retry_nl(retry)}")
+    raise GateError("SEEK_CHECK_PENDING", "Spoelcontrole kon niet worden vastgesteld; "
+                    "vrijgeven wacht tot de controle lukt")
+
+
+def _wachtstand(prev: str) -> str:
+    return "awaiting_activation" if prev == "awaiting_commit" else prev
+
+
+ENGINE_AFGEROND = {"rejected", "cancelled", "failed", "skipped"}
+
+
+async def _volg_engine(ctx: AppContext, job: dict[str, Any], expect: str, actor: str) -> bool:
+    """B-N1: de engine sloot een wachtende job zelf af (bijv. afgekeurd bij de
+    opstart-hercontrole, staging weg). Core volgt meteen, zodat er geen 409-lus ontstaat en
+    de bron vrijkomt voor een nieuwe encode. Alleen als de job nog op ``expect`` staat.
+    Geeft True als core de status heeft aangepast."""
+    try:
+        enc = await get_encoder_client(ctx).get_job(job["encoder_job_id"])
+        est = str(enc.get("status") or "")
+        reden = str(enc.get("error") or enc.get("skip_reason") or est)
+    except EncoderError as exc:
+        if exc.status != 404:
+            return False  # engine onbereikbaar: niets concluderen
+        est, reden = "rejected", "De encoder kent deze job niet meer"
+    if est == "committed":
+        # zonder transactie in core is de bibliotheek niet door MediaGuard vervangen;
+        # nooit als vervangen tellen, maar laten beoordelen
+        status, reden = "conflict_review", ("De encoder meldt deze job als vervangen, maar "
+                                            "MediaGuard heeft geen vervanging uitgevoerd")
+    elif est in ENGINE_AFGEROND:
+        status = "rejected"
+        reden = f"Afgesloten door de encoder, bron behouden. {reden}"[:2000]
+    else:
+        return False
+    ctx.db.execute("UPDATE encoding_jobs SET status=?, error=?, encoder_status=?, updated_at=? "
+                   "WHERE id=? AND status=? AND transaction_id IS NULL",
+                   (status, reden, est, utcnow(), job["id"], expect))
+    if (get_job(ctx, int(job["id"])) or {}).get("status") != status:
+        return False  # intussen door een ander pad gewijzigd
+    audit(ctx.db, actor=actor, action="encoding.engine_afgesloten", target_type="encoding_job",
+          target_id=job["id"], instance_id=job["instance_id"],
+          new_value={"encoder_status": est, "reden": reden[:500]})
+    return True
 
 
 # Tijdelijke weigeringen: de geverifieerde encode blijft in staging staan en kan later
@@ -1084,6 +1175,8 @@ async def activate_waiting(ctx: AppContext) -> int:
             await handoff(ctx, int(r["id"]), actor="svc:full-auto")
             done += 1
         except GateError as exc:
+            if exc.code in ("SEEK_CHECK_FAILED", "SEEK_CHECK_PENDING"):
+                continue  # _spoelpoort zette status en reden al
             # opnieuw proberen na het interval; reden zichtbaar in de UI
             retry = datetime.now(UTC) + timedelta(minutes=AUTO_RETRY_MINUTES)
             _update(ctx, int(r["id"]),
@@ -1100,6 +1193,28 @@ async def sync_active(ctx: AppContext) -> int:
             await sync_job(ctx, int(r["id"]))
         except Exception:  # noqa: BLE001 - één job mag de rest niet blokkeren
             LOGGER.exception("sync encodeerjob %s", r["id"])
+    for r in ctx.db.fetch_all("SELECT id FROM encoding_jobs WHERE status='awaiting_activation' "
+                              "AND encoder_job_id IS NOT NULL ORDER BY id"):
+        job = get_job(ctx, int(r["id"]))
+        try:
+            if job is not None:
+                await _volg_engine(ctx, job, "awaiting_activation", "svc:core")
+        except Exception:  # noqa: BLE001 - één job mag de rest niet blokkeren
+            LOGGER.exception("wachtende encodeerjob %s volgen", r["id"])
+    return len(rows)
+
+
+def herstel_onderbroken_overdrachten(ctx: AppContext) -> int:
+    """I-N1: bij de start van core loopt nog geen overdracht. Een job op 'handing_off'
+    zonder transactie is dus achtergebleven na een harde stop (SIGKILL, stroom weg) tijdens
+    de spoelcontrole: terug naar 'awaiting_activation'. Er is niets vervangen."""
+    rows = ctx.db.fetch_all("SELECT id FROM encoding_jobs WHERE status='handing_off' AND "
+                            "transaction_id IS NULL")
+    for r in rows:
+        ctx.db.execute("UPDATE encoding_jobs SET status='awaiting_activation', updated_at=? "
+                       "WHERE id=? AND status='handing_off' AND transaction_id IS NULL",
+                       (utcnow(), int(r["id"])))
+        LOGGER.warning("Onderbroken overdracht van encodeerjob %s teruggezet", r["id"])
     return len(rows)
 
 
@@ -1114,8 +1229,8 @@ async def reconcile_committed(ctx: AppContext, limit: int = 20) -> int:
     done = {int(x) for x in ctx.state_get(COMMIT_CONFIRMED_KEY, []) or []}
     rows = ctx.db.fetch_all(
         "SELECT id, encoder_job_id FROM encoding_jobs WHERE status='committed' AND "
-        "encoder_job_id IS NOT NULL AND updated_at >= datetime('now','-14 days') "
-        "ORDER BY id DESC LIMIT 300")
+        "encoder_job_id IS NOT NULL AND updated_at >= ? ORDER BY id DESC LIMIT 300",
+        ((datetime.now(UTC) - timedelta(days=14)).isoformat(timespec="seconds"),))
     client = get_encoder_client(ctx)
     fixed = checked = 0
     for r in rows:

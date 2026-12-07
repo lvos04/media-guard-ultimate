@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 from datetime import UTC, datetime
@@ -100,13 +101,51 @@ class EventPage(BaseModel):
     next_cursor: str
 
 
+def _reject(constant: str) -> None:
+    raise ValueError(constant)
+
+
+#: zelfde grens als SQLite ``json_valid`` (SQLITE_MAX_JSON_DEPTH); onafhankelijk van RecursionError
+MAX_JSON_DEPTH = 1000
+
+
+def _json_te_diep(payload: str) -> bool:
+    """Iteratief: dieper dan MAX_JSON_DEPTH niveaus ``[``/``{`` (haken in strings tellen niet)."""
+    diepte, in_tekst, escape = 0, False, False
+    for teken in payload:
+        if in_tekst:
+            in_tekst = not (teken == '"' and not escape)
+            escape = teken == "\\" and not escape
+        elif teken == '"':
+            in_tekst = True
+        elif teken in "[{":
+            diepte += 1
+            if diepte > MAX_JSON_DEPTH:
+                return True
+        elif teken in "]}":
+            diepte -= 1
+    return False
+
+
+def _refresh_transaction(payload: str | None) -> int | None:
+    """``correlation_id`` als het een geheel JSON-getal is (vroeger json_type 'integer')."""
+    try:  # NaN/Infinity en te diep genest zijn voor json_valid ongeldig
+        if payload is None or _json_te_diep(payload):
+            return None
+        value = json.loads(payload, parse_constant=_reject)
+    except (TypeError, ValueError, RecursionError):
+        return None  # zoals json_valid: ongeldige JSON telt niet
+    txn = value.get("correlation_id") if isinstance(value, dict) else None
+    return txn if isinstance(txn, int) and not isinstance(txn, bool) else None
+
+
 def _envelope(row: sqlite3.Row) -> EventEnvelope:
     identifier = source_id(row["id"], row["generation"], row["birth"])
     event_type, ernst = TOPICS.get(row["topic"], ("media.event.recorded", "info"))
     timestamp = datetime.fromisoformat(row["ts"])
     if timestamp.tzinfo is None:
         timestamp = timestamp.replace(tzinfo=UTC)  # oude timestamps zonder offset waren UTC
-    txn = row["refresh_transaction"]
+    txn = _refresh_transaction(row["refresh_payload"])
     return EventEnvelope(
         event_id=uuid5(NAMESPACE_URL, f"mediaguard:{identifier}"),
         source_event_id=identifier,

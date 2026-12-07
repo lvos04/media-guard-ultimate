@@ -120,7 +120,9 @@ def test_downloadmeting_wijzigt_geen_inrichting(client, anon_client, ctx):
     headers = key(client)
     ctx.db.execute("UPDATE instances SET suspended=1")
     ctx.db.execute(
-        "INSERT OR REPLACE INTO provisioning_config VALUES (?,?,?,?)",
+        "INSERT INTO provisioning_config VALUES (?,?,?,?) ON CONFLICT(key) DO UPDATE SET "
+        "value_json=excluded.value_json, updated_at=excluded.updated_at, "
+        "updated_by=excluded.updated_by",
         (store.CONFIG_KEY, dumps({"media": {"propers": "preferAndUpgrade"}}), utcnow(), "proef"),
     )
     before = database_snapshot(ctx, allow_auth_timestamps=True)

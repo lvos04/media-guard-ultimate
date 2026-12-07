@@ -470,6 +470,7 @@ def test_device_wissel_na_remount_blokkeert_containerjobs_niet(mg_client: MgClie
     assert library is not None and int(library["verwacht_device"]) == source.stat().st_dev
 
 
+@pytest.mark.alleen_sqlite  # leest sqlite_master; PG-schema komt uit 100_basis
 def test_migratie_017_neemt_wacht_op_commit_op_in_unieke_index(tmp_path: Path) -> None:
     from mg_helpers import container_settings
 

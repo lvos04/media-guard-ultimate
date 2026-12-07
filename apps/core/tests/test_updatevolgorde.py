@@ -190,9 +190,13 @@ sys.exit(17)
     # Alleen gewone proeftekst. Ook een dienst die na het klaarzetten herstart krijgt geen recht.
     bestand.write_text("toegangsproef")
     diensten = [s for s in aio.build_specs(env) if s.restricted_roots]
-    assert len(diensten) == 7
+    assert len(diensten) == 8
+    eigen_pg = kern / "postgres"  # postgres leest alleen zijn eigen map (MG-140 §2.3)
+    eigen_pg.mkdir()
+    (eigen_pg / "proef").write_text("leesbaar")
     for dienst in diensten:
-        dienst.argv = [sys.executable, "-I", "-c", script, str(bestand), str(openbaar / "proef")]
+        leesbaar = eigen_pg if dienst.name == "postgres" else openbaar
+        dienst.argv = [sys.executable, "-I", "-c", script, str(bestand), str(leesbaar / "proef")]
         assert subprocess.run(dienst.start_command(), check=False).returncode == 0, dienst.name
 
 
@@ -223,20 +227,23 @@ except PermissionError:
 sys.exit(17)
 """
     spec.argv = [sys.executable, "-I", "-c", script, str(pad), dienst]
-    with aio.live_core_reader(core), subprocess.Popen(
-        spec.start_command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-    ) as proc:
-        try:
-            assert proc.stdout.readline().strip() == "wacht"
-            with closing(sqlite3.connect(pad)) as writer, writer:
-                writer.execute("INSERT INTO system_state VALUES ('proef','75','proef')")
-            vlag = core / "hookguard/nieuw"
-            vlag.write_text("proef")
-            vlag.replace(vlag.with_name("noodstop.json"))
-            pad.with_suffix(".db.terugzetten").write_text("toegangsproef")
-        finally:
-            proc.communicate("\n", timeout=10)
-        assert proc.returncode == 0
+    (core / "hookguard").mkdir(exist_ok=True, mode=0o700)
+    with closing(sqlite3.connect(pad.resolve().as_uri() + "?mode=ro", uri=True)) as reader:
+        reader.execute("SELECT count(*) FROM sqlite_schema").fetchone()
+        with subprocess.Popen(
+            spec.start_command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        ) as proc:
+            try:
+                assert proc.stdout.readline().strip() == "wacht"
+                with closing(sqlite3.connect(pad)) as writer, writer:
+                    writer.execute("INSERT INTO system_state VALUES ('proef','75','proef')")
+                vlag = core / "hookguard/nieuw"
+                vlag.write_text("proef")
+                vlag.replace(vlag.with_name("noodstop.json"))
+                pad.with_suffix(".db.terugzetten").write_text("toegangsproef")
+            finally:
+                proc.communicate("\n", timeout=10)
+            assert proc.returncode == 0
 
 
 @pytest.mark.parametrize("gebrek", ["ontbreekt", "vreemde-link"])

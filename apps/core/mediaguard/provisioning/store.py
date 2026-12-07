@@ -463,9 +463,11 @@ def item_set(ctx: AppContext, instance_id: str, section: str, key: str, *,
         "INSERT INTO provisioning_items(instance_id,section,item_key,remote_id,ownership,"
         "secret_hash,applied_at,updated_at,updated_by) VALUES (?,?,?,?,?,?,?,?,?) "
         "ON CONFLICT(instance_id,section,item_key) DO UPDATE SET "
-        "remote_id=COALESCE(excluded.remote_id,remote_id), ownership=excluded.ownership, "
-        "secret_hash=COALESCE(excluded.secret_hash,secret_hash), "
-        "applied_at=COALESCE(excluded.applied_at,applied_at), updated_at=excluded.updated_at, "
+        "remote_id=COALESCE(excluded.remote_id,provisioning_items.remote_id), "
+        "ownership=excluded.ownership, "
+        "secret_hash=COALESCE(excluded.secret_hash,provisioning_items.secret_hash), "
+        "applied_at=COALESCE(excluded.applied_at,provisioning_items.applied_at), "
+        "updated_at=excluded.updated_at, "
         "updated_by=excluded.updated_by",
         (instance_id, section, key, remote_id, ownership, secret,
          now if applied else None, now, actor))

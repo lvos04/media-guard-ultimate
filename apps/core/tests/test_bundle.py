@@ -15,6 +15,8 @@ from mediaguard.connector.download_ids import download_ids
 from mediaguard.maintenance import bundle
 from mediaguard.provisioning.templates import owned_name
 
+pytestmark = pytest.mark.sqlite_motor("SQLite .db-back-up/bundel; PG in test_backup_pg.py")
+
 
 def _encoder_db(root: Path) -> None:
     (root / "encode").mkdir(parents=True, exist_ok=True)

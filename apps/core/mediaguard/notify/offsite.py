@@ -246,7 +246,7 @@ async def run(ctx: AppContext, *, actor: str = "svc:offsite") -> dict[str, Any]:
     primary, key = files
     size, digest = primary.size, primary.sha256
     with ctx.db.transaction() as db:
-        copy = db.execute(
+        copy_id = ctx.db.execute_insert(
             "INSERT INTO offsite_copies(bundle_name,target_kind,target,status,size,sha256,detail,"
             "created_at) VALUES (?,?,?,?,?,?,?,?)",
             (bundle_path.name, kind, target, "ok", size, digest,
@@ -256,7 +256,7 @@ async def run(ctx: AppContext, *, actor: str = "svc:offsite") -> dict[str, Any]:
             db.execute(
                 "INSERT INTO offsite_verification(copy_id,generation,key_sha256,key_size) "
                 "SELECT ?,generation,?,? FROM offsite_target_generation WHERE generation=?",
-                (copy.lastrowid, key.sha256, key.size, current),
+                (copy_id, key.sha256, key.size, current),
             )
     from mediaguard.api.system import resolve_notifications
     from mediaguard.audit import audit

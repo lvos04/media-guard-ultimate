@@ -13,6 +13,7 @@ from mediaguard.db import Database
 from mediaguard.maintenance import preupdate, status
 
 
+@pytest.mark.sqlite_motor("SQLite preupdate-set; PG in test_terugzetten_pg.py")
 def test_ontbrekende_klaargezette_kopie_geeft_beheerder_een_melding(ctx):
     core, live = ctx.settings.data_dir, ctx.db.path
     backup = preupdate.make_set(core / "backups" / preupdate.FOLDER, live, encode_dir=None)

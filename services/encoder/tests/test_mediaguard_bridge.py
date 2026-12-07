@@ -5,9 +5,14 @@ Encodes zijn echt (libsvtav1, preset 12, ≈4 s 720p) en worden teruggelezen.
 
 from __future__ import annotations
 
+import asyncio
+import json
 import os
 import sqlite3
+import subprocess
+import threading
 from pathlib import Path
+from typing import Any
 
 import pytest
 from conftest import MG_TOKEN, TESTDATA, mg_fixture
@@ -20,11 +25,13 @@ from mg_helpers import (
     run_bridge_job,
 )
 
+from app import verificatie
 from app.config import ConfigError, Settings
 from app.db import Database
 from app.main import create_app
 from app.media.probe import probe
 from app.mediaguard.capabilities import apply_lane_gates
+from app.mediaguard.handoff import hercontroleer_wachtende
 from app.vervanging import file_sha256
 
 pytestmark = pytest.mark.usefixtures("mg_testdata")
@@ -398,6 +405,267 @@ def test_hardlink_wordt_in_handoff_gemeld_niet_verbroken(
     assert source.stat().st_ino == seed.stat().st_ino  # hardlink intact
 
 
+def _wachtend_met(client: TestClient, database: Database, configured: Settings, naam: str,
+                  vervanger: Path | None = None) -> tuple[int, Path, bytes, Path]:
+    """Echte job op wacht_op_commit. Met ``vervanger`` wordt het klaargezette bestand een
+    oude encode nagebootst (zonder duur in de snapshot, zoals oude jobs soms hebben)."""
+    source = copy_into_media(configured, mg_fixture("mg-dual-audio.mkv"), f"films/{naam}.mkv")
+    job_id = _create(client, source)
+    assert run_bridge_job(database, configured, job_id) is True
+    row = database.fetch_one("SELECT mg_staged_pad,mg_snapshot FROM job WHERE id=?", (job_id,))
+    assert row is not None
+    staged = Path(str(row["mg_staged_pad"]))
+    if vervanger is not None:
+        staged.write_bytes(vervanger.read_bytes())
+        snapshot = json.loads(str(row["mg_snapshot"]))
+        snapshot["probe"].pop("duration", None)
+        database.execute("UPDATE job SET mg_snapshot=? WHERE id=?",
+                         (json.dumps(snapshot), job_id))
+    return job_id, source, source.read_bytes(), staged
+
+
+@pytest.fixture(scope="module")
+def zonder_keyframes(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Echte oude GPU-encode nagebootst: 40 s, één keyframe op 0 s."""
+    path = tmp_path_factory.mktemp("oud") / "een-keyframe.mkv"
+    subprocess.run(["ffmpeg", "-hide_banner", "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "testsrc2=s=160x96:r=24:d=40", "-c:v", "libsvtav1", "-preset", "12",
+                    "-crf", "50", "-g", "9999", str(path)],
+                   check=True)
+    return path
+
+
+@pytest.fixture(scope="module")
+def niet_afgewisseld(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """1.4.2-mux nagebootst (MG-143): AV1-beeld met een keyframe per 5 s uit invoer 0, geluid
+    en een lettertypebijlage uit invoer 1. De bijlage houdt de FFmpeg-planner op invoer 1, dus
+    al het geluid komt op schijf vóór het beeld. Keyframes en Cues zijn wel in orde."""
+    map_ = tmp_path_factory.mktemp("oud142")
+    beeld, geluid, uit = map_ / "beeld.mkv", map_ / "geluid.mkv", map_ / "oud-142.mkv"
+    font = map_ / "font.ttf"
+    font.write_bytes(b"\x00\x01\x00\x00" + bytes(1024))
+    stil = ["ffmpeg", "-hide_banner", "-v", "error", "-y"]
+    subprocess.run([*stil, "-f", "lavfi", "-i", "testsrc2=s=160x96:r=24:d=40", "-c:v",
+                    "libsvtav1", "-preset", "12", "-crf", "50", "-g", "120", str(beeld)],
+                   check=True)
+    subprocess.run([*stil, "-f", "lavfi", "-i", "sine=d=40", "-attach", str(font),
+                    "-metadata:s:t", "mimetype=application/x-truetype-font", "-c:a", "aac",
+                    str(geluid)], check=True)
+    subprocess.run([*stil, "-i", str(beeld), "-i", str(geluid), "-map", "0:v", "-map", "1:a",
+                    "-map", "1:t", "-c", "copy", "-reserve_index_space", "500k",
+                    "-cues_to_front", "1", str(uit)], check=True)
+    return uit
+
+
+def test_niet_afgewisselde_staging_wordt_bij_start_echt_afgekeurd(
+    mg_client: MgClient, niet_afgewisseld: Path,
+) -> None:
+    """MG-143: een 1.4.2-resultaat op wacht_op_commit wordt bij de hercontrole afgekeurd,
+    ook al zijn keyframes en Cues in orde. Het origineel blijft onaangeroerd."""
+    client, database, configured = mg_client
+    job_id, source, bron, staged = _wachtend_met(client, database, configured, "oud142",
+                                                 niet_afgewisseld)
+    assert asyncio.run(hercontroleer_wachtende(database, configured))["afgekeurd"] == 1
+    row = database.fetch_one("SELECT status,fout FROM job WHERE id=?", (job_id,))
+    assert row is not None and row["status"] == "geweigerd"
+    fout = str(row["fout"])
+    assert fout.startswith("Afgekeurd bij hercontrole: Spoelcontrole goedgekeurd:")
+    assert "; Interleavecontrole afgekeurd: " in fout
+    toelichting = database.fetch_one("SELECT toelichting FROM verificatie WHERE job_id=?",
+                                     (job_id,))
+    assert toelichting is not None and "Interleavecontrole afgekeurd" in str(toelichting[0])
+    assert source.read_bytes() == bron  # origineel onaangeroerd
+    assert not staged.exists() and not (configured.effective_staging_root / str(job_id)).exists()
+
+
+def _status(database: Database, job_id: int) -> str:
+    row = database.fetch_one("SELECT status FROM job WHERE id=?", (job_id,))
+    assert row is not None
+    return str(row["status"])
+
+
+def test_oude_staging_zonder_keyframes_wordt_bij_start_echt_afgekeurd(
+    mg_client: MgClient, zonder_keyframes: Path,
+) -> None:
+    """Geen mock van de spoelcontrole: echt bestand, ontbrekende duur uit het bestand gelezen."""
+    client, database, configured = mg_client
+    job_id, source, bron, staged = _wachtend_met(client, database, configured, "oud",
+                                                 zonder_keyframes)
+    assert asyncio.run(hercontroleer_wachtende(database, configured))["afgekeurd"] == 1
+    row = database.fetch_one("SELECT status,fout FROM job WHERE id=?", (job_id,))
+    assert row is not None and row["status"] == "geweigerd"
+    assert "Afgekeurd bij hercontrole: Spoelcontrole afgekeurd: 1 keyframes" in str(row["fout"])
+    toelichting = database.fetch_one("SELECT toelichting FROM verificatie WHERE job_id=?",
+                                     (job_id,))
+    assert toelichting is not None and "Spoelcontrole afgekeurd" in str(toelichting[0])
+    assert source.read_bytes() == bron  # origineel onaangeroerd
+    assert not staged.exists() and not (configured.effective_staging_root / str(job_id)).exists()
+    # Core vraagt de poort of meldt per ongeluk committed: beide 409 (job wacht niet meer).
+    for pad in ("verify-staged", "committed"):
+        response = client.post(f"/api/mediaguard/v1/jobs/{job_id}/{pad}", headers=HEADERS,
+                               json={})
+        assert response.status_code == 409, response.text
+        assert "awaiting_commit" in response.text
+
+
+def test_leesfout_bij_start_laat_staging_en_job_staan(
+    mg_client: MgClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, database, configured = mg_client
+    job_id, source, bron, staged = _wachtend_met(client, database, configured, "nfs")
+    staged_bytes = staged.read_bytes()
+    monkeypatch.setattr("app.verificatie.KORTE_CLIP_S", 0.0)  # fixture is 4 s: wél lezen
+
+    def hapering(*_a: object) -> list[tuple[float, bool]]:
+        raise OSError("Input/output error")
+
+    monkeypatch.setattr("app.verificatie._video_pakketten", hapering)
+    voor = database.fetch_one("SELECT toelichting FROM verificatie WHERE job_id=?", (job_id,))
+    assert asyncio.run(hercontroleer_wachtende(database, configured)) == {
+        "goedgekeurd": 0, "afgekeurd": 0, "niet_vastgesteld": 1}
+    assert _status(database, job_id) == "wacht_op_commit"
+    assert staged.read_bytes() == staged_bytes and source.read_bytes() == bron
+    na = database.fetch_one("SELECT toelichting FROM verificatie WHERE job_id=?", (job_id,))
+    assert voor is not None and na is not None and voor[0] == na[0]
+
+
+def test_geldige_staging_blijft_wachten_en_wordt_niet_opnieuw_gelezen(
+    mg_client: MgClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, database, configured = mg_client
+    job_id, _source, _bron, _staged = _wachtend_met(client, database, configured, "nieuw")
+    assert asyncio.run(hercontroleer_wachtende(database, configured))["goedgekeurd"] == 1
+    for naam in ("controleer_spoelbaarheid", "controleer_interleaving"):
+        monkeypatch.setattr(f"app.mediaguard.handoff.{naam}",
+                            lambda *_a, **_k: pytest.fail("ongewijzigd bestand opnieuw gelezen"))
+    assert asyncio.run(hercontroleer_wachtende(database, configured))["goedgekeurd"] == 1
+    row = database.fetch_one("SELECT status,mg_verificatie FROM job WHERE id=?", (job_id,))
+    assert row is not None and row["status"] == "wacht_op_commit"
+    rapport = json.loads(str(row["mg_verificatie"]))
+    assert rapport["hercontrole_spoelen"].startswith(
+        "Spoelcontrole overgeslagen (korte clip < 15 s); Interleavecontrole goedgekeurd:")
+    assert rapport["hercontrole_vingerafdruk"]
+
+
+def test_verify_staged_poort_voor_vrijgeven(
+    mg_client: MgClient, zonder_keyframes: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, database, configured = mg_client
+    assert client.post("/api/mediaguard/v1/jobs/999/verify-staged",
+                       headers=HEADERS).status_code == 404
+    goed, *_ = _wachtend_met(client, database, configured, "goed")
+    response = client.post(f"/api/mediaguard/v1/jobs/{goed}/verify-staged", headers=HEADERS)
+    assert response.status_code == 200 and response.json()["uitkomst"] == "goedgekeurd"
+    # Tijdelijke leesfout: niet vastgesteld, niets weg; daarna (fout weg) wél goedgekeurd.
+    tijdelijk, _s, _b, staged = _wachtend_met(client, database, configured, "tijdelijk")
+    monkeypatch.setattr("app.verificatie.KORTE_CLIP_S", 0.0)
+    echt = verificatie._video_pakketten
+
+    def hapering(*_a: object) -> list[tuple[float, bool]]:
+        raise subprocess.TimeoutExpired("ffprobe", 600)
+
+    monkeypatch.setattr("app.verificatie._video_pakketten", hapering)
+    response = client.post(f"/api/mediaguard/v1/jobs/{tijdelijk}/verify-staged", headers=HEADERS)
+    assert response.json()["uitkomst"] == "niet_vastgesteld"
+    assert _status(database, tijdelijk) == "wacht_op_commit" and staged.is_file()
+    monkeypatch.setattr("app.verificatie._video_pakketten", echt)
+    monkeypatch.setattr("app.verificatie.KORTE_CLIP_S", 15.0)
+    response = client.post(f"/api/mediaguard/v1/jobs/{tijdelijk}/verify-staged", headers=HEADERS)
+    assert response.json()["uitkomst"] == "goedgekeurd"
+    # Inhoudelijk fout: afgekeurd, geweigerd, staging weg, origineel heel.
+    fout, source, bron, staged = _wachtend_met(client, database, configured, "fout",
+                                               zonder_keyframes)
+    response = client.post(f"/api/mediaguard/v1/jobs/{fout}/verify-staged", headers=HEADERS)
+    assert response.json()["uitkomst"] == "afgekeurd", response.text
+    assert _status(database, fout) == "geweigerd"
+    assert not staged.exists() and source.read_bytes() == bron
+
+
+def test_committed_na_vervanging_keurt_nooit_meer_af(
+    mg_client: MgClient, zonder_keyframes: Path,
+) -> None:
+    """Core meldt /committed pas ná de vervangingstransactie: altijd bevestigen, ook als het
+    klaargezette bestand inmiddels een spoelfout zou hebben (geen 409-lus, besparing telt)."""
+    client, database, configured = mg_client
+    job_id, *_ = _wachtend_met(client, database, configured, "na", zonder_keyframes)
+    for _ in range(2):  # herhaalde melding (verloren antwoord) blijft 200
+        response = client.post(f"/api/mediaguard/v1/jobs/{job_id}/committed", headers=HEADERS,
+                               json={})
+        assert response.status_code == 200, response.text
+    assert _status(database, job_id) == "gecommit"
+    besparing = database.fetch_one("SELECT COUNT(*) FROM besparing WHERE job_id=?", (job_id,))
+    assert besparing is not None and besparing[0] == 1
+
+
+def test_hercontrole_bij_start_blokkeert_livez_niet(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """N5-I2: de start-hercontrole draait op de achtergrond; /livez antwoordt meteen."""
+    monkeypatch.setenv("MG_INTERNAL_TOKEN", MG_TOKEN)
+    configured = container_settings(tmp_path)
+    database = Database(configured)
+    database.initialize()
+    loslaten, gestart = threading.Event(), threading.Event()
+
+    def traag(*_a: object) -> tuple[str, str]:
+        gestart.set()
+        loslaten.wait(30)
+        return "goedgekeurd", ""
+
+    monkeypatch.setattr("app.mediaguard.handoff.hercontroleer", traag)
+    monkeypatch.setattr(Database, "fetch_all", _met_wachtende(Database.fetch_all))
+    try:
+        with TestClient(create_app(configured, database, start_planner=False)) as client:
+            assert gestart.wait(10)
+            assert client.get("/livez").status_code == 200
+            loslaten.set()
+    finally:
+        loslaten.set()
+
+
+def _met_wachtende(echt: Any) -> Any:
+    def fetch_all(self: Database, sql: str, params: Any = ()) -> Any:
+        if sql.startswith("SELECT id FROM job WHERE status=? ORDER BY id"):
+            return [{"id": 1}]
+        return echt(self, sql, params)
+
+    return fetch_all
+
+
+def test_uitvoerder_logt_en_bewaart_de_spoelregel(
+    mg_client: MgClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """INFO bij goedkeuring, WARNING bij afkeuring; de regel staat in de toelichting naast de
+    bestaande tekst."""
+    client, database, configured = mg_client
+    interleave = verificatie.Interleavecontrole(verificatie.GOEDGEKEURD, "proef", 0.1)
+    monkeypatch.setattr(verificatie, "controleer_interleaving", lambda *_a, **_k: interleave)
+    for status, niveau in ((verificatie.GOEDGEKEURD, "info"), (verificatie.AFGEKEURD, "warning")):
+        uitslag = verificatie.Spoelcontrole(status, "proef", 24, 5.0, "voorin")
+        monkeypatch.setattr(verificatie, "controleer_spoelbaarheid", lambda *_a, u=uitslag, **_k: u)
+        source = copy_into_media(configured, mg_fixture("mg-dual-audio.mkv"),
+                                 f"films/log-{status}.mkv")
+        job_id = _create(client, source)
+        assert run_bridge_job(database, configured, job_id) is (status == verificatie.GOEDGEKEURD)
+        regels = database.fetch_all("SELECT niveau,tekst FROM logregel WHERE job_id=? AND "
+                                    "tekst LIKE 'Spoelcontrole %'", (job_id,))
+        assert [(r["niveau"], r["tekst"]) for r in regels] == [(niveau, uitslag.toelichting)]
+        toelichting = database.fetch_one("SELECT toelichting FROM verificatie WHERE job_id=?",
+                                         (job_id,))
+        assert toelichting is not None and uitslag.toelichting in str(toelichting[0])
+        interleaveregels = database.fetch_all(
+            "SELECT niveau,tekst FROM logregel WHERE job_id=? AND tekst LIKE 'Interleave%'",
+            (job_id,))
+        if status == verificatie.GOEDGEKEURD:
+            assert str(toelichting[0]) == ("metadata en verplichte sporen zijn behouden; "
+                                           f"{uitslag.toelichting}; {interleave.toelichting}")
+            assert [(r["niveau"], r["tekst"]) for r in interleaveregels] == [
+                ("info", interleave.toelichting)]
+        else:
+            assert not interleaveregels  # na een spoelafkeuring niet meer gemeten
+
+
+@pytest.mark.alleen_sqlite  # leest sqlite_master; PG-schema komt uit 100_basis
 def test_migratie_016_is_additief(tmp_path: Path) -> None:
     configured = container_settings(tmp_path)
     configured.config_root.mkdir(parents=True)

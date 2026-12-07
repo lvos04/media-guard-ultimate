@@ -13,6 +13,8 @@ Seerr documenteert ondersteuning voor de Sonarr/Radarr v3-API (Sonarr v3/v4). De
 starten daarom vanaf de stabiele branches (`main` resp. `master`), niet `develop`.
 
 ## ADR-003 — SQLite-WAL voor MediaGuard-domeindata (afwijking van 'PostgreSQL + Redis')
+**Vervangen vanaf 1.4.0** door [ADR-0026](adr/ADR-0026-postgresql-vervangt-adr-003.md) (PostgreSQL).
+Tot en met 1.3.x geldt dit besluit.
 Het masterplan noemt PostgreSQL en Redis als *stackvoorkeur*. Besluit: SQLite in WAL-modus
 met `synchronous=FULL`, één bestand per service, plus een persistente jobtabel en outbox.
 **Waarom:** één gebruiker, één host; de bestaande AV1-engine gebruikt al SQLite-WAL (geen
@@ -115,3 +117,5 @@ Nieuwe besluiten voor het TrueNAS Home Platform V2 staan als losse bestanden in 
 (contractindeling): [`ADR-0013`](adr/ADR-0013-platform-v2-p0-interpretaties.md) legt vast hoe
 MediaGuard 1.2.2 de platformcontracten 1.1 invult (opslag, Custom App, poorten, koppelen met de Hub,
 noodstop, TrueNAS-toegang, evidence).
+[`ADR-0026`](adr/ADR-0026-postgresql-vervangt-adr-003.md) vervangt ADR-003 vanaf 1.4.0: PostgreSQL, het
+tokencontract voor omzetting en export, en de terugvertaalregel naar 1.3.8.

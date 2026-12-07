@@ -53,8 +53,11 @@ def test_standaard_vbr_zonder_lookahead_en_zonder_b_c_d(knobs: dict[str, Any]) -
     assert "-extbrc" not in cmd and "-look_ahead_depth" not in cmd and "-async_depth" not in cmd
     assert "-b:v" in cmd and "-maxrate" in cmd and "-global_quality" not in cmd
     assert _value(cmd, "-low_power") == "1" and "-preset" in cmd
-    for flag in ("-adaptive_i", "-adaptive_b", "-b_strategy", "-g"):
+    for flag in ("-adaptive_i", "-adaptive_b", "-b_strategy"):
         assert flag not in cmd
+    # MG-141: altijd een begrensde keyframe-afstand, ook zonder ingestelde GOP
+    assert _value(cmd, "-g") == "120" and _value(cmd, "-forced_idr") == "1"
+    assert _value(cmd, "-force_key_frames") == "expr:gte(t,n_forced*5)"
     assert cmd[-1] == "uit.mkv"
     assert afstelling.BY_KEY["gpu_lookahead_aenc"].default is False
     assert "NIET GEVALIDEERD op de Arc A310" in afstelling.BY_KEY["gpu_lookahead_aenc"].help_nl
@@ -65,7 +68,7 @@ def test_varianten_b_c_d_elk_apart(knobs: dict[str, Any]) -> None:
     cmd = _cmd()
     assert (_value(cmd, "-adaptive_i"), _value(cmd, "-adaptive_b"),
             _value(cmd, "-b_strategy")) == ("1", "1", "1")
-    assert "-g" not in cmd
+    assert _value(cmd, "-g") == "120"
     knobs["gpu_adaptief_ib"] = False
     knobs["gpu_gop"] = 240
     cmd = _cmd()
@@ -89,9 +92,10 @@ def test_vaapi_krijgt_geen_qsv_vlaggen(knobs: dict[str, Any]) -> None:
     vaapi = next(v for v in gpuvarianten.VARIANTEN if gpuvarianten.is_vaapi(v))
     cmd = commandos.encode_gpu(info, beslis(info, _inst()), _inst(), "in.mkv", "uit.mkv",
                                variant=vaapi)
-    for flag in ("-adaptive_i", "-g", "-global_quality", "-look_ahead_depth"):
+    for flag in ("-adaptive_i", "-forced_idr", "-force_key_frames", "-global_quality",
+                 "-look_ahead_depth"):
         assert flag not in cmd
-    assert "-b:v" in cmd
+    assert "-b:v" in cmd and _value(cmd, "-g") == "240"  # MG-141: -g ook bij av1_vaapi
 
 
 def test_gpu_plekkenmeting_gebruikt_de_echte_opbouw(tmp_path: Path,

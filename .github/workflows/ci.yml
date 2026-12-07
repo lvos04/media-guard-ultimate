@@ -193,7 +193,9 @@ jobs:
           --nieuw mediaguard/upgrade-kandidaat:ci --versie "$VERSIE"
           --werkmap "$RUNNER_TEMP/upgradebewijs" --rapport "$RUNNER_TEMP/upgradebewijs.md"
       - name: controleer gegevensbehoud in het upgraderapport
-        run: python3 tests/upgradehistorie/controleer_rapport.py "$RUNNER_TEMP/upgradebewijs.md"
+        env:
+          MG_EIS_PG_BEWIJS: "1"
+        run: python3 tests/upgradehistorie/controleer_rapport.py --eis-pg "$RUNNER_TEMP/upgradebewijs.md"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

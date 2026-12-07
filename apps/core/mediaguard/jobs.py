@@ -136,7 +136,7 @@ def enqueue(
     return db.execute_insert(
         "INSERT INTO jobs(id,job_type,status,instance_id,target_type,target_id,priority,payload,"
         "max_attempts,idempotency_key,correlation_id,run_after,created_at,created_by,"
-        "evidence_app_version) VALUES (max((SELECT coalesce(max(id),0) FROM jobs),coalesce("
+        "evidence_app_version) VALUES (greatest((SELECT coalesce(max(id),0) FROM jobs),coalesce("
         "(SELECT CAST(value_json AS INTEGER) FROM system_state WHERE key='evidence:job_floor'),"
         "0))+1,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (
@@ -385,7 +385,7 @@ class JobRunner:
             when = datetime.now(UTC) + timedelta(seconds=exc.delay_seconds)
             db.execute(
                 "UPDATE jobs SET status='retry_scheduled', run_after=?, error=?, "
-                "attempts=MAX(attempts-1,0) WHERE id=?",
+                "attempts=GREATEST(attempts-1,0) WHERE id=?",
                 (when.isoformat(timespec="seconds"), f"Wacht: {exc}", ctx.job_id),
             )
             ctx.log(f"Wacht: {exc}", "info")

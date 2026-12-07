@@ -5,10 +5,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-import sqlite3
 import threading
 import time
-from contextlib import closing
 
 import httpx
 import pytest
@@ -29,6 +27,7 @@ def _wacht_op(client, naam: str, seconden: float = 120) -> dict:
         time.sleep(0.2)
 
 
+@pytest.mark.sqlite_motor("back-up met backup_to (PG: S7a)")
 def test_lijst_van_1gb_backup_antwoordt_direct_en_controleert_op_de_achtergrond(client, ctx):
     """Een echte back-up krijgt op de achtergrond status ok. Daarna groeit hij tot 1 GiB (ijl
     bestand, schrijft niets naar schijf): de lijst antwoordt binnen 1 s met metadata zonder het
@@ -70,6 +69,7 @@ def test_lijst_van_1gb_backup_antwoordt_direct_en_controleert_op_de_achtergrond(
     assert db.stat().st_blocks * 512 < 64 << 20  # echt ijl gebleven
 
 
+@pytest.mark.sqlite_motor("herstelset kopieert het SQLite-bestand (PG: S7a/S7b)")
 def test_lijst_met_1gb_herstelset_hasht_niet_in_het_verzoek(client, ctx, monkeypatch):
     """Herstelset van vóór een update (1 GiB, ijl bestand): geen proefherstel in de lijst."""
     made = preupdate.make_set(ctx.settings.backup_dir / preupdate.FOLDER, ctx.db.path,
@@ -121,8 +121,7 @@ def test_pre_import_met_afgebroken_verbinding_wordt_netjes_afgehandeld(app, capl
     assert start["status"] == 400
     assert "verbrak de verbinding" in caplog.text
     assert "Traceback" not in caplog.text
-    with closing(sqlite3.connect(app.state.ctx.db.path)) as db:
-        assert db.execute("SELECT COUNT(*) FROM hook_decisions").fetchone()[0] == 0
+    assert app.state.ctx.db.fetch_one("SELECT COUNT(*) AS n FROM hook_decisions")["n"] == 0
 
 
 @pytest.mark.parametrize(("pauze", "uitstel"), [(0.05, False), (0.3, False), (0.8, True)])

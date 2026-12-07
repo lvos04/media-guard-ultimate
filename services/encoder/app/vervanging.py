@@ -262,8 +262,9 @@ def _finish_recovered_job(database: Database, job_id: int, source: Path) -> None
     if row is not None and saving is None and row["bron_grootte"] is not None:
         database.execute(
             "INSERT INTO besparing(job_id,library_id,bytes_voor,bytes_na,dag) "
-            "VALUES (?,?,?,?,date('now'))",
-            (job_id, int(row["library_id"]), int(row["bron_grootte"]), source_stat.st_size),
+            "VALUES (?,?,?,?,?)",
+            (job_id, int(row["library_id"]), int(row["bron_grootte"]), source_stat.st_size,
+             datetime.now(UTC).date().isoformat()),
         )
 
 

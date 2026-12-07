@@ -18,7 +18,9 @@ Alle commando's schrijven MKV. Verander dat niet: verandert de extensie, dan
 breken je .nfo-bestanden, je externe .srt en je Radarr-koppeling.
 """
 
+import math
 import os
+from fractions import Fraction
 from typing import Any
 
 from app.hostlimits import effective_cpu_count, effective_memory
@@ -52,6 +54,35 @@ def _basis(bron: str) -> list[str]:
         "-i",
         bron,
     ]
+
+
+# Matroska-zoekindex (Cues) vooraan: 500 kB gereserveerd past ruim voor de keyframes van een
+# lange film; is het toch te weinig, dan schuift -cues_to_front de data op (FFmpeg 8.1.3).
+CUES_VOORIN = ["-reserve_index_space", "500k", "-cues_to_front", "1"]
+GOP_SECONDEN = 5
+GOP_MIN, GOP_MAX, GOP_TERUGVAL = 48, 300, 120
+
+
+def fps_van(info: dict[str, Any]) -> float:
+    """Bronframerate uit ``fps`` (``r_frame_rate``, bv. ``24000/1001``); 0 als onbekend."""
+    try:
+        fps = float(Fraction(str(info.get("fps") or "")))
+    except (ValueError, ZeroDivisionError, OverflowError):
+        return 0.0
+    return fps if math.isfinite(fps) and fps > 0 else 0.0
+
+
+def auto_gop(info: dict[str, Any]) -> int:
+    """Keyframe-afstand van ~5 s in beelden, begrensd op [48, 300]; 120 als fps onbekend is."""
+    fps = fps_van(info)
+    return max(GOP_MIN, min(GOP_MAX, round(fps * GOP_SECONDEN))) if fps else GOP_TERUGVAL
+
+
+def gpu_gop(info: dict[str, Any]) -> int:
+    """Afstelling ``gpu_gop`` (> 0 = vast aantal beelden), anders automatisch (~5 s)."""
+    from app import afstelling
+
+    return int(afstelling.get("gpu_gop")) or auto_gop(info)
 
 
 def _maps(besluit: Besluit, info: dict[str, Any] | None = None) -> list[str]:
@@ -307,11 +338,13 @@ def encode_cpu(
             "yuv420p10le",
             "-svtav1-params",
             ":".join(params),
+            "-g",
+            str(auto_gop(info)),
         ]
         + dv
         + kleur
         + dv_strip_args(besluit)
-        + ["-map_chapters", "0", "-max_muxing_queue_size", "9999", doel]
+        + ["-map_chapters", "0", "-max_muxing_queue_size", "9999", *CUES_VOORIN, doel]
     )
 
 
@@ -362,17 +395,34 @@ def lookahead_args(klasse: str) -> list[str]:
 
 
 def gpu_tuning_args() -> list[str]:
-    """Varianten B (adaptieve I/B-frames) en C (vaste GOP), elk apart instelbaar zodat ze op
-    de NAS afzonderlijk gemeten kunnen worden. Standaard uit: dan beslist de driver."""
+    """Variant B (adaptieve I/B-frames), apart instelbaar zodat hij op de NAS afzonderlijk
+    gemeten kan worden. Standaard uit: dan beslist de driver."""
     from app import afstelling
 
-    args: list[str] = []
     if afstelling.get("gpu_adaptief_ib"):
-        args += ["-adaptive_i", "1", "-adaptive_b", "1", "-b_strategy", "1"]
-    gop = int(afstelling.get("gpu_gop"))
-    if gop > 0:
-        args += ["-g", str(gop)]
-    return args
+        return ["-adaptive_i", "1", "-adaptive_b", "1", "-b_strategy", "1"]
+    return []
+
+
+def gpu_keyframe_args(info: dict[str, Any], *, vaapi: bool) -> list[str]:
+    """Altijd een begrensde keyframe-afstand (MG-141): zonder -g gaf av1_qsv op de NAS
+    AV1-bestanden zonder tussentijdse keyframes, waarin Emby niet kan spoelen. av1_qsv kent
+    -forced_idr (elk I-beeld een keyframe); -idr_interval bestaat alleen bij av1_vaapi.
+    Bij av1_qsv markeert -force_key_frames bovendien periodieke invoerbeelden, zodat
+    -forced_idr daadwerkelijk iets te forceren heeft. Het effect op een echte NAS is niet
+    gemeten; de controle na afloop (``controleer_keyframes``) vangt een mislukking af."""
+    gop = gpu_gop(info)
+    args = ["-g", str(gop)]
+    if vaapi:
+        return args
+    from app import afstelling
+
+    if not int(afstelling.get("gpu_gop")):
+        sec: float = GOP_SECONDEN
+    else:
+        fps = fps_van(info)
+        sec = round(gop / fps, 3) if fps else max(1.0, round(gop / 24.0, 3))
+    return [*args, "-forced_idr", "1", "-force_key_frames", f"expr:gte(t,n_forced*{sec:g})"]
 
 
 def gpu_rate_args(target: int, *, vaapi: bool) -> list[str]:
@@ -530,12 +580,14 @@ def encode_gpu(
             *preset,
             *(lookahead_args(klasse) if use_lookahead else []),
             *([] if gpuvarianten.is_vaapi(v) else gpu_tuning_args()),
+            *gpu_keyframe_args(info, vaapi=gpuvarianten.is_vaapi(v)),
             *kleur,
             *dv_strip_args(besluit),
             "-map_chapters",
             "0",
             "-max_muxing_queue_size",
             "9999",
+            *CUES_VOORIN,
             doel,
         ]
     )
@@ -696,7 +748,9 @@ def encode_cpu_aom(
             str(threads),
             "-pix_fmt",
             "yuv420p10le",
+            "-g",
+            str(auto_gop(info)),
         ]
         + kleur
-        + ["-map_chapters", "0", "-max_muxing_queue_size", "9999", doel]
+        + ["-map_chapters", "0", "-max_muxing_queue_size", "9999", *CUES_VOORIN, doel]
     )

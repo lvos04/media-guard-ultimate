@@ -175,6 +175,7 @@ def test_hervatten_bewaart_bestandsresultaat_en_alle_tellingen(tmp_path, monkeyp
     assert db.fetch_one("SELECT COUNT(*) FROM besluit")[0] == 3
 
 
+@pytest.mark.alleen_sqlite  # SQLite-trigger
 def test_fout_bij_cursor_draait_ook_bestand_en_besluit_terug(tmp_path, monkeypatch):
     library = tmp_path / "films"
     library.mkdir()
@@ -303,6 +304,7 @@ def _cli_scan(db, films):
     )
 
 
+@pytest.mark.alleen_sqlite  # CLI in eigen proces
 @pytest.mark.parametrize("historisch", [False, True])
 async def test_cli_neemt_scan_van_achtergrondtaak_niet_over(tmp_path, monkeypatch, historisch):
     from app.api import _scan_background
@@ -366,6 +368,7 @@ async def test_bezette_achtergrondscan_laat_de_hervatbare_cursor_staan(tmp_path)
     assert toestand() == voor
 
 
+@pytest.mark.alleen_sqlite  # CLI in eigen proces
 async def test_foutmelding_houdt_de_scanclaim_tot_de_afmelding(tmp_path, monkeypatch):
     from app import scanscheduler
 
@@ -560,6 +563,7 @@ def test_bewezen_vervanging_na_3700_seconden_telt_eenmaal(tmp_path, monkeypatch,
     assert [r[0] for r in db.fetch_all("SELECT status FROM job")] == ["wacht"]
 
 
+@pytest.mark.alleen_sqlite  # SQLite-trigger
 def test_geweigerde_cursor_draait_ook_verhoogde_bijdrage_terug(tmp_path, monkeypatch):
     db = _gewijzigd_met_wachttaak(tmp_path, monkeypatch)
     scan_library(db, 1)
@@ -799,6 +803,7 @@ def test_bestand_dat_tijdens_probe_verandert_wordt_uitgesteld(
     assert database.fetch_one("SELECT COUNT(*) FROM besluit")[0] == 0
 
 
+@pytest.mark.alleen_sqlite  # SQLite-PRAGMA
 def test_ffprobe_houdt_geen_sqlite_schrijftransactie_open(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -871,6 +876,7 @@ def test_voortgang_schrijft_tijdens_mediaprobe(tmp_path, monkeypatch, dry_run):
         assert scan.result(timeout=5).gevonden == 1
 
 
+@pytest.mark.alleen_sqlite  # leest app.db met sqlite3
 def test_scan_toetst_schema_opnieuw_na_de_probe(tmp_path, monkeypatch):
     from contextlib import closing
 

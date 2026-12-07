@@ -5,6 +5,7 @@ import stat
 
 import pytest
 
+from mediaguard.db import utcnow
 from mediaguard.recovery import probe
 
 
@@ -30,10 +31,11 @@ def test_sticky_foreign_owner_predicts_eperm(ctx, tmp_path, monkeypatch):
 async def test_existing_result_blocks_second_encode(ctx):
     from mediaguard.encoding import service
 
+    nu = utcnow()
     ctx.db.execute(
         "INSERT INTO encoding_jobs(source_path,trial_only,status,policy_json,created_at,"
-        "created_by,updated_at) VALUES ('/m/hp.mkv',0,'awaiting_activation','{}',"
-        "datetime('now'),'t',datetime('now'))")
+        "created_by,updated_at) VALUES ('/m/hp.mkv',0,'awaiting_activation','{}',?,'t',?)",
+        (nu, nu))
     with pytest.raises(service.GateError) as exc:
         await service.submit(ctx, path="/m/hp.mkv")
     assert exc.value.code == "DUPLICATE"
@@ -46,10 +48,11 @@ def test_plan_waiting_is_quiet_dutch():
 
 
 def test_health_errors_drilldown_lists_exact_items(client, ctx):
+    nu = utcnow()
     ctx.db.execute(
         "INSERT INTO encoding_jobs(source_path,trial_only,status,policy_json,error,created_at,"
         "created_by,updated_at) VALUES ('/m/HP7.mkv',0,'awaiting_activation','{}',"
-        "'PermissionError (stap vervangen)',datetime('now'),'t',datetime('now'))")
+        "'PermissionError (stap vervangen)',?,'t',?)", (nu, nu))
     r = client.get("/api/v1/health/errors").json()
     g = next(g for g in r["groups"] if g["key"] == "av1_not_activated")
     assert g["count"] == 1 and g["items"][0]["title"] == "HP7.mkv"

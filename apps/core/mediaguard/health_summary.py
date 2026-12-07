@@ -210,8 +210,8 @@ async def build(ctx: AppContext) -> dict[str, Any]:
     activity_meta = ctx.services.get("activity_observation")
     activity_at = activity_meta[1] if activity_meta and activity_meta[0] is act else None
     job_row = await asyncio.to_thread(ctx.db.fetch_one,
-        "SELECT SUM(status IN ('queued','retry_scheduled')) AS waiting, "
-        "SUM(status='running') AS busy, "
+        "SELECT SUM(CASE WHEN status IN ('queued','retry_scheduled') THEN 1 ELSE 0 END) "
+        "AS waiting, SUM(CASE WHEN status='running' THEN 1 ELSE 0 END) AS busy, "
         "MAX(CASE WHEN status='succeeded' THEN finished_at END) AS finished, "
         "MIN(CASE WHEN status IN ('queued','retry_scheduled') "
         "AND (run_after IS NULL OR run_after<=?) THEN created_at END) AS oldest FROM jobs",

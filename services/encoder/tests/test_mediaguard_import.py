@@ -61,6 +61,7 @@ def _old_install(tmp_path: Path) -> Path:
     return old_settings.database_path
 
 
+@pytest.mark.alleen_sqlite  # import uit app.db: S7a
 def test_standalone_db_import_dry_run_en_echt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

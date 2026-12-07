@@ -3,12 +3,37 @@
 # De kandidaat draait de kern en de volledige encoderbron (inclusief migraties) van
 # deze commit op de toolchain van de gepinde vorige release. De releasepoort
 # herhaalt de vergelijking met het te publiceren alles-in-één-image.
-ARG VORIGE=ghcr.io/lvos04/mediaguard-core:1.3.8-aio@sha256:87f2e05bad1c7eb78a0eda6dad04ed6e90625cc612afa61f2a79a41257296e25
+ARG VORIGE=ghcr.io/lvos04/mediaguard-core:1.4.3-aio@sha256:f86e72392e7e4689aa306fe8c9df20c3647445de24397d31cd0874045db49c27
 FROM scratch AS core
 FROM scratch AS encoder
 FROM scratch AS release
 FROM ${VORIGE}
 USER root
+# MG-140 S8: de kern van deze commit draait op PostgreSQL. Dezelfde PostgreSQL 18 als deploy/aio/Dockerfile
+# (zelfde vastgezette versie, geen standaardcluster). psycopg en psycopg-pool staan hier vast met hash, binnen de
+# bereiken van apps/core/pyproject.toml (>=3.2,<4; puur Python, libpq5 komt uit het archief). Let op: de AIO
+# installeert ze uit pyproject.toml zonder pin, dus de release kan een andere versie binnen dat bereik krijgen.
+# Zonder PostgreSQL zou de kandidaat op SQLite blijven en niets bewijzen.
+ARG POSTGRESQL_VERSION=18.6-0ubuntu0.26.04.1
+RUN set -eu; \
+    mkdir -p /etc/postgresql-common; \
+    echo 'create_main_cluster = false' > /etc/postgresql-common/createcluster.conf; \
+    apt-get update; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      "postgresql-18=${POSTGRESQL_VERSION}" "postgresql-client-18=${POSTGRESQL_VERSION}" \
+      "libpq5=${POSTGRESQL_VERSION}"; \
+    test -x /usr/lib/postgresql/18/bin/postgres && test -x /usr/lib/postgresql/18/bin/initdb; \
+    test ! -e /var/lib/postgresql/18/main; \
+    rm -rf /var/lib/apt/lists/*; \
+    printf '%s\n' \
+      'psycopg==3.3.9 --hash=sha256:d2d7d04a1ce6dab4f5b27316bea3b52585cafa2f2d631e5b09dd69823f5c26f6' \
+      'psycopg-pool==3.3.3 --hash=sha256:9b9cd6a4fcec47a410f7e82d408540e7f77b478509e91b44c1a5457a13e5ff37' \
+      > /tmp/pg-eisen.txt; \
+    /opt/venv/bin/python -m ensurepip >/dev/null; \
+    /opt/venv/bin/python -m pip install -q --no-cache-dir --no-deps --require-hashes -r /tmp/pg-eisen.txt; \
+    /opt/venv/bin/python -m pip uninstall -y -q pip; \
+    rm -f /tmp/pg-eisen.txt; \
+    /opt/venv/bin/python -c "import psycopg, psycopg_pool; psycopg.pq.version()"
 # Het alles-in-één-image heeft geen pip meer: het pakket mediaguard (puur Python, zelfde afhankelijkheden) wordt
 # vervangen door de bron van deze commit; daarna moet het importeren.
 RUN --mount=type=bind,from=core,target=/src \

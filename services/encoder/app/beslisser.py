@@ -84,6 +84,7 @@ def store_decision(
         INSERT INTO besluit(
             bestand_id, actie, baan, encoder, reden, payload, status, gemaakt_op
         ) VALUES (?, ?, ?, ?, ?, ?, 'nieuw', ?)
+        RETURNING id
         """,
         (
             bestand_id,
@@ -95,4 +96,4 @@ def store_decision(
             datetime.now(UTC).isoformat(),
         ),
     )
-    return int(cursor.lastrowid)
+    return int(cursor.fetchone()[0])

@@ -170,7 +170,8 @@ def list_items(ctx: AppContext, *, instance_id: str | None = None, kind: str | N
         sql += " AND i.media_type=?"
         params.append(media_type)
     if q:
-        sql += " AND (l.title LIKE ? OR l.sort_title LIKE ?)"
+        # lower() aan beide kanten: op SQLite exact het oude LIKE, op PG zonder hoofdletters
+        sql += " AND (lower(l.title) LIKE lower(?) OR lower(l.sort_title) LIKE ?)"
         params += [f"%{q}%", f"%{q.lower()}%"]
     if monitored is not None:
         sql += " AND l.monitored=?"

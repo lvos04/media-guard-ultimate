@@ -10,9 +10,11 @@ core stelt eerst een herstelbare bron veilig en meldt daarna
 
 from __future__ import annotations
 
+import asyncio
 import errno
 import hashlib
 import json
+import logging
 import os
 import shutil
 from datetime import UTC, datetime
@@ -23,7 +25,14 @@ from app.config import Settings
 from app.db import Database
 from app.jobstatus import STATUS_GECOMMIT, STATUS_GEWEIGERD, STATUS_WACHT_OP_COMMIT
 from app.media.beslissen import Besluit
-from app.verificatie import VerificationResult
+from app.verificatie import (
+    AFGEKEURD,
+    GOEDGEKEURD,
+    ONBESLIST,
+    VerificationResult,
+    controleer_interleaving,
+    controleer_spoelbaarheid,
+)
 from app.vervanging import ReplacementError, file_sha256
 
 __all__ = [
@@ -31,10 +40,115 @@ __all__ = [
     "STATUS_GEWEIGERD",
     "STATUS_WACHT_OP_COMMIT",
     "remove_staging",
+    "hercontroleer",
+    "hercontroleer_wachtende",
     "stage_for_commit",
     "staging_dir",
     "sweep_orphan_staging",
 ]
+
+
+def _json(value: object) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return value
+    try:
+        parsed = json.loads(str(value or "{}"))
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _vingerafdruk(path: Path) -> str:
+    st = path.stat()
+    return f"{st.st_size}:{st.st_mtime_ns}:{st.st_ino}"
+
+
+def hercontroleer(database: Database, settings: Settings, job_id: int) -> tuple[str, str]:
+    """Spoel- en interleavecontrole op een klaargezet resultaat (job op ``wacht_op_commit``).
+
+    Geeft (uitkomst, toelichting): ``goedgekeurd``, ``afgekeurd`` of ``niet_vastgesteld``.
+    - afgekeurd (aantoonbare keyframe-, zoek- of interleavefout): eerst de status
+      ``geweigerd``, daarna de staging weg (stroom weg ertussen: de opstartsweep ruimt de map
+      op). Het origineel wordt nooit aangeraakt; ``remove_staging`` raakt alleen
+      ``<staging>/<job-id>``.
+    - niet_vastgesteld (lees-/time-outfout, bestand onbereikbaar): niets wijzigen, alleen een
+      WARNING; de job blijft wachten en vrijgeven blokkeert tot een nieuwe controle slaagt.
+    - goedgekeurd: vingerafdruk (grootte, mtime, inode) opslaan; een ongewijzigd bestand
+      wordt daarna niet opnieuw gelezen (snelle, idempotente herstart)."""
+    logger = logging.getLogger(__name__)
+    row = database.fetch_one("SELECT * FROM job WHERE id=? AND status=?",
+                             (job_id, STATUS_WACHT_OP_COMMIT))
+    if row is None:
+        return "niet_vastgesteld", "job wacht niet (meer) op vrijgave"
+    staged = Path(str(row["mg_staged_pad"] or ""))
+    report = _json(row["mg_verificatie"])
+    try:
+        # Voorvoegsel: een goedkeuring zonder interleavecontrole telt niet meer als gedaan.
+        vinger = "interleave:" + _vingerafdruk(staged)
+    except OSError as exc:
+        tekst = f"Spoelcontrole niet vastgesteld: klaargezet bestand onbereikbaar ({exc})"
+        logger.warning("Hercontrole job %s: %s", job_id, tekst)
+        return "niet_vastgesteld", tekst
+    if report.get("hercontrole_vingerafdruk") == vinger:
+        return "goedgekeurd", str(report.get("hercontrole_spoelen") or "")
+    snapshot = _json(row["mg_snapshot"])
+    probe = snapshot.get("probe") or {}
+    try:
+        duur: float | None = float(probe["duration"])
+    except (KeyError, TypeError, ValueError):
+        duur = None  # onbekend: controleer_spoelbaarheid leest de duur uit het bestand
+    uitslag = controleer_spoelbaarheid(staged, duur)
+    # MG-143: ook de interleaving; zo wordt een niet-afgewisseld 1.4.2-resultaat afgekeurd.
+    interleave = controleer_interleaving(staged, duur)
+    tekst = f"{uitslag.toelichting}; {interleave.toelichting}"
+    statussen = {uitslag.status, interleave.status}
+    goed = statussen == {GOEDGEKEURD}
+    if AFGEKEURD not in statussen and ONBESLIST in statussen:
+        logger.warning("Hercontrole job %s: %s; staging blijft staan", job_id, tekst)
+        return "niet_vastgesteld", tekst
+    report["hercontrole_spoelen"] = tekst
+    report["passed"] = bool(report.get("passed", True)) and goed
+    if goed:
+        report["hercontrole_vingerafdruk"] = vinger
+    database.execute("UPDATE job SET mg_verificatie=? WHERE id=?",
+                     (json.dumps(report, ensure_ascii=False), job_id))
+    verification = database.fetch_one("SELECT toelichting FROM verificatie WHERE job_id=?",
+                                      (job_id,))
+    if verification is not None and tekst not in str(verification["toelichting"] or ""):
+        database.execute(
+            "UPDATE verificatie SET toelichting=COALESCE(toelichting,'') || ? WHERE job_id=?",
+            (f"; {tekst}", job_id))
+    if goed:
+        logger.info("Hercontrole job %s: %s", job_id, tekst)
+        return "goedgekeurd", tekst
+    reden = f"Afgekeurd bij hercontrole: {tekst}"
+    logger.warning("Hercontrole job %s: %s", job_id, reden)
+    now = datetime.now(UTC).isoformat()
+    if database.execute("UPDATE job SET status=?,mg_afgehandeld_op=?,fout=? WHERE id=? AND "
+                        "status=?", (STATUS_GEWEIGERD, now, reden[:1000], job_id,
+                                     STATUS_WACHT_OP_COMMIT)):
+        database.execute(
+            "INSERT INTO auditlog(soort,onderwerp,oud,nieuw,tijd) VALUES ('mediaguard',?,?,?,?)",
+            (f"job {job_id}", STATUS_WACHT_OP_COMMIT, STATUS_GEWEIGERD, now))
+        remove_staging(settings, job_id)
+    return "afgekeurd", tekst
+
+
+async def hercontroleer_wachtende(database: Database, settings: Settings) -> dict[str, int]:
+    """Hercontrole bij de start, als achtergrondtaak: elke job in een eigen thread, een fout
+    bij één job stopt de rest niet en annuleren (stop) werkt tussen twee jobs."""
+    uitkomst = {"goedgekeurd": 0, "afgekeurd": 0, "niet_vastgesteld": 0}
+    rows = database.fetch_all("SELECT id FROM job WHERE status=? ORDER BY id",
+                              (STATUS_WACHT_OP_COMMIT,))
+    for row in rows:
+        try:
+            soort, _ = await asyncio.to_thread(hercontroleer, database, settings,
+                                               int(row["id"]))
+        except Exception:  # noqa: BLE001 - één job mag de overige niet stoppen
+            logging.getLogger(__name__).exception("Hercontrole job %s mislukt", row["id"])
+            soort = "niet_vastgesteld"
+        uitkomst[soort] += 1
+    return uitkomst
 
 
 def staging_dir(settings: Settings, job_id: int) -> Path:

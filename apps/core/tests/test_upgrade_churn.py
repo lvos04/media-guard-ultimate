@@ -19,8 +19,9 @@ def _iso(dt: datetime) -> str:
 
 def _seed(ctx) -> None:
     now = utcnow()
-    ctx.db.execute("INSERT OR IGNORE INTO instances(id,app,media_type,name,url,created_at,"
-                   "updated_at) VALUES ('sonarr-anime','sonarr','anime','Anime','http://x',?,?)",
+    ctx.db.execute("INSERT INTO instances(id,app,media_type,name,url,created_at,"
+                   "updated_at) VALUES ('sonarr-anime','sonarr','anime','Anime','http://x',?,?) "
+                   "ON CONFLICT DO NOTHING",
                    (now, now))
     ctx.db.execute("INSERT INTO lib_items(instance_id,kind,provider_id,title,monitored,"
                    "synced_at) VALUES ('sonarr-anime','series',5,'Elfenvuur',1,?)", (now,))

@@ -511,6 +511,14 @@ def create_mediaguard_router() -> APIRouter:
         except service.BridgeError as exc:
             raise _raise(exc) from exc
 
+    @router.post("/jobs/{job_id}/verify-staged")
+    async def verify_staged(job_id: int, request: Request) -> dict[str, Any]:
+        try:  # leest het hele bestand: buiten de event loop
+            return await asyncio.to_thread(
+                service.verify_staged, _db(request), _settings(request), job_id)
+        except service.BridgeError as exc:
+            raise _raise(exc) from exc
+
     @router.post("/jobs/{job_id}/rejected")
     async def rejected(job_id: int, request: Request, body: RejectRequest | None = None) -> Any:
         body = body or RejectRequest()

@@ -118,9 +118,7 @@ def sset(ctx: AppContext, server: ServerConf | int, name: str, value: Any) -> No
 
 
 def _table(ctx: AppContext) -> bool:
-    row = ctx.db.fetch_one("SELECT 1 FROM sqlite_master WHERE type='table' AND "
-                           "name='mediaserver_servers'")
-    return row is not None
+    return ctx.db.table_exists("mediaserver_servers")
 
 
 def legacy(ctx: AppContext) -> ServerConf | None:
@@ -222,7 +220,7 @@ def add(ctx: AppContext, kind: str, url: str, label: str | None, actor: str) -> 
     # actiegeschiedenis van een verwijderde (S-P2-600, R-TECH-3)
     n = ctx.db.fetch_one(
         "SELECT (SELECT COUNT(*) FROM mediaserver_servers) AS n, "
-        "MAX(COALESCE((SELECT MAX(id) FROM mediaserver_servers),1), "
+        "GREATEST(COALESCE((SELECT MAX(id) FROM mediaserver_servers),1), "
         "COALESCE((SELECT MAX(server_id) FROM mediaserver_server_results),1), "
         "COALESCE((SELECT MAX(server_id) FROM mediaserver_actions),1)) AS m, "
         "COALESCE((SELECT MAX(position) FROM mediaserver_servers),0) AS p")

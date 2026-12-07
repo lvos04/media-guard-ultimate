@@ -177,6 +177,7 @@ def test_ook_onverwachte_kernfout_krijgt_antwoordkop(app):
     assert response.headers[HEADER] == correlation
 
 
+@pytest.mark.sqlite_motor("SQLite-bestand van een nieuwer schema (PG: S5)")
 def test_herstelantwoord_krijgt_antwoordkop(nieuw_schema):  # noqa: F811
     app = create_app(Settings(data_dir=nieuw_schema.parent, start_background=False))
     correlation = str(uuid4())

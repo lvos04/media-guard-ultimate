@@ -646,9 +646,46 @@ print(json.dumps({
         "SELECT version FROM schema_migrations ORDER BY version")],
 }))
 """
+_DB_LEZEN_PG = r"""
+import hashlib, json, os
+from mediaguard.pg import status
+from mediaguard.pg.cluster import Cluster
+def h(c, sql):
+    rijen = [[bytes(v).hex() if isinstance(v, (bytes, memoryview)) else v for v in r]
+             for r in c.execute(sql)]
+    return hashlib.sha256(json.dumps(rijen).encode()).hexdigest()[:16] if rijen else None
+with status.verbind(Cluster.from_env(os.environ)) as c:
+    extra = c.execute("SELECT to_regclass('core.mediaserver_servers')").fetchone()[0]
+    print(json.dumps({
+        "geheim_server_1": h(c, "SELECT name,ciphertext,updated_at,updated_by FROM core.secrets "
+                                "WHERE name='mediaserver.api_key'"),
+        "geheimen": [r[0] for r in c.execute("SELECT name FROM core.secrets ORDER BY name")],
+        "instellingen": {r[0]: json.loads(r[1]) for r in c.execute(
+            "SELECT key,value_json FROM core.settings_values WHERE key IN "
+            "('mediaserver.kind','mediaserver.url') ORDER BY key")},
+        "meldingen": [list(r) for r in c.execute(
+            "SELECT severity,title FROM core.notifications ORDER BY id")],
+        "onafgeronde_instantiecontroles": [r[0] for r in c.execute(
+            "SELECT i.id FROM core.instances i LEFT JOIN core.system_state s "
+            "ON s.key='instance_alert:' || i.id WHERE i.archived=0 AND "
+            "(i.last_check_at IS NULL OR i.status='unknown' OR "
+            "(i.status IN ('offline','degraded') AND COALESCE((s.value_json::jsonb->>'nid')::bigint,0)=0) "
+            "OR (i.status='healthy' AND COALESCE((s.value_json::jsonb->>'nid')::bigint,0)<>0))")],
+        "extra_servers": [list(r) for r in c.execute(
+            "SELECT id,kind,label,enabled FROM core.mediaserver_servers ORDER BY id")]
+            if extra else None,
+        "migraties": [r[0] for r in c.execute(
+            "SELECT version FROM core.schema_migrations ORDER BY version")],
+    }))
+"""
 _BANEN = ("import json,sqlite3;c=sqlite3.connect('file:/config/encode/app.db?mode=ro',uri=True);"
           "print(json.dumps([list(r) for r in c.execute("
           "'SELECT baan,gepauzeerd,pauze_reden FROM worker_config ORDER BY baan')]))")
+
+
+_BANEN_PG = ("import json,os;from mediaguard.pg import status;from mediaguard.pg.cluster import Cluster;"
+             "c=status.verbind(Cluster.from_env(os.environ));print(json.dumps([list(r) for r in "
+             "c.execute('SELECT baan,gepauzeerd,pauze_reden FROM encode.worker_config ORDER BY baan')]))")
 
 
 class MediaGuard:
@@ -659,6 +696,7 @@ class MediaGuard:
         self.http = httpx.Client(base_url=MG, timeout=60)
         self.gestart = 0.0
         self.logs: dict[str, str] = {}
+        self.pg = False  # de kandidaat (1.4.0) draait op PostgreSQL; de live SQLite blijft dan staan
 
     def voorbereiden(self) -> None:
         import upgradebewijs
@@ -685,6 +723,7 @@ class MediaGuard:
     def start(self, image: str) -> None:
         lokaal = httpx.URL(MG).host
         publicatie = [] if INTERN else ["-p", f"{lokaal}:{MG_PORT}:30080"]
+        self.pg = image == KANDIDAAT
         docker("run", "-d", "--name", MG_NAAM, "--network", NETWERK,
                *publicatie, "-e", "TZ=UTC", "-e", f"MG_HOST={lokaal}",
                "-v", f"{MGDIR / 'config'}:/config", "-v", f"{MGDIR / 'work'}:/work",
@@ -736,13 +775,19 @@ class MediaGuard:
     def banen(self) -> list[list[Any]]:
         """De banen van de encoder (cpu/gpu): wachten ze met de reden 'Kijken: …'?"""
         return json.loads(docker("exec", "--user", f"{APP_UID}:{APP_UID}", MG_NAAM,
-                                 "/opt/venv/bin/python", "-c", _BANEN))
+                                 "/opt/venv/bin/python", "-c",
+                                 _BANEN_PG if self.pg else _BANEN))
 
     def db(self, *, volledige_jobs: bool = False) -> dict[str, Any]:
-        """Geheim, instellingen en meldingen uit de core-database (alleen lezen)."""
+        """Geheim, instellingen en meldingen uit de core-database (alleen lezen): SQLite bij de
+        vorige release, PostgreSQL (via de eigen verbinding van de kern) bij de kandidaat."""
         velden = "volledig" if volledige_jobs else "identiteit"
         draait = docker("inspect", "-f", "{{.State.Running}}", MG_NAAM, check_=False) == "true"
-        if draait:
+        if self.pg:
+            assert draait, "PostgreSQL leest alleen terwijl de kandidaat draait"
+            uit = docker("exec", "--user", f"{APP_UID}:{APP_UID}", MG_NAAM,
+                         "/opt/venv/bin/python", "-c", _DB_LEZEN_PG)
+        elif draait:
             uit = docker("exec", "--user", f"{APP_UID}:{APP_UID}", MG_NAAM,
                          "/opt/venv/bin/python", "-c", _DB_LEZEN,
                          "/config/core/mediaguard.db", velden)
@@ -934,7 +979,9 @@ def test_b2_upgrade_emby_blijft_gevolgd_zonder_handeling(servers: dict[str, Any]
           na["geheim_server_1"] == voor["geheim_server_1"]
           and na["instellingen"] == voor["instellingen"] and na["geheimen"] == voor["geheimen"],
           {"voor": voor, "na": na})
-    verwacht = sorted(p.stem for p in (ROOT / "apps/core/mediaguard/migrations").glob("*.sql"))
+    # PostgreSQL kent de SQLite-migraties tot 157 (overgenomen bij de omzetting) plus 200_basis
+    verwacht = sorted(p.stem for d in ("migrations", "migrations_pg/core")
+                      for p in (ROOT / "apps/core/mediaguard" / d).glob("*.sql"))
     servermigratie = "150_mediaserver_servers"
     releasefixture = ROOT / "tests/fixtures/aio" / f"core-{VORIGE_VERSIE}.json"
     releaseschema = json.loads(releasefixture.read_text("utf-8"))["schema_versions"]
@@ -1265,9 +1312,9 @@ def controleer_loggeheimen(geheimen: dict[str, str], teksten: dict[str, str]) ->
 
 def test_b9_niets_gelekt_en_nette_stop(servers: dict[str, Any]) -> None:
     emby, jf = servers["emby"], servers["jellyfin"]
+    na = mg.db()  # PostgreSQL leest alleen zolang de kandidaat draait
     code = mg.stop("kandidaat")
     check("kandidaat stopt netjes (exitcode 0)", code == "0", code)
-    na = mg.db()
     check("aan het eind: geheim van Emby byte-gelijk aan vóór de upgrade, soort en adres terug",
           na["geheim_server_1"] == STATE["db_voor"]["geheim_server_1"]
           and na["instellingen"] == STATE["db_voor"]["instellingen"], na)

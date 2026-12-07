@@ -209,6 +209,34 @@ def test_bezet_mapslot_geeft_binnen_5_s_een_503_en_schrijft_niets(
         ("post", "/api/jobs/opnieuw-plannen", {"ids": [rejected], "baan": "gpu"}),
     ]
     before = _snapshot(database)
+    if database.dialect == "postgresql":
+        # PG (ontwerp §2.8): geen mapslot meer. Houdt een ander proces het bestandswerk-slot
+        # vast, dan gaan deze routes (alleen het schrijfslot) gewoon en direct door.
+        import psycopg
+
+        from app.db import LOCK_KEY_ENCODE_FILES, LOCK_KEY_ENCODE_WRITE
+
+        # Houdt een ander proces het schrijfslot vast, dan begrensd 503 zoals op SQLite.
+        with psycopg.connect(database.dsn, autocommit=True) as pg_holder:
+            pg_holder.execute("SELECT pg_advisory_lock(%s)", (LOCK_KEY_ENCODE_WRITE,))
+            for method, url, body in calls:
+                start = time.monotonic()
+                response = client.request(method.upper(), url, json=body, headers=HEADERS)
+                elapsed = time.monotonic() - start
+                assert response.status_code == 503, (url, response.text)
+                assert "bezig met onderhoud" in response.text
+                assert elapsed < 9, (url, elapsed)
+        assert _snapshot(database) == before
+        with psycopg.connect(database.dsn, autocommit=True) as pg_holder:
+            pg_holder.execute("SELECT pg_advisory_lock(%s)", (LOCK_KEY_ENCODE_FILES,))
+            for method, url, body in calls:
+                start = time.monotonic()
+                response = client.request(method.upper(), url, json=body, headers=HEADERS)
+                assert response.status_code == 200, (url, response.text)
+                assert time.monotonic() - start < 2, url
+        for job_id in jobs:
+            assert _plan(database, job_id) == ("wacht", "gpu", "av1_qsv", "gpu", None)
+        return
     holder = os.open(database.path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(holder, fcntl.LOCK_EX)
@@ -277,6 +305,33 @@ def test_naar_gpu_vervangt_de_achtergebleven_wachtende_cpu_job_van_hetzelfde_bes
         "AND status IN ('wacht','bezig','verifieren','wacht_op_commit')", (afgekeurd,))
     assert [int(r["id"]) for r in actief] == [afgekeurd]
     assert file_sha256(source) == before
+
+
+def test_naar_gpu_schrijft_herplan_en_vervanging_in_een_transactie(
+    mg_client: MgClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MG-140 S5: start de te vervangen job vlak vóór het schrijven, dan geeft "Naar GPU" 409
+    en blijft ook het herplan van de afgekeurde job weg (voorheen al gecommit)."""
+    client, database, configured = mg_client
+    afgekeurd, wachtend, _source = _afgekeurd_naast_wachtende_cpu(
+        client, database, configured, "eentransactie")
+    _gpu_on(client, monkeypatch)
+    voor = _plan(database, afgekeurd)
+    from app import api as api_module
+
+    def start_intussen(_pid: int | None) -> bool:
+        database.execute("UPDATE job SET percent=5 WHERE id=?", (wachtend,))
+        return False
+
+    monkeypatch.setattr(api_module, "media_process_alive", start_intussen)
+    response = client.post("/api/jobs/opnieuw-plannen",
+                           json={"ids": [afgekeurd], "baan": "gpu"}, headers=HEADERS)
+    assert response.status_code == 200, response.text
+    overgeslagen = response.json()["overgeslagen"]
+    assert overgeslagen and "intussen gestart" in str(overgeslagen), response.json()
+    assert _plan(database, afgekeurd) == voor  # niets half geschreven
+    oud = database.fetch_one("SELECT status,percent FROM job WHERE id=?", (wachtend,))
+    assert oud is not None and oud["status"] == "wacht" and oud["percent"] == 5
 
 
 def test_wachtende_cpu_job_met_voortgang_of_andere_afgekeurde_job_blijft_blokkeren(

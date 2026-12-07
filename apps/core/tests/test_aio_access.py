@@ -38,11 +38,13 @@ def test_alle_envpaden_vallen_binnen_de_allowlist(tmp_path):
     env = {"MG_AIO_CONFIG": str(config), "MG_AIO_WORK": str(tmp_path / "werk"),
            "MG_AIO_DATA": str(tmp_path / "data")}
     diensten = [s for s in aio.build_specs(env) if s.restricted_roots]
-    assert {s.name for s in diensten} == {*FORK_NAMES, "encode", "hookguard", "web"}
+    assert {s.name for s in diensten} == {*FORK_NAMES, "encode", "hookguard", "web", "postgres"}
     for spec in diensten:
         allowed = aio_access.config_access(config, spec.name)
         if spec.name == "encode":
             allowed.append(config / "secrets" / "internal")  # alleen-lezen regel
+        if spec.name in {"encode", "hookguard"}:
+            allowed.append(config / "secrets" / spec.name)  # alleen-lezen passfile
         for path in _config_paths(spec, config):
             if path.is_relative_to(config / "core"):
                 continue  # privé: alleen de bestaande alleen-lezen kernregels gelden daar
@@ -77,6 +79,10 @@ def appdata(tmp_path):
         "log": config / "logs" / "core.log",
         "token": config / "secrets" / "internal" / "token",
         "kern": config / "core" / "mediaguard.db",
+        "pgdata": config / "core" / "postgres" / "18" / "data" / "PG_VERSION",
+        "pg-admin": config / "secrets" / "core" / "pg-admin",
+        "pg-encode": config / "secrets" / "encode" / "pg",
+        "pg-hookguard": config / "secrets" / "hookguard" / "pg",
         **{fork: config / fork / "config.xml" for fork in FORK_NAMES},
     }
     for path in files.values():
@@ -87,16 +93,20 @@ def appdata(tmp_path):
     return config, files, env
 
 
-@pytest.mark.parametrize("dienst", [*FORK_NAMES, "encode", "hookguard", "web"])
+@pytest.mark.parametrize("dienst", [*FORK_NAMES, "encode", "hookguard", "web", "postgres"])
 def test_dienst_opent_alleen_eigen_appdata(appdata, dienst):
     config, files, env = appdata
     spec = next(s for s in aio.build_specs(env) if s.name == dienst)
     if dienst in FORK_NAMES:
         allowed, eigen = {dienst}, config / dienst
     elif dienst == "encode":
-        allowed, eigen = {"token", "secrets.key", "app.db", "log", "kern"}, config / "encode"
+        allowed = {"token", "secrets.key", "app.db", "log", "kern", "pg-encode"}
+        eigen = config / "encode"
     elif dienst == "hookguard":
-        allowed, eigen = {"kern"}, None  # bestaande alleen-lezen schemavoorcontrole
+        allowed, eigen = {"kern", "pg-hookguard"}, None  # kern: bestaande schemavoorcontrole
+    elif dienst == "postgres":
+        # alleen de eigen datamap: niet de kerndatabase, niet de geheimen (MG-140 §2.3)
+        allowed, eigen = {"pgdata"}, config / "core" / "postgres" / "18" / "data"
     else:
         allowed, eigen = set(), None
     paden = [str(p) for p in files.values()]

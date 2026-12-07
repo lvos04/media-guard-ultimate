@@ -15,16 +15,56 @@ from contextlib import contextmanager
 import pytest
 from fastapi.testclient import TestClient
 
-from mediaguard import hookguard, mobile
+from mediaguard import hookguard, mobile, schema
 from mediaguard.api import system
 from mediaguard.app import create_app
 from mediaguard.auth import Principal
+from mediaguard.db import LOCK_KEY_CORE_WRITE, PgDatabase
 
 ROUTE = "/api/v1/system/emergency-stop"
 CONTROL = "/api/v1/app/control"
 ADMIN = Principal(username="admin", role="admin")
 HUB = Principal(username="apikey:hub", role="viewer", machine=True,
                 scopes=("emergency_stop:on",))
+
+
+@contextmanager
+def _ander_proces_schrijft(ctx):  # type: ignore[no-untyped-def]
+    """Een onafhankelijke verbinding neemt het schrijfslot van de kern zonder te wachten.
+
+    SQLite: BEGIN IMMEDIATE op het bestand. PostgreSQL (MG-140 S3b): het advisory-slot van
+    de schrijver. Is het slot bezet, dan faalt dit direct, net als ``timeout=0``.
+    """
+    if isinstance(ctx.db, PgDatabase):
+        import psycopg
+
+        with psycopg.connect(ctx.db.dsn) as conn:
+            if not conn.execute("SELECT pg_try_advisory_xact_lock(%s)",
+                                (LOCK_KEY_CORE_WRITE,)).fetchone()[0]:
+                raise sqlite3.OperationalError("database is locked")
+            yield
+            conn.rollback()
+    else:
+        with sqlite3.connect(ctx.db.path, timeout=0) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            yield
+
+
+@contextmanager
+def _wacht_niet(ctx, monkeypatch):  # type: ignore[no-untyped-def]
+    """De eigen schrijver wacht (bijna) niet op een slot van een ander proces."""
+    if isinstance(ctx.db, PgDatabase):
+        with monkeypatch.context() as m:
+            m.setattr(schema, "LOCK_TIMEOUT_S", 1.0)  # lock_timeout '1s'; 0 zou eindeloos zijn
+            yield
+        return
+    conn = ctx.db._connect()
+    timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+    conn.execute("PRAGMA busy_timeout=0")
+    try:
+        yield
+    finally:
+        conn.execute(f"PRAGMA busy_timeout={timeout}")
 
 
 @pytest.fixture
@@ -191,9 +231,9 @@ def test_noodstoptransactie_wordt_bij_fout_vrijgegeven(  # type: ignore[no-untyp
     assert not ctx.db._connect().in_transaction
     assert ctx.state_get("emergency_stop") == voor
     assert hookguard.flag_path(ctx).read_bytes() == vlag
-    # Onafhankelijke SQLite-verbinding: een achtergebleven schrijfslot faalt direct.
-    with sqlite3.connect(ctx.db.path, timeout=0) as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    # Onafhankelijke verbinding: een achtergebleven schrijfslot faalt direct.
+    with _ander_proces_schrijft(ctx):
+        pass
     assert _aan(ctx, ADMIN, ROUTE, "Volgende poging")["reason"] == "Volgende poging"
 
 
@@ -206,27 +246,20 @@ def test_vlagfout_laat_geen_vergrendeling_achter(ctx, monkeypatch):  # type: ign
     with monkeypatch.context() as m:
         m.setattr(Path, "write_text", fout)
         assert hookguard.write_flag(ctx) is False
-    with sqlite3.connect(ctx.db.path, timeout=0) as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with _ander_proces_schrijft(ctx):
+        pass
     assert hookguard.write_flag(ctx)
 
 
-def test_vlag_databasefout_is_niet_fataal_en_wordt_ingehaald(ctx, caplog):  # type: ignore[no-untyped-def]
+def test_vlag_databasefout_is_niet_fataal_en_wordt_ingehaald(ctx, caplog, monkeypatch):  # type: ignore[no-untyped-def]
     """Een onafhankelijke schrijver blokkeert alleen de vlag, zonder wachttijd."""
     assert hookguard.write_flag(ctx)
     vlag_voor = hookguard.flag_path(ctx).read_bytes()
     ctx.state_set("emergency_stop", {"active": True, "reason": "Onderhoud"})
-    conn = ctx.db._connect()
-    timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
-    conn.execute("PRAGMA busy_timeout=0")
-    try:
-        with sqlite3.connect(ctx.db.path, timeout=0) as schrijver:
-            schrijver.execute("BEGIN IMMEDIATE")
-            with caplog.at_level(logging.WARNING):
-                assert hookguard.write_flag(ctx) is False
-            assert hookguard.flag_path(ctx).read_bytes() == vlag_voor
-    finally:
-        conn.execute(f"PRAGMA busy_timeout={timeout}")
+    with _wacht_niet(ctx, monkeypatch), _ander_proces_schrijft(ctx):
+        with caplog.at_level(logging.WARNING):
+            assert hookguard.write_flag(ctx) is False
+        assert hookguard.flag_path(ctx).read_bytes() == vlag_voor
     waarschuwingen = [r for r in caplog.records if r.name == hookguard.__name__]
     assert len(waarschuwingen) == 1
     assert waarschuwingen[0].levelno == logging.WARNING
@@ -264,15 +297,8 @@ def test_vastgelegde_noodstop_blijft_werken_bij_vlagfout(  # type: ignore[no-unt
             with monkeypatch.context() as m:
                 m.setattr(hookguard.Path, "write_text", schrijffout)
                 return origineel(c)
-        conn = c.db._connect()
-        timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
-        conn.execute("PRAGMA busy_timeout=0")
-        try:
-            with sqlite3.connect(c.db.path, timeout=0) as schrijver:
-                schrijver.execute("BEGIN IMMEDIATE")
-                return origineel(c)
-        finally:
-            conn.execute(f"PRAGMA busy_timeout={timeout}")
+        with _wacht_niet(c, monkeypatch), _ander_proces_schrijft(c):
+            return origineel(c)
 
     verzoek = TestClient(app, raise_server_exceptions=False)
     try:
@@ -332,8 +358,8 @@ def test_geen_noodstopslot_tijdens_publiceren_of_wekken(ctx, monkeypatch):  # ty
 
     def controle(*args, **kwargs):
         assert not ctx.db._connect().in_transaction
-        with sqlite3.connect(ctx.db.path, timeout=0) as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with _ander_proces_schrijft(ctx):
+            pass
         controles.append(True)
 
     monkeypatch.setattr(ctx.events, "publish", controle)
@@ -364,9 +390,18 @@ else:
 finally:
     conn.close()
 """
+    doel = str(ctx.db.path)
+    if isinstance(ctx.db, PgDatabase):  # MG-140 S3b: het schrijfslot van de kern op PostgreSQL
+        script = f"""
+import psycopg, sys
+with psycopg.connect(sys.argv[1]) as conn:
+    vrij = conn.execute('SELECT pg_try_advisory_xact_lock(%s)', ({LOCK_KEY_CORE_WRITE},))
+    print('vrij' if vrij.fetchone()[0] else 'bezet')
+"""
+        doel = ctx.db.dsn
 
     def controle():
-        r = subprocess.run([sys.executable, "-c", script, str(ctx.db.path)],
+        r = subprocess.run([sys.executable, "-c", script, doel],
                            capture_output=True, text=True, timeout=10, check=True)
         assert r.stdout.strip() == "bezet", "Een ander proces kan de noodstop overschrijven"
         controles.append(True)

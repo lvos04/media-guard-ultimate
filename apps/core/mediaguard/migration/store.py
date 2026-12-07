@@ -59,10 +59,10 @@ def create_run(ctx: AppContext, name: str, source_ids: list[str], options: dict[
                actor: str) -> int:
     now = utcnow()
     with ctx.db.transaction() as conn:
-        cur = conn.execute("INSERT INTO migration_runs(name,status,options_json,created_at,"
-                           "created_by,updated_at) VALUES (?,?,?,?,?,?)",
-                           (name, "active", dumps(options), now, actor, now))
-        run_id = int(cur.lastrowid or 0)
+        run_id = ctx.db.execute_insert(
+            "INSERT INTO migration_runs(name,status,options_json,created_at,"
+            "created_by,updated_at) VALUES (?,?,?,?,?,?)",
+            (name, "active", dumps(options), now, actor, now))
         for sid in source_ids:
             conn.execute("INSERT INTO migration_mappings(run_id,source_id,updated_at) "
                          "VALUES (?,?,?)", (run_id, sid, now))

@@ -39,6 +39,10 @@ _ABS_PATTERNS = (re.compile(r"\s-\s(\d{1,4})(?:v\d)?(?=[\s\[(._-]|$)"),
                  re.compile(r"\[(\d{2,4})(?:v\d)?\]"),
                  re.compile(r"(?<![sS\d])[eE#](\d{2,4})(?:v\d)?(?=[\s\[(._-]|$)"))
 _SE = re.compile(r"[sS]\d{1,2}[eE]\d{1,3}")
+_SEASON_MARK = re.compile(r"(?i)(?:\bS|\bseason\s*)(\d{1,2})\b"
+                          r"|\b(\d{1,2})(?:st|nd|rd|th)\s+season\b")
+_NUMBER_KEYS = ("absoluteEpisodeNumber", "sceneAbsoluteEpisodeNumber", "episodeNumber",
+                "sceneEpisodeNumber")
 
 
 def is_id_match_block(messages: list[str]) -> bool:
@@ -74,6 +78,73 @@ def absolute_number(path: str) -> int | None:
     return None
 
 
+def _fits_number(ids: list[int], number: int | None,
+                 by_id: dict[int, dict[str, Any]]) -> bool | None:
+    """Past het nummer uit de bestandsnaam bij deze afleveringen: absoluut (#57), per seizoen
+    ('S2 - 06' = S02E06) of in scene-nummering (XEM)? False alleen als het aantoonbaar niet
+    past; None = geen nummer, aflevering onbekend of (nog) geen absoluut nummer bekend."""
+    eps = [by_id.get(i) for i in ids]
+    if number is None or not eps or any(e is None for e in eps):
+        return None
+    if any(number in {e.get(k) for k in _NUMBER_KEYS} for e in eps if e is not None):
+        return True
+    if any(e.get("absoluteEpisodeNumber") is None for e in eps if e is not None):
+        return None
+    return False
+
+
+def _explained(ids: list[int], number: int | None, stem: str,
+               by_id: dict[int, dict[str, Any]], published: Any = None,
+               margin: Any = None) -> bool:
+    """Verklaart Sonarr's scene-mapping (XEM) of een seizoensmarkering in de naam ('S2 - 06',
+    'Season 2 - 06') waarom het nummer bij deze aflevering hoort? Dan is er geen twijfel.
+    Een seizoensmarkering telt alleen als de release aantoonbaar niet ouder is dan de
+    uitzending (oude releases dragen de oude seizoensindeling, bv. 'S2' = nu S01E57)."""
+    from mediaguard.hooks.service import _utc
+
+    eps = [by_id.get(i) for i in ids]
+    if number is None or not eps or any(e is None for e in eps):
+        return False
+    if any(e.get("sceneAbsoluteEpisodeNumber") == number for e in eps if e is not None):
+        return True
+    m = _SEASON_MARK.search(stem)
+    season = int(m.group(1) or m.group(2)) if m else None
+    airs = [_utc(e.get("airDateUtc")) for e in eps if e is not None]
+    fresh = (published is not None and margin is not None and all(airs)
+             and published >= min(a for a in airs if a) - margin)
+    return fresh and season is not None and all(
+        e.get("seasonNumber") == season and e.get("episodeNumber") == number
+        for e in eps if e is not None)
+
+
+def _published(ctx: AppContext, instance_id: str, download_id: str) -> Any:
+    """Publicatiemoment dat pre-grab voor deze download vastlegde (None = onbekend)."""
+    from mediaguard.hooks.service import _grab_published
+
+    row = ctx.db.fetch_one(
+        "SELECT release_title FROM release_provenance WHERE instance_id=? AND download_id=? "
+        "AND event_type='Grab' ORDER BY id DESC LIMIT 1", (instance_id, download_id))
+    return _grab_published(ctx, instance_id, row["release_title"]) if row else None
+
+
+def _ep_label(ep: dict[str, Any] | None, eid: int) -> str:
+    if not ep:
+        return f"aflevering-id {eid}"
+    label = f"S{int(ep.get('seasonNumber') or 0):02d}E{int(ep.get('episodeNumber') or 0):02d}"
+    return label + (f" (#{ep['absoluteEpisodeNumber']})" if ep.get("absoluteEpisodeNumber")
+                    else "")
+
+
+def _no_candidate_reason(parsed: list[int], by_abs: list[int], number: int | None,
+                         by_id: dict[int, dict[str, Any]]) -> str:
+    if number is not None and parsed and by_abs and parsed != by_abs:
+        named = ", ".join(_ep_label(by_id.get(i), i) for i in by_abs)
+        meant = ", ".join(_ep_label(by_id.get(i), i) for i in parsed)
+        return (f"bestandsnaam noemt nummer {number} ({named}), de download is gegrabd voor "
+                f"{meant}: verkeerde aflevering, niet geïmporteerd")
+    return "aflevering niet eenduidig te bepalen"
+
+
 async def _episodes(client: Any, series_id: int) -> list[dict[str, Any]]:
     return await client.get("episode", seriesId=series_id) or []
 
@@ -85,16 +156,20 @@ def _file_payload(item: dict[str, Any], download_id: str) -> dict[str, Any]:
 
 
 async def _sonarr_files(ctx: AppContext, client: Any, videos: list[dict[str, Any]],
-                        download_id: str, series_id: Any, allowed: set[int]
-                        ) -> tuple[list[dict[str, Any]], list[str]]:
+                        download_id: str, series_id: Any, allowed: set[int],
+                        instance_id: str) -> tuple[list[dict[str, Any]], list[str]]:
     """Per videobestand de afleveringen bepalen. (te importeren, overgeslagen-redenen)."""
     from mediaguard.delivery import ai
+    from mediaguard.hooks.service import _margin
+    from mediaguard.policy.profiles import build_chain
 
     sid = series_id or next(((v.get("series") or {}).get("id") for v in videos
                              if (v.get("series") or {}).get("id")), None)
     if not sid:
         return [], ["serie onbekend"]
     sid = int(sid)
+    published = _published(ctx, instance_id, download_id)
+    margin = _margin(ctx, build_chain(instance_id=instance_id, series_id=sid))
     eps_cache: list[dict[str, Any]] | None = None
     files: list[dict[str, Any]] = []
     skipped: list[str] = []
@@ -117,28 +192,50 @@ async def _sonarr_files(ctx: AppContext, client: Any, videos: list[dict[str, Any
                 eps_cache = await _episodes(client, sid)
             by_abs = [int(e["id"]) for e in eps_cache
                       if e.get("absoluteEpisodeNumber") == absn]
-        candidates: list[list[int]] = []
-        for c in (parsed, by_abs):
-            if c and c not in candidates and (not allowed or set(c) <= allowed):
-                candidates.append(c)
-        if len(candidates) == 1:
-            chosen = candidates[0]
-        elif not candidates:
-            skipped.append(f"{name}: aflevering niet eenduidig te bepalen")
+        by_id = {int(e["id"]): e for e in eps_cache or [] if e.get("id")}
+        stem = name.rsplit(".", 1)[0]
+        cands = [c for c in (parsed, by_abs) if c]
+        if len(cands) == 2 and cands[0] == cands[1]:
+            cands = cands[:1]
+        fit = {tuple(c): _fits_number(c, absn, by_id) for c in cands}
+        # het nummer in de naam sluit een kandidaat uit vóór de grab-filter, anders verdwijnt
+        # de tegenspraak ('Black Clover - 57' gegrabd als S02E06 = #176)
+        viable = [c for c in cands if fit[tuple(c)] is not False]
+        sure = [c for c in viable if _explained(c, absn, stem, by_id, published, margin)]
+        if len(viable) > 1 and len(sure) == 1:
+            viable = sure
+        # twijfel: meer kandidaten passen, of Sonarr's parse viel af en een andere bleef over
+        doubt = len(viable) > 1 or (bool(parsed) and fit.get(tuple(parsed)) is False
+                                    and bool(viable))
+        eligible = [c for c in viable if not allowed or set(c) <= allowed]
+        if not eligible:
+            skipped.append(f"{name}: " + _no_candidate_reason(parsed, by_abs, absn, by_id))
             continue
+        if not doubt:
+            chosen = eligible[0]
         else:
-            labels = [",".join(map(str, c)) for c in candidates]
+            labels = [",".join(map(str, c)) for c in eligible]
             dec = await ai.decide(
                 ctx, "manual_import",
-                f"Bij welke aflevering(en) hoort '{name}'? (Sonarr-parse of absoluut nummer)",
+                f"Bij welke aflevering(en) hoort '{name}'? Het nummer {absn} in de naam kan "
+                "absoluut, per seizoen of in scene-nummering geteld zijn.",
                 labels + ["overslaan"],
-                {"bestand": name, "sonarr": parsed, "absoluut": absn, "toegestaan":
-                 sorted(allowed)}, fallback="overslaan",
-                fallback_reason_nl="Sonarr-parse en absoluut nummer spreken elkaar tegen")
+                {"bestand": name, "nummer_in_naam": absn, "toegestaan": sorted(allowed),
+                 "sonarr_parse": [_ep_label(by_id.get(i), i) for i in parsed],
+                 "kandidaten": {",".join(map(str, c)): [_ep_label(by_id.get(i), i) for i in c]
+                                for c in cands}},
+                fallback="overslaan",
+                fallback_reason_nl="Sonarr-parse en nummer in de naam spreken elkaar tegen; "
+                                   "niet geïmporteerd, MediaGuard probeert het later opnieuw")
             if dec.choice == "overslaan":
                 skipped.append(f"{name}: {dec.reason_nl}")
                 continue
-            chosen = candidates[labels.index(dec.choice)]
+            chosen = eligible[labels.index(dec.choice)]
+            # lijstcontrole: de gekozen aflevering(en) moeten bestaan en bij het nummer passen
+            if any(i not in by_id for i in chosen) or fit[tuple(chosen)] is not True:
+                skipped.append(f"{name}: AI-keuze past niet bij de afleveringslijst of bij "
+                               f"nummer {absn} in de naam; niet geïmporteerd")
+                continue
         if used & set(chosen):
             skipped.append(f"{name}: aflevering komt dubbel voor in de download")
             continue
@@ -300,7 +397,7 @@ async def try_import(ctx: AppContext, instance_id: str, download_id: str, *,
         else:
             allowed = {int(e) for e in episode_ids or []}
             files, skipped = await _sonarr_files(ctx, client, videos, download_id, series_id,
-                                                 allowed)
+                                                 allowed, instance_id)
             if not files:
                 return {"imported": False, "count": 0,
                         "reason_nl": "; ".join(skipped)[:400] or "niets te importeren",

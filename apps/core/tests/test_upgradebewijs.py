@@ -93,6 +93,7 @@ def test_fixture_heeft_het_schema_van_deze_versie_ui_rondes_wijzigen_geen_datamo
 
 
 # -- de upgrade met de core van nu ---------------------------------------------------------------
+@pytest.mark.sqlite_motor("migreert SQLite-releasefixture in een app-context")
 def test_upgrade_van_de_vorige_release_verliest_niets(tmp_path: Path, monkeypatch) -> None:
     from fastapi.testclient import TestClient
 
@@ -145,6 +146,7 @@ def test_upgrade_van_de_vorige_release_verliest_niets(tmp_path: Path, monkeypatc
 
 
 
+@pytest.mark.sqlite_motor("vult lege SQLite mediaguard.db vanuit upgradebewijs")
 def test_vul_vult_een_lege_database_inert(tmp_path: Path) -> None:
     from mediaguard.app import create_app
     from mediaguard.config import load_settings
@@ -223,6 +225,7 @@ def _app_op_fixture(tmp_path: Path) -> Any:
     return create_app(settings)
 
 
+@pytest.mark.sqlite_motor("controleert SQLite-releasefixture overstap")
 def test_fixture_overstap_is_consistent_en_de_nazorg_is_al_gedaan(tmp_path: Path) -> None:
     """Vervolgpunt S-P2-600 ('job 26 mislukt' in de contracttest): de nazorg na de overstap
     faalde op de fixture met ``assert row is not None`` (migration/cutover.py, post_audit), omdat
@@ -249,6 +252,7 @@ def test_fixture_overstap_is_consistent_en_de_nazorg_is_al_gedaan(tmp_path: Path
         ctx.db.close()
 
 
+@pytest.mark.sqlite_motor("make-aio-fixture bouwt SQLite-releasefixture")
 def test_make_aio_fixture_maakt_dezelfde_soort_fixture(tmp_path: Path) -> None:
     """Het gereedschap voor de volgende fixture (na een release) doet hetzelfde als de
     aangevulde 1.2.2-fixture: open werk in de metadata en in de database, en een voltooide
@@ -804,6 +808,8 @@ class _NepPoort(ub.Poort):
             assert als == str(ub.APP_UID)
             self.mediaserver_ingesteld = True
             return ""
+        if "pg-info" in cmd:  # SQLite-identiteit vóór de kandidaat (MG-140)
+            return json.dumps(ub.token_info(self.werk / "config"))
         assert "vul" in cmd, cmd
         return json.dumps({"profiel": "encode", "toegevoegd": {"job": 2}, "niet_gevuld": {}})
 
@@ -843,7 +849,7 @@ def _nep_poort(tmp_path: Path, wijzig: dict[str, Any] | None = None) -> tuple[li
 
     args = argparse.Namespace(
         vorige="ghcr.io/x/y:1-aio@sha256:" + "a" * 64, vorige_versie=VORIGE["versie"],
-        nieuw="kandidaat", versie="9.9.9", fixtures=str(FIXTURES),
+        nieuw="kandidaat", versie="1.3.9", fixtures=str(FIXTURES),
         uitzonderingen=str(FIXTURES / "upgradebewijs-uitzonderingen.json"),
         werkmap=str(tmp_path / "werk"), poort=1, timeout=1, stop_timeout=1, rapport=None,
         bewaar=False)
@@ -920,7 +926,7 @@ def test_poort_toont_bij_terugzetten_de_vergelijking_per_tabel(tmp_path: Path) -
     gevulde tabel er met vóór en na, net als bij de upgrade, plus de toegepaste uitzonderingen."""
     fouten, tekst = _nep_poort(tmp_path)
     assert fouten == [], fouten
-    upgrade = _sectie(tekst, f"Upgradebewijs {VORIGE['versie']} → 9.9.9")
+    upgrade = _sectie(tekst, f"Upgradebewijs {VORIGE['versie']} → 1.3.9")
     terug = _sectie(tekst, "Terugzetten (vorige image + snapshot)")
     for sectie in (upgrade, terug):
         assert "**Uitkomst:** ✅ niets verloren" in sectie
@@ -939,7 +945,7 @@ def test_poort_meldt_het_open_werk_na_upgrade_en_terugzetten(tmp_path: Path) -> 
     fouten, tekst = _nep_poort(tmp_path)
     assert fouten == [], fouten
     regel = f"Open overdrachten (mediaserver_pending zonder done_at): vóór {n}, na {n}."
-    assert regel in _sectie(tekst, f"Upgradebewijs {VORIGE['versie']} → 9.9.9")
+    assert regel in _sectie(tekst, f"Upgradebewijs {VORIGE['versie']} → 1.3.9")
     assert regel in _sectie(tekst, "Terugzetten (vorige image + snapshot)")
 
 

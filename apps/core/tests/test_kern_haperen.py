@@ -98,14 +98,15 @@ def test_webhook_wacht_op_een_trage_schemacontrole_in_plaats_van_503(
     app = create_app(settings)
     ctx = app.state.ctx
     ctx.set_hook_key("radarr-films", "proef-sleutel")
-    echt = Database.check_schema
+    db_klasse = type(ctx.db)
+    echt = db_klasse.check_schema
 
-    def traag(self: Database) -> bool:
+    def traag(self) -> bool:
         time.sleep(1.0)  # gedegradeerde opslag
         return echt(self)
 
     with TestClient(app) as client:
-        monkeypatch.setattr(Database, "check_schema", traag)
+        monkeypatch.setattr(db_klasse, "check_schema", traag)
         r = client.post("/api/v1/hooks/arr-webhook/radarr-films",
                         json={"eventType": "Grab", "movie": {"id": 7, "title": "Proef"},
                               "release": {"releaseTitle": "Proef.2020.1080p"},
@@ -117,7 +118,7 @@ def test_webhook_wacht_op_een_trage_schemacontrole_in_plaats_van_503(
         r = client.post("/api/v1/hooks/pre-grab", json={"instance_id": "radarr-films"},
                         headers={"X-MediaGuard-Hook-Key": "proef-sleutel"})
         assert r.status_code == 503
-        monkeypatch.setattr(Database, "check_schema", echt)
+        monkeypatch.setattr(db_klasse, "check_schema", echt)
     assert ctx.db.fetch_one("SELECT event_type FROM import_events WHERE download_id='PROEF1'")[
         "event_type"] == "Grab"
     ctx.db.close()

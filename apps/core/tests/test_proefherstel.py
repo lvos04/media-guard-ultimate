@@ -22,6 +22,8 @@ from mediaguard.config import load_settings
 from mediaguard.connector import backups
 from mediaguard.maintenance import bundle, preupdate
 
+pytestmark = pytest.mark.sqlite_motor("SQLite herstelset/bundel; PG in test_backup_pg.py")
+
 
 @pytest.fixture
 def settings(tmp_path, monkeypatch):

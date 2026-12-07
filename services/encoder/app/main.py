@@ -22,7 +22,15 @@ from app.ai_controller import AiController, reconcile_safety_fingerprint
 from app.api import create_api_router
 from app.config import ConfigError, Settings, settings
 from app.cpubudget import unify_cpu_percent
-from app.db import SCHEMA_MESSAGE, SCHEMA_REASON, Database, FolderLockTimeout, SchemaTooNew
+from app.db import (
+    SCHEMA_MESSAGE,
+    SCHEMA_REASON,
+    Busy,
+    Database,
+    FolderLockTimeout,
+    SchemaTooNew,
+    open_database,
+)
 from app.health import dependency_report
 from app.integraties import IntegrationMonitor
 from app.live import clients_connected, register_websocket
@@ -36,7 +44,7 @@ from app.mediaguard.capabilities import (
     honest_dependencies,
 )
 from app.mediaguard.container import prepare_container_storage
-from app.mediaguard.handoff import sweep_orphan_staging
+from app.mediaguard.handoff import hercontroleer_wachtende, sweep_orphan_staging
 from app.mediaguard.holds import set_hold
 from app.metingen import system_metrics_loop
 from app.onderhoud import STORAGE_NOT_READY_PREFIX, maintenance_loop
@@ -48,6 +56,16 @@ from app.systeem import GpuMonitor
 from app.vervanging import ReplacementError, recover_replacements
 
 LOGGER = logging.getLogger(__name__)
+
+
+async def _hercontrole_bij_start(database: Database, instellingen: Settings) -> None:
+    try:
+        uitkomst = await hercontroleer_wachtende(database, instellingen)
+    except Exception:  # noqa: BLE001 - ontbrekende opslag breekt de dienst nooit
+        LOGGER.exception("Hercontrole van klaargezette encodes mislukt")
+        return
+    if any(uitkomst.values()):
+        LOGGER.info("Hercontrole klaargezette encodes: %s", uitkomst)
 
 
 def _ensure_default_profile(database: Database) -> None:
@@ -130,7 +148,8 @@ def create_app(
     start_planner: bool = True,
     validate_storage: bool = True,
 ) -> FastAPI:
-    database = app_database or Database(app_settings)
+    # MG_PG_DSN: de bewaker heeft de omzetting naar PostgreSQL bevestigd (pg_fase)
+    database = app_database or open_database(app_settings)
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
@@ -200,6 +219,7 @@ def create_app(
         if decides_itself:
             application.state.scan_scheduler.initialize_schedule()
         recovery = recover_replacements(database, app_settings)
+        hercontrole_task: asyncio.Task[None] | None = None
         if recovery:
             LOGGER.warning("%d vervangtransacties beoordeeld bij opstart", len(recovery))
         if app_settings.replacement_mode == "handoff":
@@ -210,6 +230,9 @@ def create_app(
             else:
                 if orphans:
                     LOGGER.warning("Verweesde stagingmappen opgeruimd voor jobs: %s", orphans)
+            # Achtergrond: het lezen van tientallen films mag /livez en de API niet ophouden.
+            hercontrole_task = asyncio.create_task(
+                _hercontrole_bij_start(database, app_settings))
         gpu_enabled = database.fetch_one(
             "SELECT ingeschakeld FROM functie WHERE sleutel='gpu_monitor'"
         )
@@ -262,6 +285,10 @@ def create_app(
         if ai_controller_task is not None:
             with suppress(SchemaTooNew):
                 await ai_controller_task
+        if hercontrole_task is not None:
+            hercontrole_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await hercontrole_task
         integration_task.cancel()
         with suppress(asyncio.CancelledError, SchemaTooNew):
             await integration_task
@@ -317,8 +344,9 @@ def create_app(
     async def schema_error(request: Request, _: SchemaTooNew) -> JSONResponse:
         return SchemaRecoveryMiddleware.response(request.scope)
 
+    @application.exception_handler(Busy)  # PG: schrijfslot of pool niet binnen de grens vrij
     @application.exception_handler(FolderLockTimeout)
-    async def folder_lock_busy(_: Request, exc: FolderLockTimeout) -> JSONResponse:
+    async def folder_lock_busy(_: Request, exc: Exception) -> JSONResponse:
         # De houder staat al in het log; er is niets geschreven, de job is ongewijzigd.
         return JSONResponse(
             {"detail": "AV1-engine is bezig met onderhoud; probeer het zo opnieuw"},

@@ -78,9 +78,19 @@ jobs:
       - uses: https://code.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - name: Werkkopie voor deze job
         run: bash .forgejo/scripts/werkkopie
+      # MG-140 S6: de echte 1.3.8-code leest en schrijft de export (tests/test_pg_export.py);
+      # onder MG_PG_VERPLICHT=1 faalt die test zonder deze ref.
+      - name: hotfix-1.3.8 voor de 1.3.8-leestest
+        if: matrix.python == '3.14'
+        run: |
+          git -C "$GITHUB_WORKSPACE" fetch --quiet --depth=1 origin +refs/heads/hotfix-1.3.8:refs/remotes/origin/hotfix-1.3.8
+          git -C "$MG_CI_BRON" fetch --quiet --depth=1 "$GITHUB_WORKSPACE" +refs/remotes/origin/hotfix-1.3.8:refs/remotes/origin/hotfix-1.3.8
+      # Op 3.14 (Ubuntu 26.04) draait PostgreSQL 18 mee: de facadetests (tests/test_db_pg.py, MG-140)
+      # zijn daar verplicht. Op 3.12 (Debian bookworm, geen PostgreSQL 18) slaan ze over met een reden.
       - name: Ruff, volledige kernsuite en MSO-contracttest
         env:
           PYTHON_REEKS: ${{ matrix.python }}
+          MG_CI_PG: ${{ matrix.python == '3.14' && '1' || '' }}
         run: |
           bash .forgejo/scripts/kern-op-volume bash -se <<'PROEVEN'
           ruff check .
@@ -208,8 +218,10 @@ jobs:
           name: upgradebewijs-rapport
           path: ${{ runner.temp }}/teruggelezen
       - name: Gegevensbehoud in beide exemplaren controleren
+        env:
+          MG_EIS_PG_BEWIJS: "1"
         run: >-
-          python3 tests/upgradehistorie/controleer_rapport.py
+          python3 tests/upgradehistorie/controleer_rapport.py --eis-pg
           "$RUNNER_TEMP/upgradebewijs.md" "$RUNNER_TEMP/teruggelezen/upgradebewijs.md"
 
   encoder-unit:
@@ -266,6 +278,32 @@ jobs:
           trap 'docker rm -v "$id" >/dev/null' EXIT
           docker cp "$id:/opt/mediaguard-encode/app" "$OUDE_ENCODER/app"
           PYTHONPATH="$PWD:$PWD/tests" bash "$GITHUB_WORKSPACE/.forgejo/scripts/als-testgebruiker" python -m pytest -q -s -p no:cacheprovider tests/grenzen_1_2_2.py
+
+  # MG-140 S9: de volledige encodersuite draait op PostgreSQL 18 (alleen SQLite-facadetests
+  # met ``alleen_sqlite`` slaan het PG-monkeypatch-harnas over).
+  encoder-pg:
+    name: encoder op PostgreSQL 18
+    if: github.event_name != 'schedule' && format('{0}', inputs.dagproeven) != 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: https://code.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Werkkopie voor deze job
+        run: bash .forgejo/scripts/werkkopie
+      - name: Encodertests op PostgreSQL
+        env:
+          PYTHON_REEKS: "3.14"
+          MG_CI_PG: "1"
+          # zelfde gereedschap als encoder-unit (ACL-proef bij eerste gebruik, mkvmerge)
+          MG_CI_EXTRA_PAKKETTEN: acl mkvtoolnix
+        run: |
+          bash .forgejo/scripts/kern-op-volume bash -se <<'PROEVEN'
+          python3 -m venv /werk/thuis/encoder-python
+          /werk/thuis/encoder-python/bin/pip install -q -e '../../services/encoder[test]' -e .
+          cd ../../services/encoder
+          MG_ENCODE_OP_PG=1 /werk/thuis/encoder-python/bin/python -m pytest -v -rfEs \
+            -o faulthandler_timeout=180 --durations=5 -p no:cacheprovider
+          PROEVEN
 
   encoder-image:
     name: encoder-image en FFmpeg-bewijs

@@ -75,6 +75,8 @@ class FakeEncoder:
         self.polls_until_done = 1
         self.unavailable = False
         self.verification_passed = True
+        # Uitkomst van POST /jobs/{id}/verify-staged (spoelpoort vóór vervangen)
+        self.spoelcontrole = "goedgekeurd"
         # Vrije-ruimtebodem (services/encoder: PUT /settings/storage, default 150 GB)
         self.cache_min_free_gb = 150
         self.cache_free_gb = 500.0
@@ -155,6 +157,19 @@ class FakeEncoder:
             job = self.jobs.get(int(parts[1]))
             if job is None:
                 return httpx.Response(404, json={})
+            if len(parts) == 3 and parts[2] == "verify-staged":
+                if job["status"] != "awaiting_commit":
+                    return httpx.Response(409, json={"detail": "job staat niet op "
+                                                     "awaiting_commit"})
+                if self.spoelcontrole == "afgekeurd":
+                    job["status"] = "rejected"
+                return httpx.Response(200, json={"job_id": job["job_id"],
+                                                 "uitkomst": self.spoelcontrole,
+                                                 "toelichting": f"proef: {self.spoelcontrole}"})
+            if len(parts) == 3 and parts[2] == "cancel" and job["status"] in (
+                    "rejected", "cancelled", "failed", "committed"):
+                # zoals de echte engine (cancel_job): een afgeronde job is niet te annuleren
+                return httpx.Response(409, json={"detail": "job is al afgerond"})
             if len(parts) == 3:
                 job["status"] = {"cancel": "cancelled", "committed": "committed",
                                  "rejected": "rejected"}[parts[2]]

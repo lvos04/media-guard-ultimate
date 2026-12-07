@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import sqlite3
 from datetime import UTC, datetime
 from typing import Any, Literal
 
@@ -13,7 +12,8 @@ from pydantic import AwareDatetime, BaseModel
 from mediaguard import __version__, health_summary
 from mediaguard.auth import Principal, require_viewer
 from mediaguard.context import AppContext, get_app_context
-from mediaguard.db import MIGRATIONS_DIR
+from mediaguard.db import ERRORS as db_errors
+from mediaguard.db import MIGRATIONS_DIR, PG_MIGRATIONS_DIR
 
 from . import events, evidence, items
 from .errors import ConnectorError, failure
@@ -121,7 +121,7 @@ async def health(
     """Zelfde gezondheidsbron als de UI; geen ruwe foutteksten, paden of kijkgedrag."""
     try:
         value = await health_summary.summary(principal, ctx)
-    except (sqlite3.Error, OSError):
+    except (*db_errors, OSError):
         checks = [check("database", "down", stamp(), {"reason_code": "database_unavailable"})]
     else:
         meta = ctx.services.get("health_summary_observations")
@@ -195,8 +195,10 @@ def readyz(ctx: AppContext = Depends(get_app_context)) -> JSONResponse:
     """Alleen lezen: database bereikbaar en alle meegeleverde migraties toegepast."""
     try:
         applied = {r["version"] for r in ctx.db.fetch_all("SELECT version FROM schema_migrations")}
-        ready = {f.stem for f in MIGRATIONS_DIR.glob("*.sql")} <= applied
-    except (sqlite3.Error, OSError):
+        # De motor bepaalt de migratiemap: PostgreSQL houdt zijn eigen reeks bij (MG-140).
+        folder = MIGRATIONS_DIR if ctx.db.DIALECT == "sqlite" else PG_MIGRATIONS_DIR
+        ready = {f.stem for f in folder.glob("*.sql")} <= applied
+    except (*db_errors, OSError):
         ready = False
     headers = {"Cache-Control": "no-store"}
     if not ready:

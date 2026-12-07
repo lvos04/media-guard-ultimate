@@ -16,8 +16,8 @@ def _item(ctx, txn, age_h, size_gb, check="passed", now=None):
         (txn, f"/m/{age_h}.mkv", f"/q/{age_h}.mkv", int(size_gb * GB), created))
     if check:
         ctx.db.execute("INSERT INTO quarantine_release_checks(item_id,status,checks_json,"
-                       "checked_at,attempts) VALUES (?,?,'[]',datetime('now'),1)",
-                       (item, check))
+                       "checked_at,attempts) VALUES (?,?,'[]',?,1)",
+                       (item, check, now.isoformat()))
     return item
 
 
@@ -126,10 +126,10 @@ def test_n10_old_purged_item_with_missing_file_becomes_vanished(ctx):
     ctx.db.execute("UPDATE quarantine_items SET status='purged', reason='Bewaartermijn verlopen'"
                    " WHERE id=?", (item,))
     ctx.db.execute("INSERT INTO quarantine_release_checks(item_id,status,checks_json,checked_at,"
-                   "attempts) VALUES (?,'failed',?,datetime('now'),1)",
+                   "attempts) VALUES (?,'failed',?,?,1)",
                    (item, '[{"name":"probe","passed":false,"detail":"ffprobe faalde: '
                           '/data/.mediaguard-quarantine/txn-17/x.mkv: No such file or '
-                          'directory"}]'))
+                          'directory"}]', datetime.now(UTC).isoformat()))
     assert orphans.fix_vanished_history(ctx) == 1
     assert orphans.fix_vanished_history(ctx) == 0  # idempotent
     row = ctx.db.fetch_one("SELECT reason FROM quarantine_items WHERE id=?", (item,))

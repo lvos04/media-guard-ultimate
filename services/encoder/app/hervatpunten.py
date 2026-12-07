@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Self
 
 from app.db import Database
+from app.media.commandos import CUES_VOORIN
 from app.vervanging import file_sha256
 
 INTERVAL = 60
@@ -109,6 +110,11 @@ def oud_bestand(cache: Path) -> Path:
 
 def _mediaplan(args: list[str]) -> list[str]:
     plan = args.copy()
+    # Containermuxvlaggen voor _mux(); ze wijzigen de gecodeerde beelden niet.
+    for vlag in CUES_VOORIN[::2]:
+        while vlag in plan[:-1]:
+            i = plan.index(vlag)
+            del plan[i : i + 2]
     if "-threads" in plan:
         plan[plan.index("-threads") + 1] = "automatisch"
     if "-svtav1-params" in plan:
@@ -127,6 +133,12 @@ def controleer_oud_plan(opgeslagen: str | None, args: list[str]) -> None:
             del oud[-3:-1]
         if _mediaplan(oud) == _mediaplan(args):
             return
+        # Migratie: een pre-1.4.1 libsvtav1-plan kende nog geen -g. Alleen daar mag -g <waarde>
+        # ontbreken; GPU-plannen en een gewijzigde -g blijven geweigerd.
+        if "libsvtav1" in oud and "-g" not in oud and "-g" in args:
+            i = args.index("-g")
+            if _mediaplan(oud) == _mediaplan(args[:i] + args[i + 2 :]):
+                return
     except (IndexError, ValueError):
         pass
     raise Hervatfout("De opgeslagen encoderopdracht past niet bij het oude deelbestand")
@@ -426,7 +438,8 @@ def _video(args: list[str], state: Hervatpunt, frames: int) -> list[str]:
         if (
             (flag == "-map" and video[i + 1] != "0:v:0")
             or flag.startswith("-c:s:")
-            or flag in ("-map_chapters", "-f")
+            # Matroska-indexopties horen bij het eindbestand (_mux), niet bij de segmentmuxer.
+            or flag in ("-map_chapters", "-f", *CUES_VOORIN[::2])
         ):
             del video[i : i + 2]
         else:
@@ -464,7 +477,24 @@ def _video(args: list[str], state: Hervatpunt, frames: int) -> list[str]:
     ]
 
 
-def _mux(args: list[str], state: Hervatpunt) -> list[str]:
+def geluidsporen(path: Path, timeout: float = 300) -> set[int]:
+    """Indexen van de audiosporen van de bron (voor de invoerindeling van _mux)."""
+    try:
+        result = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=index",
+             "-of", "csv=p=0", str(path)],
+            capture_output=True, text=True, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired as exc:
+        raise Hervatfout("De sporen van de bron konden niet op tijd worden bepaald") from exc
+    try:
+        if result.returncode:
+            raise ValueError
+        return {int(regel.strip(",")) for regel in result.stdout.split()}
+    except ValueError as exc:
+        raise Hervatfout("De sporen van de bron konden niet worden bepaald") from exc
+
+
+def _mux(args: list[str], state: Hervatpunt, geluid: set[int]) -> list[str]:
     concat = state.map / "beeld.ffconcat"
     lines = ["ffconcat version 1.0"]
     for i, chunk in enumerate(state.delen):
@@ -473,13 +503,33 @@ def _mux(args: list[str], state: Hervatpunt) -> list[str]:
             end = state.delen[i + 1].begin
         lines += [f"file {state.pad(i).name}", f"duration {end - chunk.begin:.6f}"]
     concat.write_text("\n".join(lines) + "\n")
-    tracks = []
+    # MG-143: met meer invoeren leest de FFmpeg-planner steeds de invoer met het spoor dat
+    # het verst achterligt. Een spoor zonder pakketten (bijlage), tussen of na zijn laatste
+    # pakketten (ondertitel, korter geluidsspoor) ligt altijd achter: deelde het een invoer
+    # met het geluid, dan liep het geluid tot het einde door terwijl het beeld wachtte
+    # (clusters met alleen geluid, het hele geluid in het eerste HLS-segment). Daarom krijgt
+    # elk geluidsspoor een eigen invoer en delen alle overige sporen één eigen invoer. De
+    # geluidsinvoeren lezen gelijk op, dus dezelfde bronblokken komen uit de paginacache.
+    bron = args[args.index("-i") + 1]
+    kaarten = [args[i + 1] for i, a in enumerate(args[:-1])
+               if a == "-map" and args[i + 1] != "0:v:0"]
+
+    def is_geluid(kaart: str) -> bool:
+        spoor = kaart.removeprefix("0:")
+        return spoor.isdecimal() and int(spoor) in geluid
+
+    # Invoer 1 levert ook metadata en hoofdstukken.
+    geluidkaarten = [k for k in kaarten if is_geluid(k)]
+    invoer = {k: 1 + i for i, k in enumerate(geluidkaarten)}
+    overig = 1 + len(geluidkaarten) if geluidkaarten else 1
+    tracks = [x for k in kaarten
+              for x in ("-map", f"{invoer.get(k, overig)}:{k.removeprefix('0:')}")]
     codecs = []
     for i, arg in enumerate(args[:-1]):
-        if arg == "-map" and args[i + 1] != "0:v:0":
-            tracks.extend(["-map", args[i + 1].replace("0:", "1:", 1)])
         if arg.startswith("-c:s:"):
             codecs.extend([arg, args[i + 1]])
+    hoogste = max((int(t.partition(":")[0]) for t in tracks[1::2]), default=1)
+    extra = ["-i", bron] * (hoogste - 1)
     return [
         args[0],
         "-hide_banner",
@@ -496,7 +546,8 @@ def _mux(args: list[str], state: Hervatpunt) -> list[str]:
         "-i",
         str(concat),
         "-i",
-        args[args.index("-i") + 1],
+        bron,
+        *extra,
         "-map",
         "0:v:0",
         *tracks,
@@ -509,6 +560,7 @@ def _mux(args: list[str], state: Hervatpunt) -> list[str]:
         "1",
         "-max_muxing_queue_size",
         "9999",
+        *CUES_VOORIN,
         "-f",
         "matroska",
         args[-1],
@@ -608,7 +660,8 @@ async def encode(
     vastgelegd(state.percent)
     state.compleet = True
     state.bewaar()
-    mux = _mux(args, state)
+    geluid = await asyncio.to_thread(geluidsporen, invoer, max(300.0, duration))
+    mux = _mux(args, state, geluid)
     if not frames and not any(f.kopie for f in state.delen):
         return await run(mux)
     # Houd bij een afgebroken mux ook het oude deelbestand intact tot de

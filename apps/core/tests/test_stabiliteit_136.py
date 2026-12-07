@@ -17,7 +17,6 @@ from fastapi.testclient import TestClient
 from mediaguard import aio, health_summary
 from mediaguard.app import create_app
 from mediaguard.config import load_settings
-from mediaguard.db import Database
 from mediaguard.encoding import service as enc
 
 LUISTER = ("import socket, sys, time\n"
@@ -124,21 +123,22 @@ def test_pre_import_geeft_nooit_503(tmp_path: Path, monkeypatch: pytest.MonkeyPa
                              quarantine_dir=tmp_path / "q", start_background=False)
     app = create_app(settings)
     app.state.ctx.set_hook_key("radarr-films", "proef-sleutel")
-    echt = Database.check_schema
+    db_klasse = type(app.state.ctx.db)
+    echt = db_klasse.check_schema
 
-    def traag(self: Database) -> bool:
+    def traag(self) -> bool:
         time.sleep(1.0)
         return echt(self)
 
     with TestClient(app) as client:
         kop = {"X-MediaGuard-Hook-Key": "proef-sleutel"}
-        monkeypatch.setattr(Database, "check_schema", traag)
+        monkeypatch.setattr(db_klasse, "check_schema", traag)
         r = client.post("/api/v1/hooks/pre-import", json={"instance_id": "radarr-films"},
                         headers=kop)
         assert r.status_code == 200 and r.json()["decision"] == "defer", r.text
         assert client.post("/api/v1/hooks/pre-grab", json={"instance_id": "radarr-films"},
                            headers=kop).status_code == 503
-        monkeypatch.setattr(Database, "check_schema", echt)
+        monkeypatch.setattr(db_klasse, "check_schema", echt)
 
         def trage_beslissing(*_a, **_k):  # type: ignore[no-untyped-def]
             time.sleep(hooks_api.HOOK_BUDGET_S + 0.5)

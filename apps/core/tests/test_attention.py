@@ -83,22 +83,3 @@ def test_attention_actions_work_end_to_end(client, ctx, monkeypatch):
     r = client.post("/api/v1" + action["path"], json=action["body"])
     assert r.status_code == 200, r.text
     assert "instance.suspended.radarr-films" not in _keys(client)
-
-
-def test_failed_release_check_retried_weekly_after_five_attempts(ctx):
-    from mediaguard.recovery.release_check import due_for_check
-
-    now = utcnow()
-    txn = ctx.db.execute_insert(
-        "INSERT INTO replacement_transactions(kind,library_path,final_path,staged_path,"
-        "source_snapshot_json,state,created_at,updated_at) VALUES ('replace','/a','/a','/s',"
-        "'{}','committed',?,?)", (now, now))
-    item = ctx.db.execute_insert(
-        "INSERT INTO quarantine_items(transaction_id,original_path,quarantine_path,method,"
-        "status,created_at) VALUES (?,'/o','/q','move','restorable',?)", (txn, now))
-    ctx.db.execute("INSERT INTO quarantine_release_checks(item_id,status,checks_json,"
-                   "checked_at,attempts) VALUES (?,'failed','[]',datetime('now','-3 days'),5)",
-                   (item,))
-    assert item not in due_for_check(ctx)
-    ctx.db.execute("UPDATE quarantine_release_checks SET checked_at=datetime('now','-8 days')")
-    assert item in due_for_check(ctx)

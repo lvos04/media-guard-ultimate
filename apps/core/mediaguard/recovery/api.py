@@ -23,6 +23,7 @@ from mediaguard.audit import audit
 from mediaguard.auth import Principal, require_admin, require_operator, require_viewer
 from mediaguard.context import AppContext, get_app_context
 from mediaguard.db import loads, utcnow
+from mediaguard.job_evidence import object_value
 from mediaguard.recovery import executor, fsops, orphans, probe, release_check, service, zfs
 from mediaguard.recovery.service import purge_paused_reason
 from mediaguard.settings_registry import REGISTRY
@@ -675,9 +676,11 @@ def _enqueue_delete(ctx: AppContext, item_id: int, reason: str | None, actor: st
     key = f"quarantine.delete:{item_id}"
     with ctx.db.transaction():
         # Eerdere versies boekten een poolpauze als een succesvol afgeronde taak.
-        ctx.db.execute("UPDATE jobs SET idempotency_key=NULL WHERE idempotency_key=? "
-                       "AND status='succeeded' AND CASE WHEN json_valid(result) "
-                       "THEN json_extract(result,'$.paused') END=1", (key,))
+        # in Python i.p.v. json_valid/json_extract: zelfde uitkomst op SQLite en PostgreSQL
+        for row in ctx.db.fetch_all("SELECT id, result FROM jobs WHERE idempotency_key=? "
+                                    "AND status='succeeded'", (key,)):
+            if object_value(row["result"]).get("paused") == 1:
+                ctx.db.execute("UPDATE jobs SET idempotency_key=NULL WHERE id=?", (row["id"],))
         return jobs.enqueue(ctx.db, "quarantine.delete", {"item_id": item_id, "reason": reason},
                             idempotency_key=key, created_by=actor)
 

@@ -13,6 +13,7 @@ from mediaguard.db import Database
 from mediaguard.schema import SchemaTooNew
 
 
+@pytest.mark.sqlite_motor("SQLite schema_migrations/versie; PG in test_db_pg.py")
 @pytest.mark.parametrize("onbekend", ["core", "encode"])
 @pytest.mark.parametrize("ingang", [
     "context", "database", "set", "kopie", "back-up", "onderhoud", "bootstrap",

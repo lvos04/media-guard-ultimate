@@ -118,12 +118,16 @@ def pending_downloads(ctx: AppContext) -> list[int]:
     alle batches en plannen heen.
     shortcut: koppelt grab aan item op serie/film (Arr-webhooks), niet per aflevering;
     per aflevering pas als de grab-provenance episode-ID's betrouwbaar per item heeft."""
+    if ctx.db.DIALECT == "postgres":  # context_json is tekst; getypte waarde zoals json_extract
+        movie, series = (f"(CASE WHEN i.context_json IS JSON THEN (i.context_json::jsonb ->> "
+                         f"'{k}')::bigint END)" for k in ("movie_id", "series_id"))
+    else:
+        movie, series = (f"json_extract(i.context_json,'$.{k}')" for k in ("movie_id", "series_id"))
     rows = ctx.db.fetch_all(
         "SELECT i.est_bytes FROM optimization_items i WHERE i.status='search_sent' AND "
         "i.started_at>=? AND (i.started_at>=? OR EXISTS (SELECT 1 FROM release_provenance g "
         "WHERE g.instance_id=i.instance_id AND g.event_type='Grab' AND "
-        "g.received_at>=i.started_at AND (g.movie_id=json_extract(i.context_json,"
-        "'$.movie_id') OR g.series_id=json_extract(i.context_json,'$.series_id')) AND "
+        f"g.received_at>=i.started_at AND (g.movie_id={movie} OR g.series_id={series}) AND "
         "NOT EXISTS (SELECT 1 FROM import_events m WHERE m.instance_id=g.instance_id AND "
         "m.download_id=g.download_id AND m.event_type IN ('Download','Upgrade')) AND NOT "
         "EXISTS (SELECT 1 FROM release_provenance f WHERE f.instance_id=g.instance_id AND "

@@ -1,5 +1,214 @@
 # Changelog
 
+## 1.4.3
+
+- **Kritiek herstel: AV1-resultaten van 1.4.2 hadden beeld en geluid niet afgewisseld** (GPU én CPU:
+  elke hercodering loopt via de hervatbare eindmux). De eindmux nam geluid, ondertitels en bijlagen
+  uit één tweede invoer. In FFmpeg 8 (gemeten met 8.0.1 en 8.1.3) leest de planner steeds de invoer van het spoor dat het
+  verst achterligt; een bijlage (geen pakketten) of ijle ondertitel ligt altijd achter, dus las
+  FFmpeg die invoer door en kwam het geluid van de hele aflevering vóór het beeld te staan. Een
+  HLS-transcode maakte dan een eerste segment met al het geluid (tientallen MB; getoetst met een
+  FFmpeg-HLS-rooktest, niet met Emby zelf). Nu krijgt elk geluidsspoor een eigen invoer en delen
+  alle overige sporen één eigen invoer; Cues voorin, keyframes en hoofdstukken blijven gelijk.
+  `-cues_to_front` was niet de oorzaak. **Let op:** AV1-bestanden die 1.4.2 al in de bibliotheek
+  heeft geplaatst, worden door 1.4.3 niet automatisch herschreven; zo nodig zijn ze te herstellen
+  met een eenmalige verliesloze remux (bijvoorbeeld `mkvmerge`).
+- Nieuwe verplichte **interleavecontrole** in de eindcontrole en in de hercontrole van wachtende
+  resultaten (`wacht_op_commit`, ook vlak vóór vrijgeven): per geluidspakket in bestandsvolgorde
+  mag beeld hooguit 5 s voor- of achterlopen. Afgekeurd: de encode wordt geweigerd en het origineel
+  blijft staan (een 1.4.2-resultaat dat nog wacht, wordt zo bij de start afgekeurd). Lees- of
+  time-outfout: niet vastgesteld, er wordt niets weggegooid. Log en verificatietoelichting tonen
+  de uitkomst (INFO/WARNING). Een eerdere hercontrole zonder interleavecontrole telt niet mee.
+  De controle leest de pakketlijst als stroom in één doorgang met vast geheugen (ook bij uren
+  UHD met TrueHD); pakketten zonder tijd of buiten bestandsvolgorde geven niet vastgesteld.
+- Nieuwe HLS-rooktest: echte hervatbare encode met twee geluidssporen, twee ondertitels en een
+  bijlage (ook met begintijd 1 s), muxopdracht uit CPU- én GPU-parameters, controles en een echte
+  H.264-HLS-transcode van 3 s-segmenten; de muxindeling van 1.4.2 wordt aantoonbaar afgekeurd.
+- PostgreSQL kent `mg_core` bij iedere clusterstart het tijdelijke-tabellenrecht toe; bestaande
+  1.4.2-clusters herstellen daardoor zonder handwerk en bibliotheeksync werkt onder de beperkte rol.
+- Retryverwerking gebruikt PostgreSQL `GREATEST`; een statische audit bewaakt de runtime-SQL tegen
+  SQLite-only scalaire functies en overige SQLite-dialectconstructies.
+- De spoelcontrole heeft drie uitkomsten: goedgekeurd, afgekeurd en niet vastgesteld (lees- of
+  time-outfout). Log (INFO bij goedkeuring, WARNING anders) en verificatietoelichting tonen
+  keyframeaantal, grootste interval en Cues-positie. Die positie komt uit een EBML-scan en is geen
+  afkeurreden meer (Cues achteraan, zoals na mkvmerge, is geldig). Korte clips (< 15 s) tonen
+  "Spoelcontrole overgeslagen"; mist de snapshot bij een hercontrole de duur, dan leest de
+  controle die uit het bestand.
+- Core vraagt vlak vóór het aanmaken van de vervangingstransactie `POST /jobs/{id}/verify-staged`.
+  Afgekeurd: geen transactie, job geweigerd, staging opgeruimd, origineel onaangeroerd. Niet
+  vastgesteld: geen transactie, niets weggegooid, later opnieuw. De terugmelding `/committed` na de
+  vervanging controleert niet meer en weigert dus nooit achteraf.
+- Core volgt een wachtende job die de encoder zelf heeft afgesloten (bijvoorbeeld afgekeurd bij de
+  start): de job gaat direct naar geweigerd met de reden van de encoder, ook via de periodieke
+  sync, zodat de bron weer vrij is voor een nieuwe encode. Annuleren van zo'n job lukt ook als de
+  encoder hem al had afgesloten. De encoder geeft bij een geweigerde job nu ook de reden mee.
+- Wordt core gestopt tijdens de controle vlak vóór het vrijgeven, dan blijft de job niet op
+  "wordt overgedragen" staan: hij gaat terug naar wachten op activatie, en bij de start van core
+  ook na een harde stop. Er is dan niets vervangen.
+- Bij encoderstart draait de hercontrole van wachtende resultaten op de achtergrond (start niet
+  geblokkeerd); een ongewijzigd, eerder goedgekeurd bestand wordt via een vingerafdruk overgeslagen.
+- De AIO-stop volgt een tijdlijn binnen het standaardbudget van 9 s: PostgreSQL krijgt na ongeveer
+  3,5 s fast shutdown en is ruim vóór de 10 s van Docker schoon gestopt (getest met tijdmeting).
+  Meer tijd alleen met `stop_grace_period` én `MG_STOP_TIMEOUT` op dezelfde waarde (Compose/YAML).
+- Nieuwe PostgreSQL-tests: elke geregistreerde core-jobhandler en elke periodieke lus onder
+  `mg_core`, de retry met `GREATEST`, de TEMP-tabel binnen één sessie plus herstel van een cluster
+  zonder TEMP-recht, en de encoder-SQL van de hercontrole onder `mg_encode`. De dialectaudit scant
+  nu ook de encoder, ziet SQL over meerdere regels en geneste `MAX`/`MIN`.
+
+## 1.4.2
+
+Eerste gepubliceerde PostgreSQL-18-release, met de AV1 GPU/CPU keyframe- en spoelbaarheidsfix van 1.4.1.
+`v1.4.0` en `v1.4.1` zijn **niet gepubliceerd** (geen image op GHCR, geen GitHub-release): de poortcontroles
+vóór publicatie hielden ze tegen. Alles onder 1.4.1 en 1.4.0 geldt voor 1.4.2; daarnaast:
+
+- **AIO-rooktest voor PostgreSQL 18** (`scripts/aio-smoke.py`, vanaf 1.4.0): de afscherming van de forks
+  controleert de PostgreSQL-datamap, beide tokenbestanden, alle passfiles en een verbinding zonder wachtwoord
+  (in plaats van de niet meer bestaande `encode/app.db`); `/admin/version` moet de SQLite-migraties plus
+  `200_basis` noemen; het omzettingstoken (`core.pg_meta` en beide bestanden) wordt gecontroleerd, na een
+  herstart wordt niet opnieuw omgezet, de vergelijking per tabel (ook `system_state`) leest de live
+  PostgreSQL en de SQLite-bron blijft byte-gelijk. Punt 6 toetst het 1.4.x-gedrag: een los tokenbestand zonder
+  cluster laat de schemavoorcontrole weigeren, de probleempagina blijft staan, de forks starten niet en SQLite
+  en token blijven ongewijzigd.
+- Versienummers staan op 1.4.2; het upgradebewijs blijft de poorten 1.2.2, 1.3.6 en 1.3.8 → 1.4.2 gebruiken.
+
+## 1.4.1
+
+**Voor het updaten:** laat lopende of half-afgemaakte **GPU**-AV1-jobs (`av1_qsv`/`av1_vaapi`) eerst afronden, want door de nieuwe keyframevlaggen passen oude GPU-hervatpunten niet meer en een halve GPU-job start dan opnieuw; er gaat geen bron- of kijkgegeven verloren. Lopende CPU-jobs (`libsvtav1`) worden wél hervat.
+
+Eerste uitgebrachte PostgreSQL-18-release. `v1.4.0` is **niet gepubliceerd** (geen image op GHCR, geen
+GitHub-release): de releasepijplijn stopte op Python 3.14.10, waar `json.loads` te diep geneste JSON niet meer
+met een `RecursionError` afwijst. Alle wijzigingen van 1.4.0 hieronder gelden daarom voor 1.4.1; voor wie van
+1.2.2, 1.3.6 of 1.3.8 komt is niets anders, behalve:
+
+- **Dieptegrens voor JSON in de connector-events:** `correlation_id` uit een refresh-payload wordt bepaald met
+  een iteratieve dieptecontrole (maximaal 1000 niveaus, gelijk aan SQLite `json_valid`) vóór `json.loads`, zodat
+  het gedrag op elke Python-versie gelijk is. Haken in strings en `\"`/`\\`-escapes tellen niet mee.
+- Versienummers in `VERSION`, manifesten, web, OpenAPI en de installatiedocumentatie staan op 1.4.1. Het
+  upgradebewijs blijft de drie poorten 1.2.2, 1.3.6 en 1.3.8 → 1.4.1 gebruiken.
+- **AV1 weer doorspoelbaar (GPU en CPU):** GPU-encodes (`av1_qsv`) kregen geen `-g` en hadden op de NAS
+  geen tussentijdse keyframes, waardoor Emby niet kon doorspoelen. Elke AV1-encode krijgt nu altijd `-g`:
+  automatisch elke ~5 s een keyframe op basis van de framerate (begrensd op 48–300 beelden, 120 als de
+  framerate onbekend is), bij `av1_qsv` met `-forced_idr 1` en `-force_key_frames`. De knop *GOP-lengte op de GPU* blijft
+  0–600; 0 betekent nu "automatisch" in plaats van "de driver beslist".
+- **Matroska-zoekindex vooraan:** het eindbestand (ook de samenvoeging van de hervatfragmenten) krijgt
+  `-reserve_index_space 500k -cues_to_front 1`; de segmentmuxer krijgt die opties niet. Na het
+  terugzetten van HDR10-metadata met mkvmerge staat de index achteraan, met een verwijzing vooraan.
+- **Verplichte spoelbaarheidscontrole:** de eindcontrole en de lookahead-poort lezen de videopakketten
+  (zonder decoderen) en keuren een resultaat langer dan 15 s af bij minder dan twee keyframes, een eerste
+  keyframe na 10 s, een gat groter dan max(15 s, 2,5 × de GOP-lengte) of een mislukte spoelproef naar het
+  midden. Het origineel wordt dan niet vervangen; na lookahead volgt automatisch VBR zonder lookahead.
+  Opschonen (alleen remuxen) valt erbuiten.
+- NIET GEVALIDEERD (hardware): Intel Arc A310 GPU-encode op de echte NAS; lokaal bewezen op FFmpeg
+  8.1.3-encodervlaggen, libsvtav1 + hervatpunten (-f segment / -f concat) + mkvmerge en de
+  spoelbaarheidscontrole in verificatie.py.
+
+## 1.4.0
+
+Voor wie van 1.2.2, 1.3.6 of 1.3.8 komt. MediaGuard 1.4.0 vervangt SQLite voor de kern en de
+AV1-engine door **PostgreSQL 18** binnen de alles-in-één-container (AIO). Wijzigingen sinds `1.3.8`:
+
+- **PostgreSQL 18 in de AIO-container:** één PostgreSQL 18-cluster onder `/config/core/postgres/18/data`
+  (eigenaar `568:568`, privé-rechten `0700`, alleen bereikbaar via een Unix-socket in
+  `/run/mediaguard/pg/`, geen TCP) met twee schema's in één database `mediaguard`: `core` en
+  `encode`. Elke dienst heeft een eigen `scram-sha-256`-rol (`mg_admin`, `mg_core`, `mg_encode`,
+  `mg_hookguard`) waarvan het wachtwoordbestand (`0600`) per Landlock-allowlist afgeschermd is.
+  Serialisatie van schrijvers verloopt via gescheiden lees-/schrijfpools, begrensde processloten en
+  `pg_advisory_xact_lock`; het bestandswerk-slot (`startup_lock`) is een sessie-advisory-lock
+  zonder gedeeld mapslot met de encoder, en `collect_handoffs` / DB-ticks draaien in `to_thread`
+  zodat de event loop niet blokkeert.
+- **Eenmalige automatische omzetting met behoud van de SQLite-bron:** bij de eerste start maakt de
+  bewaker eerst een ruwe, bytegelijke kopie onder `core/backups/voor-omzetting/<tijd>/` en zet
+  daarna via een werkkopie op `/work/mediaguard-omzetting/` beide SQLite-databases (`mediaguard.db`
+  en `app.db`) om naar PostgreSQL, inclusief typecontrole (afwijkende typen, NUL-bytes en
+  ongeldige UTF-8 stoppen veilig), `COPY` en rijtelling-/inhoudshashverificatie. **De originele
+  SQLite-bestanden blijven onaangeroerd bewaard** en worden na het vastleggen van het
+  omzettingstoken (`core.pg_meta`, `core/postgres/pg-status.json` en `core/pg-status.json`) door
+  1.4.0 nooit meer geopend. Onderbroken omzettingen hervatten automatisch; bij een conflict tussen
+  PostgreSQL en achteraf gewijzigde SQLite kiest MediaGuard nooit zelf, maar toont de
+  conflictpagina met expliciete keuze (`pg` of `sqlite`).
+- **Terugweg via export naar 1.3.8 (route b) of snapshot (route a):** via **Instellingen → Systeem &
+  back-ups → Terug naar 1.3.x voorbereiden** (`POST /api/v1/backups/terug-naar-1-3`) stopt de
+  bewaker alle diensten behalve PostgreSQL, exporteert PostgreSQL naar SQLite in het 1.3.8-schema
+  (met controle van `sqlite_master`, rijtellingen, inhoudshashes en `pg_export`-token) en parkeert
+  de diensten zodat je de tag veilig op `1.3.8-aio` kunt zetten met behoud van alle in 1.4.0
+  opgebouwde voortgang. Zonder export start `1.3.8` veilig alleen-lezen. Terug naar `1.3.8` kan
+  alleen in de AIO-app; vanaf of terug naar `1.2.2` (en oudere `1.3.x` zonder tokenwacht) geldt
+  uitsluitend route (a): terugzetten van de snapshotklonen / back-up van vóór de upgrade.
+- **PostgreSQL-back-ups (`pg_dump`) en hersteltest op `/work`:** dagelijkse en handmatige back-ups
+  maken één consistente `pg_dump -Fc --snapshot=…` (`mediaguard-<soort>-<tijd>.dump` + `.json`)
+  van `core` en `encode` samen (losse `.encode-*.db`-kopieën vervallen). De hersteltest
+  (`backup.hersteltest`) draait buiten het live cluster in een geïsoleerd wegwerpcluster onder
+  `/work/mediaguard-hersteltest/` (één tegelijk via `flock`, `fsync=off`, laagste prioriteit),
+  zonder WAL of locks op het live cluster; het openen van de back-uplijst start geen tests meer.
+  Versleutelde herstelbundels bevatten `core/mediaguard.dump` (met ontsleutelproef op
+  `core.secrets`) en `bundle restore` richt zo nodig zelf het PostgreSQL-cluster in met nieuw
+  `database_id`.
+- **Pre-update-dump en terugzetten:** vóór elke openstaande PostgreSQL-migratie van `core` of
+  `encode` maakt de bewaker eerst verplicht een `mediaguard-update-<tijd>.dump`; mislukt de dump,
+  dan starten migratie en diensten niet. Een PG-migratiefout rolt de hele migratietransactie
+  terug. Klaargezette `.dump`-back-ups (met gelukte hersteltest) en oude `.db`-back-ups (via
+  de omzetter, met behoud van live `encode`) worden bij de volgende start door de bewaker
+  teruggezet in een aparte database en atomair omgewisseld (`mediaguard_voor_<tijd>` blijft bewaard).
+- **Seizoens- en afleveringsherkenning (`MG-AFL`):** bij hernummerde series (zoals TVDB-splitsingen)
+  weigeren pre-grab (`IDENTITY_MISMATCH`) en pre-import releases die aantoonbaar ouder zijn dan de
+  uitzending van de gezochte aflevering (nieuwe instelling `hooks.airdate_margin_hours`, standaard
+  48 uur, alleen bij bewijs van hernummering via lopend eerder seizoen of scene-/absolute
+  nummering). Bij ID-match-import filtert bestandsnaam-/scene-nummering vóór de grab-filter en
+  beslist bij twijfel de AI tegen de afleveringslijst.
+- **Installatie-eisen en losse compose-referentie:** vereist voldoende vrije ruimte op zowel
+  appdata (`/config`) als `/work`, preset **Apps** gevolgd door **Strip ACL** (eigenaar `apps:apps`
+  / `568`) zodat `RightsWait` niet blokkeert, een **Stop Grace Period van 60 seconden** (zodat
+  PostgreSQL netjes via `SIGINT` afsluit), en houdt rekening met PostgreSQL 18 binnen het
+  4 GB-geheugenbudget naast GPU-taken. Voor ontwikkeling en CI is een `postgres:18`-dienst
+  toegevoegd aan `deploy/truenas/compose.yaml` (gekoppeld via `MG_PG_DSN`); op TrueNAS blijft de
+  alles-in-één Custom App altijd leidend.
+
+- **Dubbel omzettingstoken en wacht in 1.3.8:** het token staat zowel in PostgreSQL (`core.pg_meta`)
+  als in twee bestanden; 1.3.8 leest het en start na een omzetting alleen-lezen.
+- **Bouw:** `opentelemetry-api` is begrensd op lager dan 1.46 (1.46 wijzigde `get_logger`, waardoor de
+  fastapi-telemetrie elk verzoek liet mislukken).
+
+**Verplichte voorbereiding op TrueNAS** (bevestigd in de schaal- en ACL-proef S10):
+- Maak eerst een recursieve ZFS-snapshot van appdata en `/work` (zie §2 van BIJWERKEN). Dat is
+  route (a) voor elke terugweg.
+- **Strip ACL** (recursief, eigenaar `apps:apps` / `568:568`) op de appdata-dataset is
+  **verplicht**, ook als daar nu een privé-ACL op staat. Onder `aclmode=restricted` weigert de
+  kernel `fchmod` op het PostgreSQL-token en de gegevensmap (`EPERM`); dan start 1.4.0 niet door.
+- **Vrije ruimte:** reken op `/work` op minstens ~2,5–3× de grootte van de huidige SQLite-databases
+  (in de proef was de piek tijdens de omzetting ~2,4×; na afloop is `/work` weer leeg). Op
+  `/config` was de piek ~4,1× de brongrootte: de originele SQLite blijft bewaard naast de nieuwe
+  PostgreSQL-gegevens.
+- **Stop Grace Period:** minstens **60 seconden**, zodat PostgreSQL netjes kan afsluiten.
+
+**Terugzetten (harde eis):**
+- **Van 1.4.0 terug naar 1.3.8:** via route (b), **export terug naar SQLite** vanuit MediaGuard
+  1.4.0 (beide databases en het `pg_export`-token), of via route (a), de ZFS-snapshot van vóór de
+  update. Zonder export start 1.3.8 bewust alleen-lezen.
+- **Van 1.4.0 terug naar 1.2.2, 1.3.6 of 1.3.7:** uitsluitend via route (a), de **ZFS-snapshot van
+  vóór de update**. Versies vóór 1.3.8 kennen het omzettingstoken niet.
+- **Volgorde:** laat eerst **1.3.8** stabiel draaien en werk daarna bij naar 1.4.0. 1.3.8 blijft het
+  terugvalpunt; anders 1.3.7, 1.3.6 of 1.2.2 via de snapshot.
+
+**Bewezen in simulatie:**
+- Omzetting van een synthetische bron van 669,8 MiB (797.474 rijen) in 86,6 s, met een
+  geheugenpiek onder 4 GB, en herstel na SIGINT en SIGKILL zonder verlies (S10).
+- Upgradebewijs met drie poorten, 1.2.2, 1.3.6 en 1.3.8 → 1.4.0, gecontroleerd met
+  `controleer_rapport --eis-pg`.
+
+NIET GEVALIDEERD zonder de echte NAS (preset Apps, ACL en het formulier op echte TrueNAS):
+- ACL-gedrag op de echte appdata-dataset bij `/config/core/postgres` en de modecontrole van
+  PostgreSQL (de VM benadert de preset, niet de geschiedenis van de echte dataset).
+- Duur van omzetting, `pg_dump` en hersteltest op de echte pool (~630 MB) en vrije ruimte op
+  `/config` en `/work`.
+- Geheugendruk naast echte Emby, de forks en GPU-encodes op de A310/Arc, echte Arr/Prowlarr/
+  downloadclients, stoptijd/crashherstel op echte schijf en het langeduureffect op nachtelijke
+  vertragingen.
+- Een echte nachtronde.
+
+Installatie en bijwerken: [CUSTOM_APP.md](deploy/truenas/CUSTOM_APP.md),
+[BIJWERKEN.md](deploy/truenas/BIJWERKEN.md), [INSTALL_TRUENAS.md](docs/INSTALL_TRUENAS.md) en
+[DATA_RECOVERY.md](docs/DATA_RECOVERY.md).
+
 ## 1.3.8 (hotfix)
 
 Voor wie van 1.2.2, 1.3.6 of 1.3.7 komt. Het schema is gelijk aan dat van 1.3.7; er zijn geen

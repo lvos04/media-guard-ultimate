@@ -9,6 +9,7 @@ import os
 import shutil
 import signal
 import sqlite3
+import time
 from collections import deque
 from collections.abc import Callable
 from contextlib import suppress
@@ -21,7 +22,7 @@ from app.bestandsmetadata import MetadataError, capture_metadata
 from app.bronnen import SourceError, validate_registered_source
 from app.config import Settings
 from app.cpubudget import from_database as cpu_budget_from_database
-from app.db import Database, SchemaTooNew
+from app.db import Busy, Database, SchemaTooNew
 from app.hostlimits import effective_memory, oom_kill_count
 from app.integraties import refresh_after_replacement
 from app.jobstatus import ACTIVE_SQL, STATUS_WACHT_OP_COMMIT
@@ -31,10 +32,12 @@ from app.media.beslissen import STANDAARD, Besluit
 from app.media.probe import probe
 from app.mediaguard.handoff import stage_for_commit
 from app.onderhoud import append_job_log, record_failure
-from app.verificatie import VerificationResult, verify_result
+from app.verificatie import VerificationResult, controleer_keyframes, verify_result
 from app.vervanging import ReplacementError, atomic_replace, file_sha256
 
 LOGGER = logging.getLogger(__name__)
+# Hooguit zo lang opnieuw proberen bij een bezet PostgreSQL-schrijfslot (Busy).
+BUSY_RETRY_S = 30.0
 
 
 class ExecutionError(RuntimeError):
@@ -140,7 +143,7 @@ def requeue_for_emergency(database: Database, job_id: int, percent: float = 0) -
         """
         UPDATE job SET status='wacht',fout=?,foutsoort=NULL,proces_pid=NULL,worker_id=NULL,
                        cache_reservering=0,percent=?,klaar_op=NULL,noodstop_gepauzeerd=0,
-                       pogingen=MAX(0,pogingen-1)
+                       pogingen=CASE WHEN pogingen>1 THEN pogingen-1 ELSE 0 END
         WHERE id=?
         """,
         ("gepauzeerd (noodstop); wacht op hervatting", percent, job_id),
@@ -896,7 +899,7 @@ async def _run_process(
 
     async def schema_checked_call(function: Any, *args: Any) -> Any:
         try:
-            return await asyncio.to_thread(function, *args)
+            return await busy_retry(lambda: asyncio.to_thread(function, *args))
         except SchemaTooNew:
             if process.returncode is None:
                 terminate_process_group(process.pid, signal.SIGKILL)
@@ -1350,12 +1353,17 @@ async def _gate_count(database: Database, job_id: int, path: Path, threads: int,
 
 
 async def lookahead_gate(database: Database, job_id: int, source: Path, result: Path,
-                         timeout: float, threads: int = 1) -> str | None:
+                         timeout: float, threads: int = 1, duration: float = 0.0,
+                         gop: int = 0) -> str | None:
     """Corruptiepoort na een GPU-encode met lookahead (MG-137, RAPPORT-LOOKAHEAD-2: 26.1.2 met
     AEnc verloor beelden en gaf decodeerfouten op lange titels). Bron én resultaat worden
     gedecodeerd geteld, zoals de hervatpunten: pakketten tellen klopt niet bij open GOP
     (RASL-beelden na een CRA vallen weg) of losse veldpakketten. Elke foutregel in het
-    resultaat of een ander aantal beelden keurt af. Reden of None; GateTimeout bij te lang."""
+    resultaat of een ander aantal beelden keurt af. Reden of None; GateTimeout bij te lang.
+    Eerst de snelle spoelbaarheidscontrole (MG-141): te weinig keyframes keurt ook af."""
+    probleem = await asyncio.to_thread(controleer_keyframes, result, duration, gop)
+    if probleem:
+        return f"niet goed doorspoelbaar: {probleem}"
     deadline = [asyncio.get_running_loop().time() + timeout]  # gedeeld door beide tellingen
     expected, _ = await _gate_count(database, job_id, source, threads, deadline)
     if expected is None:
@@ -1648,6 +1656,20 @@ def _clear_leftover_cache(database: Database, settings: Settings, job_id: int,
     if removed:
         append_job_log(database, job_id, "waarschuwing",
                        "Achtergebleven cache van een eerdere poging opgeruimd")
+
+
+async def busy_retry(call: Callable[[], Any]) -> Any:
+    """Busy (PostgreSQL-schrijfslot niet binnen de wachttijd, nog niets geschreven): met
+    oplopende pauze (0,5 → 8 s) opnieuw, samen hooguit BUSY_RETRY_S; daarna de Busy zelf."""
+    delay, deadline = 0.5, time.monotonic() + BUSY_RETRY_S
+    while True:
+        try:
+            return await call()
+        except Busy:
+            if time.monotonic() + delay > deadline:
+                raise
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 8.0)
 
 
 async def run_job(
@@ -2047,7 +2069,8 @@ async def run_job(
                 try:
                     problem = await lookahead_gate(
                         database, job_id, encode_source, partial, timeout,
-                        int(profile.get("cpu_budget_threads") or 1))
+                        int(profile.get("cpu_budget_threads") or 1), duration,
+                        commandos.gpu_gop(command_probe))
                 except GateTimeout:
                     log_text = (f"Corruptiepoort na lookahead niet afgerond binnen "
                                 f"{int(timeout)} s (time-out); uitvoer niet gebruikt, "
@@ -2136,6 +2159,13 @@ async def run_job(
         )
         if verification_hook is not None:
             verification = verification_hook(verification)
+        for soort in ("Spoelcontrole ", "Interleavecontrole "):
+            if soort not in verification.reason:
+                continue
+            regel = soort + verification.reason.split(soort, 1)[1]
+            regel = regel.split("; Interleavecontrole ", 1)[0]
+            fout = regel.startswith((f"{soort}afgekeurd", f"{soort}niet vastgesteld"))
+            append_job_log(database, job_id, "warning" if fout else "info", regel)
         result_probe = verification.result_probe or {}
         # Eén transactie bewaart de volledige meting bij de poging en de actuele API-weergave.
         # Na een afgekeurde hercontrole blijft ditzelfde bestand herkenbaar voor de volgende start.
@@ -2144,11 +2174,19 @@ async def run_job(
         with database.connection() as conn, conn:
             conn.execute(
                 """
-                INSERT OR REPLACE INTO verificatie(
+                INSERT INTO verificatie(
                     job_id,hdr_bron,hdr_resultaat,dv_bron,dv_resultaat,md_gelijk,
                     audio_bron,audio_resultaat,attachments_bron,attachments_resultaat,
                     geslaagd,toelichting
                 ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(job_id) DO UPDATE SET
+                    hdr_bron=excluded.hdr_bron,hdr_resultaat=excluded.hdr_resultaat,
+                    dv_bron=excluded.dv_bron,dv_resultaat=excluded.dv_resultaat,
+                    md_gelijk=excluded.md_gelijk,audio_bron=excluded.audio_bron,
+                    audio_resultaat=excluded.audio_resultaat,
+                    attachments_bron=excluded.attachments_bron,
+                    attachments_resultaat=excluded.attachments_resultaat,
+                    geslaagd=excluded.geslaagd,toelichting=excluded.toelichting
                 """,
                 (
                     job_id,
@@ -2402,9 +2440,10 @@ async def run_job(
         database.execute(
             """
             INSERT INTO besparing(job_id,library_id,bytes_voor,bytes_na,dag)
-            VALUES (?,?,?,?,date('now'))
+            VALUES (?,?,?,?,?)
             """,
-            (job_id, int(row["library_id"]), source_stat.st_size, final_size),
+            (job_id, int(row["library_id"]), source_stat.st_size, final_size,
+             datetime.now(UTC).date().isoformat()),
         )
         await refresh_after_replacement(database, settings, source, job_id)
         _finish_attempt(database, job_id, "klaar")

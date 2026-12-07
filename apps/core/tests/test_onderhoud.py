@@ -41,6 +41,7 @@ def _night(hour: int = 4, minute: int = 30) -> datetime:
     return datetime.now().astimezone().replace(hour=hour, minute=minute, second=0)
 
 
+@pytest.mark.sqlite_motor("SQLite .db-back-up; PG staat in test_backup_pg.py")
 def test_failed_bundle_does_not_repeat_backup_or_block_nightly(ctx, monkeypatch):
     from mediaguard.maintenance import bundle
 
@@ -71,6 +72,7 @@ def test_failed_bundle_does_not_repeat_backup_or_block_nightly(ctx, monkeypatch)
     assert ctx.state_get("backup.bundle_last_failure") is None
 
 
+@pytest.mark.sqlite_motor("SQLite backup_to; PG staat in test_backup_pg.py")
 def test_failed_backup_leaves_no_partial_files_and_notifies(ctx, monkeypatch, client):
     def full(_target):
         _target.write_bytes(b"half")
@@ -94,6 +96,7 @@ def test_failed_backup_leaves_no_partial_files_and_notifies(ctx, monkeypatch, cl
     assert not [p for p in ctx.settings.backup_dir.iterdir() if p.is_file()]
 
 
+@pytest.mark.sqlite_motor("SQLite .db-retentie en verified(); PG staat in test_backup_pg.py")
 def test_retention_counts_only_verified_backups(ctx):
     ctx.config.set("global", "", "backup.retention_count", 2, "t")
     folder = ctx.settings.backup_dir
@@ -195,6 +198,7 @@ def test_delivery_timeline_keeps_latest_event_per_item(ctx):
     assert [r["action"] for r in left] == ["a2"]  # de laatste stand blijft
 
 
+@pytest.mark.sqlite_motor("SQLite backup_to; PG staat in test_backup_pg.py")
 def test_backup_does_not_hold_the_write_lock(ctx, tmp_path):
     held = threading.Event()
     release = threading.Event()
@@ -218,6 +222,7 @@ def test_backup_does_not_hold_the_write_lock(ctx, tmp_path):
         "SELECT COUNT(*) FROM schema_migrations").fetchone()[0] > 0
 
 
+@pytest.mark.sqlite_motor("SQLite _verify_copy en proefherstel; PG staat in test_backup_pg.py")
 @pytest.mark.parametrize("stap", ["backup", "bundel"])
 def test_onderhoudsronde_houdt_schrijvers_niet_vast(ctx, monkeypatch, stap):
     """Na de start liep de ronde (back-up, hersteltest, bundel) minuten onder het startslot;
@@ -299,10 +304,10 @@ def test_health_database_check_runs_off_loop_and_is_cached(client, ctx, monkeypa
     assert len(calls) == 1 and calls[0] == ("quick_check", False)
 
 
-def test_vacuum_only_with_much_free_space(ctx, monkeypatch):
-    seen = {}
-    monkeypatch.setattr(ctx.db, "maintenance", lambda vacuum=False: seen.update(v=vacuum))
-    monkeypatch.setattr(ctx.db, "free_ratio", lambda: 0.05)
+def test_nachtonderhoud_draait_vacuum_alleen_op_zondag_op_postgres(ctx, monkeypatch):
+    seen: list[bool] = []
+    monkeypatch.setattr(ctx.db, "maintenance", lambda vacuum=False: seen.append(vacuum),
+                        raising=False)
 
     class Sunday(datetime):
         @classmethod
@@ -310,11 +315,20 @@ def test_vacuum_only_with_much_free_space(ctx, monkeypatch):
             return datetime(2026, 11, 8, 4, 30, tzinfo=tz)
 
     monkeypatch.setattr(housekeeping, "datetime", Sunday)
-    housekeeping.run_nightly(ctx)
-    assert seen["v"] is False
-    monkeypatch.setattr(ctx.db, "free_ratio", lambda: 0.5)
-    housekeeping.run_nightly(ctx)
-    assert seen["v"] is True
+    result = housekeeping.run_nightly(ctx)
+    if ctx.db.DIALECT == "postgres":
+        assert seen == [True] and result["vacuum"] is True
+
+        class Monday(datetime):
+            @classmethod
+            def now(cls, tz=None):  # noqa: D102
+                return datetime(2026, 11, 9, 4, 30, tzinfo=tz)
+
+        monkeypatch.setattr(housekeeping, "datetime", Monday)
+        assert housekeeping.run_nightly(ctx)["vacuum"] is False
+        assert seen == [True, False]
+    else:
+        assert seen == [] and result["vacuum"] is False
 
 
 def test_concurrent_migration_is_skipped_not_repeated(tmp_path):
@@ -518,6 +532,7 @@ def test_supervisor_makes_set_with_encoder_db_only_when_migration_pending(tmp_pa
     assert not preupdate.verify(made)
 
 
+@pytest.mark.sqlite_motor("SQLite preupdate-set; PG in test_terugzetten_pg.py")
 def test_pre_update_backup_listed_staged_and_swapped(tmp_path, monkeypatch):
     _controleer_terugzetting(tmp_path, monkeypatch, extra_audit=False)
 
@@ -797,6 +812,7 @@ def _as_auto(ctx, stamps: list[str]) -> list[Path]:
     return out
 
 
+@pytest.mark.sqlite_motor("SQLite .db-bestandsnamen; PG-retentie staat in test_backup_pg.py")
 def test_backup_loop_on_one_day_never_pushes_out_older_days(ctx):
     """Rapport 3: liep de back-up ooit elke 10 minuten, dan bleven de oudere dagen staan."""
     ctx.config.set("global", "", "backup.retention_count", 3, "t")
@@ -893,6 +909,7 @@ def test_diagnose_button_works_for_new_components(client, ctx):
     assert r.status_code == 200 and r.json()["ok"] is False  # nog geen back-up
 
 
+@pytest.mark.sqlite_motor("SQLite preupdate-set; PG in test_terugzetten_pg.py")
 def test_pre_update_restore_only_under_supervisor(client, ctx, monkeypatch):
     """Zonder supervisor (losse containers) wisselt niemand de databases om: niet klaarzetten,
     wel zichtbaar en downloadbaar."""

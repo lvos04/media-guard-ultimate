@@ -371,3 +371,55 @@ async def test_snel_falend_proces_bewaart_fatale_laatste_logregel(tmp_path: Path
     )
     assert "eerste waarschuwing" in log
     assert "fatale laatste regel" in log
+
+
+# -- Busy van het PostgreSQL-schrijfslot (MG-140 S5 ronde 2) ------------------------------------
+class _VirtueleTijd:
+    def __init__(self) -> None:
+        self.nu, self.pauzes = 1000.0, []
+
+    def monotonic(self) -> float:
+        return self.nu
+
+    async def sleep(self, t: float) -> None:
+        self.pauzes.append(t)
+        self.nu += t
+
+
+def test_busy_twee_keer_daarna_een_geslaagde_schrijfactie(monkeypatch):
+    from app import uitvoerder
+    from app.db import Busy
+
+    tijd = _VirtueleTijd()
+    monkeypatch.setattr(uitvoerder.time, "monotonic", tijd.monotonic)
+    monkeypatch.setattr(uitvoerder.asyncio, "sleep", tijd.sleep)
+    pogingen, geschreven = [], []
+
+    async def schrijf():
+        pogingen.append(1)
+        if len(pogingen) <= 2:
+            raise Busy("schrijfslot bezet")
+        geschreven.append("rij")
+        return "ok"
+
+    assert asyncio.run(uitvoerder.busy_retry(schrijf)) == "ok"
+    assert len(pogingen) == 3 and geschreven == ["rij"] and tijd.pauzes == [0.5, 1.0]
+
+
+def test_aanhoudende_busy_stopt_binnen_30_s_met_nette_fout(monkeypatch):
+    from app import uitvoerder
+    from app.db import Busy
+
+    tijd = _VirtueleTijd()
+    monkeypatch.setattr(uitvoerder.time, "monotonic", tijd.monotonic)
+    monkeypatch.setattr(uitvoerder.asyncio, "sleep", tijd.sleep)
+    pogingen = []
+
+    async def schrijf():
+        pogingen.append(1)
+        raise Busy("schrijfslot bezet")
+
+    with pytest.raises(Busy, match="schrijfslot bezet"):
+        asyncio.run(uitvoerder.busy_retry(schrijf))
+    assert sum(tijd.pauzes) <= uitvoerder.BUSY_RETRY_S == 30.0
+    assert tijd.pauzes == [0.5, 1.0, 2.0, 4.0, 8.0, 8.0] and len(pogingen) == 7

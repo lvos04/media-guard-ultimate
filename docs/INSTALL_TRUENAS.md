@@ -1,7 +1,9 @@
 # Installatie op TrueNAS SCALE — technische referentie
 
-> Gebruik voor TrueNAS uitsluitend het [standaard Custom App-formulier](../deploy/truenas/CUSTOM_APP.md)
-> met het alles-in-één-image `ghcr.io/lvos04/mediaguard-core:1.3.8-aio@sha256:87f2e05bad1c7eb78a0eda6dad04ed6e90625cc612afa61f2a79a41257296e25`.
+> Gebruik voor TrueNAS **altijd** het [standaard Custom App-formulier](../deploy/truenas/CUSTOM_APP.md)
+> met het alles-in-één-image `ghcr.io/lvos04/mediaguard-core:1.4.3-aio@sha256:f86e72392e7e4689aa306fe8c9df20c3647445de24397d31cd0874045db49c27`
+> (gelijk aan `digests.json` van release `v1.4.3`). De losse containers uit `deploy/truenas/compose.yaml` zijn
+> uitsluitend de referentie- en ontwikkelroute, geen TrueNAS-installatieweg.
 > De gids bevat de stappen voor installatie, upgrade en terugzetten via de TrueNAS-webinterface.
 
 Deze pagina beschrijft de indeling en onderdelen van de afzonderlijke containers voor
@@ -37,17 +39,27 @@ bestaande mappen en bestanden raakt hij niet aan):
 
 ```
 ${MG_APPDATA}/
-  core/                     core + recovery: mediaguard.db (SQLite-WAL), secret.key, backups/
-  encode/                   encoder: app.db, logs, eigen sleutelbestand
+  core/                     core + recovery: secret.key, backups/, pg-status.json (vanaf 1.4.0)
+    postgres/18/data/       PostgreSQL 18-datamap (0700, 568:568, alleen Unix-socket in /run/mediaguard/pg/)
+    postgres/pg-status.json kopie van het omzettingstoken
+    mediaguard.db           SQLite-bron (blijft na omzetting naar 1.4.0 onaangeroerd bewaard)
+    backups/                PG-dumps (*.dump + .json), voor-omzetting/, voor-terugzetten/, herstelbundel/
+  encode/                   encoder: logs, eigen sleutelbestand, app.db (blijft na omzetting bewaard)
   sonarr-series/  sonarr-anime/  radarr-films/  radarr-animefilms/   /config per fork
   secrets/
     internal/token          interne token (core, recovery, encoder)
+    core/pg-admin           libpq-passfile (0600) voor beheerder mg_admin
+    core/pg-core            libpq-passfile (0600) voor core en recovery (mg_core)
+    encode/pg               libpq-passfile (0600) voor encoder (mg_encode)
+    hookguard/pg            libpq-passfile (0600) voor hookwacht (mg_hookguard)
     <instantie>/apikey      Sonarr/Radarr-API-sleutel (ook nodig voor Seerr)
     <instantie>/hookkey     hook-sleutel fork → core
 ${MG_WORK}/
   encode/                   encoder /work: cache/, work/, staging/ (één filesystem)
   encode/staging/           geverifieerde AV1-uitvoer (recovery rw, core ro)
   quarantine/               originelen na vervanging (recovery rw, core ro)
+  mediaguard-omzetting/     tijdelijke SQLite-werkkopie tijdens eenmalige omzetting 1.3.x → 1.4.0
+  mediaguard-hersteltest/   tijdelijk wegwerpcluster + slot-lockbestand voor back-uphersteltests
 ${MG_DATA_ROOT}/
   media/tv  media/anime  media/movies  media/animefilms           rootmappen van de 4 forks
   downloads/tv  downloads/tv-anime  downloads/movies  downloads/movies-anime   categorieën
@@ -64,18 +76,23 @@ Welke container wat ziet:
 | mediaguard-encode | `encode` → `/config`, `secrets/internal` (ro) | `encode` → `/work` | `media` → `/data/media` (ro) |
 | 4 forks | eigen `<instantie>` → `/config`, eigen `secrets/<instantie>` (ro) | — | hele dataset → `/data` (downloads + media: hardlinks) |
 
-**Rechten (ACL).** Alle containers behalve init draaien als uid/gid **568** (`apps`).
+**Rechten (ACL).** Alle appdiensten (inclusief PostgreSQL 18 in de AIO) draaien als uid/gid **568** (`apps`).
 
-1. Storage → Datasets → *Add Dataset*, preset **Apps** voor `mg_appdata` en `mg_work`; voor
-   een bestaande mediadataset het bestaande preset houden.
-2. Per dataset: **Edit Permissions** → ACL-editor → entry *User: apps* met **Modify**
-   (lezen/schrijven/uitvoeren), *Apply permissions recursively* alleen aan voor de twee
-   nieuwe, lege datasets. **Nooit** een recursieve `chown`/ACL-wijziging over een bestaande
-   mediabibliotheek forceren als je die rechten al via een groep geregeld hebt; voeg dan
-   `apps` toe aan die groep of geef de ACL-entry alleen op `media/` en `downloads/`.
-3. Je downloadclient moet dezelfde map als `/data/downloads` zien (zelfde dataset koppelen);
+1. Storage → Datasets → *Add Dataset*, kies preset **Apps** voor `mg_appdata` (`/config`) en
+   `mg_work` (`/work`); voor een bestaande mediadataset de bestaande indeling behouden.
+2. Open per nieuwe dataset **Edit Permissions** en voer **Strip ACL** uit (recursief aan) met
+   eigenaar en groep **apps** (`568:568`). PostgreSQL 18 eist exact mode `0700` op
+   `/config/core/postgres/18/data` en `0600` op de wachtwoordbestanden onder `/config/secrets/`.
+   Met een geërfde ACL weigert `chmod` of blijven groeps-/wereldrechten staan; dan houdt de
+   bewaker de start tegen (`RightsWait`), toont op poort 30080 de probleempagina met de
+   instructie voor **Strip ACL** en probeert het elke 30 seconden opnieuw zonder bestaande data
+   te wijzigen.
+3. **Nooit** een recursieve `chown`/ACL-wijziging over een bestaande mediabibliotheek forceren
+   als je die rechten al via een groep geregeld hebt; voeg dan `apps` toe aan die groep of geef
+   de ACL-entry alleen op `media/` en `downloads/`.
+4. Je downloadclient moet dezelfde map als `/data/downloads` zien (zelfde dataset koppelen);
    anders per instantie een remote path mapping (UI → Instellingen › Downloadclients).
-4. Cache en staging horen op hetzelfde filesystem (één `mg_work`-dataset); dan verplaatst de
+5. Cache en staging horen op hetzelfde filesystem (één `mg_work`-dataset); dan verplaatst de
    encoder met `rename`. Liggen ze toch op verschillende mounts, dan valt hij terug op kopie +
    fsync + sha256-controle (langzamer, maar veilig).
 
@@ -93,12 +110,40 @@ krijgen de bibliotheek schrijfbaar gekoppeld, maar schrijven wordt in software t
   zonder migratie werken ze direct.
 - core, web en encoder zien `media/` altijd read-only.
 
-**Vrije ruimte.** De encoder pauzeert zijn banen als `mg_work` minder dan de *pauzebodem*
-vrij heeft (standaard **150 GB**; UI: Instellingen › AV1 & ruimte besparen → *Pauzebodem
-encodercache*, sleutel `encoding.cache_min_free_gb`; core zet de waarde door naar de encoder).
-De reden staat in *Wacht op jou* op Overzicht en bij Instellingen › Systeem & back-ups →
-*Technische details tonen* → Componenten (`lanes_paused`). Plan `mg_work` dus ruim boven 150 GB +
-de grootste bron die je wilt hercoderen.
+**Vrije ruimte (appdata `/config` én `/work`).**
+
+- **Appdata (`/config`):** in 1.4.0 staan het PostgreSQL 18-cluster (`/config/core/postgres/18/data`),
+  de onaangeroerde SQLite-bron (`core/mediaguard.db` en `encode/app.db`) en alle PG-dumps
+  (`core/backups/*.dump`, pre-update-dumps en eventuele herstelbundels) op `/config`. Bij de
+  eenmalige omzetting van 1.3.x naar 1.4.0 controleert de bewaker vooraf of `/config` minimaal
+  `3 × (bron + WAL) + 512 MB (max_wal_size) + 1 GB` vrij heeft, plus `1 × (bron + WAL)` extra
+  zolang er voor die bron nog geen ruwe bronset in `core/backups/voor-omzetting/` ligt. Reken bij
+  een bestaande database van ~630 MB op minstens 4 GB vrije ruimte op `/config`, plus ruimte voor
+  dagelijkse dumps (standaard 14) en maximaal 3 `mediaguard-update-*.dump`-bestanden.
+- **Werkdataset (`/work`):** tijdens de eenmalige omzetting staat een tijdelijke werkkopie onder
+  `/work/mediaguard-omzetting/` (vereist vrij ≥ `1,2 × (bron + WAL)`; wordt direct na een gelukte
+  omzetting opgeruimd). Daarnaast draait de hersteltest van elke PG-back-up in een geïsoleerd
+  wegwerpcluster onder `/work/mediaguard-hersteltest/` (vereist vrij ≥ `1,3 × database_size + 256 MB`).
+  De encoder pauzeert zijn banen bovendien als `/work` minder dan de *pauzebodem* vrij heeft
+  (standaard **150 GB**; UI: Instellingen › AV1 & ruimte besparen → *Pauzebodem encodercache*,
+  sleutel `encoding.cache_min_free_gb`). Plan `/work` dus ruim boven 150 GB + de grootste bron
+  plus de benodigde ruimte voor het wegwerpcluster.
+
+**Geheugenbudget en stoppen (1.4.3).**
+- **Geheugenbudget:** PostgreSQL 18 draait in de AIO met vaste, compacte limieten voor een
+  4 GB-omgeving naast Emby, de vier forks en GPU-encodes (`shared_buffers = 64MB`,
+  `effective_cache_size = 256MB`, `work_mem = 4MB`, `maintenance_work_mem = 32MB` / `64MB` tijdens
+  de eenmalige omzetting, `max_connections = 30`, `wal_buffers = 4MB`, `max_wal_size = 512MB`,
+  `autovacuum_max_workers = 2`, `jit = off`, `huge_pages = off`). Lokale meting: leeg ~32 MB,
+  onder belasting ~38 MB gedeeld; doel in productie is onder ~150 MB RSS. Houd naast Emby en GPU-taken
+  rekening met dit extra geheugengebruik en zet bij de eerste installatie geen te krappe containerlimiet.
+- **Stoppen/bijwerken:** het TrueNAS Custom App-formulier biedt geen instelbare stoptermijn.
+  Pauzeer daarom lopende encodes in de MediaGuard-UI voordat je stopt of bijwerkt. Vanaf 1.4.3
+  werkt de bewaker binnen de standaard stoptijd van 10 s (budget 9 s): de app-diensten krijgen
+  `SIGTERM`, PostgreSQL krijgt na ongeveer 3,5 s `SIGINT` (*fast shutdown*) en sluit schoon af;
+  wat daarna nog loopt, krijgt aan het einde `SIGKILL`. Alleen bij Docker Compose/YAML kun je
+  meer tijd geven: zet dan `stop_grace_period` (bijvoorbeeld `60s`) én `MG_STOP_TIMEOUT` op
+  dezelfde waarde.
 
 ## 3. Poorten
 
@@ -136,14 +181,21 @@ De encoder krijgt alleen het device `/dev/dri` en de groepen van de rendernodes;
    (group_add render/video ontbreekt?)"). AV1-encode in hardware vraagt Intel Arc of nieuwer;
    UHD 770 kan geen AV1 encoderen.
 
-## 5. Losse containers starten
+## 5. Losse containers starten (referentie- en ontwikkelroute)
 
-> **Alleen voor ontwikkeling, geen installatieweg.**
+> **Alleen voor ontwikkeling en CI; op TrueNAS is de standaard Custom App altijd leidend.**
+>
+> **Waarschuwing:** de losse compose-route voert **geen automatische SQLite→PostgreSQL-omzetting en geen tokenpoort** uit (die zitten alleen in de AIO). Gebruik haar uitsluitend op **lege** test- of ontwikkelappdata; op bestaande appdata met `core/mediaguard.db` of `encode/app.db` starten core, recovery en encoder op een lege PostgreSQL-database. `mg_pgdata` is een apart Docker-volume buiten `MG_APPDATA` (valt dus buiten een snapshot of back-up van appdata), en compose gebruikt één dev-rol in plaats van de drie gescheiden AIO-rollen.
 
 Gebruik de [ontwikkelinstellingen](../.env.example) met lokale testmappen voor `MG_APPDATA`,
-`MG_WORK` en `MG_DATA_ROOT`. Aanvullende instellingen staan in
-[`deploy/truenas/env.example`](../deploy/truenas/env.example). Zie [README §9](../README.md#9-lokaal-starten-ontwikkeling)
-voor de lokale opdrachten. Lokaal kun je de ontwikkelconfiguratie met
+`MG_WORK` en `MG_DATA_ROOT`. Aanvullende instellingen — waaronder de variabelen voor de
+losse `postgres:18`-dienst (`MG_PG_IMAGE`, `MG_PG_DB`, `MG_PG_USER`, `MG_PG_PASSWORD`,
+`MG_PG_DSN`) — staan in [`deploy/truenas/env.example`](../deploy/truenas/env.example). De
+compose-definitie koppelt `mediaguard-core`, `mediaguard-recovery` en `mediaguard-encode` via
+`MG_PG_DSN` aan de dienst `postgres` (eigen named volume `mg_pgdata`, healthcheck via `pg_isready`,
+`stop_grace_period: 60s` en `stop_signal: SIGINT`). Zie
+[README §9](../README.md#9-lokaal-starten-ontwikkeling) voor de lokale opdrachten. Lokaal kun je
+de ontwikkelconfiguratie met
 `docker compose --env-file .env -f deploy/truenas/compose.yaml config -q` controleren.
 
 ## 6. Upgraden
@@ -160,8 +212,8 @@ Zie `scripts/aio-smoke.py` en `scripts/upgradebewijs.py`.
 | Wat | Hoe | Herstel |
 |---|---|---|
 | Gehele appdata | periodieke ZFS-snapshots en replicatie van de appdata-dataset (Data Protection → Periodic Snapshot Tasks) | Stop MediaGuard en herstel de bijpassende snapshot én image volgens §8.1 |
-| Core-DB (consistent, online) | automatisch dagelijks (`backup.daily_enabled`, `backup.retention_count` = 14) en handmatig in de UI; bestanden in `${MG_APPDATA}/core/backups/` met sha256 en integriteitscontrole | UI → Instellingen › Systeem & back-ups → Back-ups → ⋮ → *Terugzetten* (typ de back-upnaam; maakt eerst een veiligheidsback-up) |
-| Encoder-DB | automatische back-ups van de encoder in `${MG_APPDATA}/encode/` (functie `automatische_backups`) | via snapshot van `mg_appdata` |
+| Core- en Encoder-DB (consistent, online) | automatisch dagelijks (`backup.daily_enabled`, `backup.retention_count` = 14) en handmatig in de UI als één `pg_dump -Fc`-momentopname (`mediaguard-<soort>-<tijd>.dump` + `.json`) in `${MG_APPDATA}/core/backups/`, met hersteltest in een geïsoleerd wegwerpcluster op `/work` | UI → Instellingen › Systeem & back-ups → Back-ups → ⋮ → *Herstellen* (zet de dump of een oude `.db`-back-up klaar voor de volgende start; zie [Dataherstel](DATA_RECOVERY.md)) |
+| Vooraf bij PG-migraties | verplichte pre-update-dump (`mediaguard-update-<tijd>.dump`, laatste 3 bewaard) vóór openstaande PG-migraties; bij fout starten geen migraties | via dezelfde terugzetactie in de UI of `mediaguard.pg.status` |
 | Forks | native Sonarr/Radarr-back-ups in `${MG_APPDATA}/<instantie>/Backups/` | Sonarr/Radarr → System → Backup → Restore |
 | Sleutels | `${MG_APPDATA}/secrets/` en `core/secret.key` | zitten in de snapshot; zonder `secret.key` zijn de in de UI ingevoerde geheimen niet te ontsleutelen |
 | Originelen na AV1-vervanging | Standaard onder `/data/.mediaguard-quarantine` per bibliotheekroot (`library_root`), of in `/work/quarantine` (`central`). Het journaal staat in appdata. | Neem de gebruikte datasets mee in dezelfde [herstelset](../deploy/truenas/CUSTOM_APP.md#back-up-en-upgrade). Herstel een origineel via **Ruimte → Terugzetten**. Zie [Dataherstel](DATA_RECOVERY.md). |
@@ -173,15 +225,17 @@ wachtwoorden.
 
 ### 8.1 Alles-in-één (Custom App)
 
-Volg [Terugzetten na een mislukte upgrade](../deploy/truenas/CUSTOM_APP.md#terugzetten-na-een-mislukte-upgrade).
-Bewaar de toestand van na de update. Gebruik de bijpassende klonen van appdata, werk en
-media voor de vorige image met digest. Laat Emby op de actuele bibliotheek.
+Volg [Terugzetten na een mislukte upgrade](../deploy/truenas/CUSTOM_APP.md#terugzetten-na-een-mislukte-upgrade)
+en [BIJWERKEN.md](../deploy/truenas/BIJWERKEN.md):
+- Vanuit **1.4.x** (1.4.3) met behoud van in 1.4.x opgebouwde voortgang kan je uitsluitend terug naar **1.3.8** (AIO) via **Instellingen › Systeem & back-ups → Terug naar 1.3.x voorbereiden**. Zonder die export start 1.3.8 veilig alleen-lezen vanwege het omzettingstoken.
+- Naar **1.2.2** (en oudere `1.3.x` zonder tokenwacht) geldt uitsluitend route (a): zet de snapshotklonen van vóór de upgrade terug op de oude image + digest (alle voortgang sinds de upgrade vervalt dan; Emby blijft op zijn actuele bibliotheek).
 
 Als de kern of de AV1-engine in de huidige bronstand een onbekende schemaversie vindt,
 meldt de web-URL dat een bijpassende versie of herstelset nodig is. MediaGuard
 pauzeert de automatische acties en weigert nieuwe downloads. De database-inhoud
-blijft bewaard. Bij het lezen van een actief SQLite-journaal kunnen de hulpbestanden
-`-wal` en `-shm` naast de database ontstaan of wijzigen.
+blijft bewaard. Bij een teruggezette of onbekende SQLite-stand (vóór omzetting) kunnen bij het
+lezen van een actief SQLite-journaal de hulpbestanden `-wal` en `-shm` naast de database
+ontstaan of wijzigen; ná omzetting naar 1.4.0 opent 1.4.0 de live SQLite nooit meer.
 
 ## 9. Verwijderen zonder media te raken
 

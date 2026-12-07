@@ -64,20 +64,23 @@ def read_batch(db: Database, cursor: str | None, *, channel: Literal["poll", "ss
             raise ExpiredCursor
 
     # Alleen SSE leest de oorspronkelijke payload. De connector selecteert enkel envelopevelden.
+    # Het correlatienummer haalt connector/events.py er in Python uit (op beide motoren gelijk).
     fields = "e.instance_id, e.payload," if channel == "sse" else """
         CASE WHEN e.topic IN ('mediaserver.refresh.requested', 'mediaserver.refresh.failed')
-                  AND json_valid(e.payload)
-             THEN CASE WHEN json_type(e.payload, '$.correlation_id')='integer'
-                       THEN json_extract(e.payload, '$.correlation_id') END
-        END AS refresh_transaction,"""
+             THEN e.payload END AS refresh_payload,"""
     order = "DESC" if newest else "ASC"
+    # Laatst uitgegeven outbox-ID: sqlite_sequence of de identity-reeks. Die reeks kan een nog
+    # niet gecommitte schrijver al tonen; dat is hier veilig, want issued_through begrenst
+    # alleen (verlopen cursor, SSE-grens) en wordt nooit zelf een leespositie.
+    issued = ("pg_sequence_last_value(pg_get_serial_sequence('outbox_events', 'id')::regclass)"
+              if db.DIALECT == "postgres" else
+              "(SELECT seq FROM sqlite_sequence WHERE name='outbox_events')")
     rows = db.fetch_all(
         f"""SELECT r.deleted_through, r.revision, r.cursor_key, g.generation,
                    h.witness, old.witness AS past, a.birth AS anchor,
                    EXISTS(SELECT 1 FROM outbox_deletions
                           WHERE revision > ? AND event_id >= ?) AS lost,
-                   COALESCE((SELECT seq FROM sqlite_sequence WHERE name='outbox_events'), 0)
-                       AS issued_through,
+                   COALESCE({issued}, 0) AS issued_through,
                    p.*, s.birth
             FROM outbox_retention r JOIN outbox_generation g USING (singleton)
             LEFT JOIN outbox_cursor_history h ON h.revision=r.revision
