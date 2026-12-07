@@ -1,10 +1,10 @@
 {
   "toelichting": "De direct vorige uitgebrachte MediaGuard-release voor het upgradebewijs (HARDE EIS, contract 1.3 §2.3 regel 7b, C1.3-MGU-03). scripts/upgradebewijs.py start precies deze image (op digest) op de fixture tests/fixtures/aio/core-<versie>.{sql,json}. Bij elke nieuwe release: na publicatie hier de nieuwe versie en digest zetten en de fixture op de releasecommit maken (scripts/make-aio-fixture.py).",
-  "versie": "1.3.8",
-  "image": "ghcr.io/lvos04/mediaguard-core:1.3.8-aio",
-  "digest": "sha256:87f2e05bad1c7eb78a0eda6dad04ed6e90625cc612afa61f2a79a41257296e25",
-  "fixture": "tests/fixtures/aio/core-1.3.8",
-  "herkomst": "Release v1.3.8 (hotfix) van lvos04/media-guard-ultimate, GitHub-run 47149349598. De SHA-256 van het anoniem opgehaalde GHCR-manifest komt op 2026-12-03 overeen met digests.json; label org.opencontainers.image.revision b00092e894eea0709854d065daecdc3c9311e3d9 (versie 1.3.8). Het schema is gelijk aan 1.3.7, 1.3.6, 1.3.5 en 1.3.3; de fixture is de dump van core-1.3.7 met appversie 1.3.8.",
+  "versie": "1.4.2",
+  "image": "ghcr.io/lvos04/mediaguard-core:1.4.2-aio",
+  "digest": "sha256:f810bb513107014757d566c306b204be6134a7658e2048a467cb2cd5284f839d",
+  "fixture": "tests/fixtures/aio/core-1.4.2",
+  "herkomst": "Release v1.4.2 van lvos04/media-guard-ultimate, GitHub-run 47802049075. De SHA-256 van het anoniem opgehaalde GHCR-manifest komt op 2026-12-07 overeen met digests.json en aio.spdx.json; label org.opencontainers.image.revision c6a040d0dbcf6640d0d7f0ba15772fb4d58500f3 (versie 1.4.2). Het SQLite-schema is gelijk aan 1.3.8 (geen nieuwe SQLite-migraties); de fixture is de dump van core-1.3.8 met appversie 1.4.2, die 1.4.2 bij de eerste start omzet naar PostgreSQL.",
   "poorten_toelichting": "MediaGuard 1.4.0 (PostgreSQL, MG-140 ONTWERP-PG §5.3): release.yml draait de poort voor elke versie hieronder (1.2.2: oudste ondersteunde lijn, alleen terugweg (a); 1.3.6: zonder wacht op het omzettingstoken, conflict; 1.3.8: met wacht, terugweg (b)). Digests anoniem gelezen uit GHCR (MG-140 S8) en lokaal gelijk aan de opgehaalde images; de fixture is tests/fixtures/aio/core-<versie>.",
   "poorten": [
     {
