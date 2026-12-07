@@ -2,7 +2,7 @@
 
 ## 1.4.1
 
-**Voor het updaten:** laat lopende of half-afgemaakte AV1-jobs eerst afronden, want door de nieuwe keyframe- en zoekindexvlaggen passen oude hervatpunten niet meer; er gaat geen bron- of kijkgegeven verloren, maar een halve job start anders opnieuw.
+**Voor het updaten:** laat lopende of half-afgemaakte **GPU**-AV1-jobs (`av1_qsv`/`av1_vaapi`) eerst afronden, want door de nieuwe keyframevlaggen passen oude GPU-hervatpunten niet meer en een halve GPU-job start dan opnieuw; er gaat geen bron- of kijkgegeven verloren. Lopende CPU-jobs (`libsvtav1`) worden wél hervat.
 
 Eerste uitgebrachte PostgreSQL-18-release. `v1.4.0` is **niet gepubliceerd** (geen image op GHCR, geen
 GitHub-release): de releasepijplijn stopte op Python 3.14.10, waar `json.loads` te diep geneste JSON niet meer

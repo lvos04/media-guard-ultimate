@@ -94,6 +94,11 @@ def oud_bestand(cache: Path) -> Path:
 
 def _mediaplan(args: list[str]) -> list[str]:
     plan = args.copy()
+    # Containermuxvlaggen voor _mux(); ze wijzigen de gecodeerde beelden niet.
+    for vlag in CUES_VOORIN[::2]:
+        while vlag in plan[:-1]:
+            i = plan.index(vlag)
+            del plan[i : i + 2]
     if "-threads" in plan:
         plan[plan.index("-threads") + 1] = "automatisch"
     if "-svtav1-params" in plan:
@@ -112,6 +117,12 @@ def controleer_oud_plan(opgeslagen: str | None, args: list[str]) -> None:
             del oud[-3:-1]
         if _mediaplan(oud) == _mediaplan(args):
             return
+        # Migratie: een pre-1.4.1 libsvtav1-plan kende nog geen -g. Alleen daar mag -g <waarde>
+        # ontbreken; GPU-plannen en een gewijzigde -g blijven geweigerd.
+        if "libsvtav1" in oud and "-g" not in oud and "-g" in args:
+            i = args.index("-g")
+            if _mediaplan(oud) == _mediaplan(args[:i] + args[i + 2 :]):
+                return
     except (IndexError, ValueError):
         pass
     raise Hervatfout("De opgeslagen encoderopdracht past niet bij het oude deelbestand")

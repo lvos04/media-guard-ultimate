@@ -5,6 +5,7 @@ zelf is NIET GEVALIDEERD."""
 from __future__ import annotations
 
 import asyncio
+import json
 import subprocess
 from collections.abc import Iterator
 from pathlib import Path
@@ -219,3 +220,31 @@ def test_lookahead_poort_keurt_niet_spoelbaar_af_voor_de_beeldtelling(
     reden = asyncio.run(uitvoerder.lookahead_gate(
         None, 1, av1["bron"].parent / "weg.mkv", av1["kapot"], 60, 1, 20.0, 120))  # type: ignore[arg-type]
     assert reden == "niet goed doorspoelbaar: 1 keyframe(s) in het videospoor"
+
+
+# --- Hervatten van een deelbestand uit een pre-1.4.1 plan ---
+_NIEUW_CPU = ["ffmpeg", "-i", "in.mkv", "-c:v", "libsvtav1", "-svtav1-params", "lp=2", "-g", "120",
+              "-an", *commandos.CUES_VOORIN, "uit.mkv"]
+_OUD_CPU = ["ffmpeg", "-i", "in.mkv", "-c:v", "libsvtav1", "-svtav1-params", "lp=4", "-an",
+            "uit.mkv"]
+_OUD_GPU = ["ffmpeg", "-i", "in.mkv", "-c:v", "av1_qsv", "-an", "uit.mkv"]
+
+
+def test_oud_cpu_plan_zonder_g_en_cues_wordt_hervat() -> None:
+    hervatpunten.controleer_oud_plan(json.dumps(_OUD_CPU), _NIEUW_CPU)
+
+
+def test_oud_gpu_plan_zonder_keyframevlaggen_wordt_geweigerd() -> None:
+    nieuw = ["ffmpeg", "-i", "in.mkv", "-c:v", "av1_qsv", "-g", "120", "-forced_idr", "1", "-an",
+             *commandos.CUES_VOORIN, "uit.mkv"]
+    with pytest.raises(hervatpunten.Hervatfout):
+        hervatpunten.controleer_oud_plan(json.dumps(_OUD_GPU), nieuw)
+
+
+def test_afwijkende_g_wordt_geweigerd() -> None:
+    oud = [a if a != "lp=4" else "lp=2" for a in _OUD_CPU]
+    oud[oud.index("-an"):oud.index("-an")] = ["-g", "120"]
+    hervatpunten.controleer_oud_plan(json.dumps(oud), _NIEUW_CPU)  # gelijke -g mag
+    nieuw = ["240" if a == "120" else a for a in _NIEUW_CPU]
+    with pytest.raises(hervatpunten.Hervatfout):
+        hervatpunten.controleer_oud_plan(json.dumps(oud), nieuw)
