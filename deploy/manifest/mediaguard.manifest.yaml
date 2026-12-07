@@ -183,3 +183,8 @@ accounts:
     aanmaak: eerste_gebruik
     controle: beheerder_ingesteld
     beschrijving_nl: De beheerder maakt het account aan in MediaGuard tijdens de eerste start.
+accepted_findings:
+  - code: digest_pending_release
+    reden_nl: >-
+      BLOK-06. Vul na publicatie de registerdigest voor de AIO-tag in vanuit de geverifieerde
+      releasebijlage digests.json en verwijder dan deze uitzondering. Installatie en update wachten op dit bewijs.
