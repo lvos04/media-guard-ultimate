@@ -224,7 +224,7 @@ wachtwoorden.
 
 Volg [Terugzetten na een mislukte upgrade](../deploy/truenas/CUSTOM_APP.md#terugzetten-na-een-mislukte-upgrade)
 en [BIJWERKEN.md](../deploy/truenas/BIJWERKEN.md):
-- Vanuit **1.4.0** met behoud van in 1.4.0 opgebouwde voortgang kan je uitsluitend terug naar **1.3.8** (AIO) via **Instellingen › Systeem & back-ups → Terug naar 1.3.x voorbereiden**. Zonder die export start 1.3.8 veilig alleen-lezen vanwege het omzettingstoken.
+- Vanuit **1.4.x** (1.4.1) met behoud van in 1.4.x opgebouwde voortgang kan je uitsluitend terug naar **1.3.8** (AIO) via **Instellingen › Systeem & back-ups → Terug naar 1.3.x voorbereiden**. Zonder die export start 1.3.8 veilig alleen-lezen vanwege het omzettingstoken.
 - Naar **1.2.2** (en oudere `1.3.x` zonder tokenwacht) geldt uitsluitend route (a): zet de snapshotklonen van vóór de upgrade terug op de oude image + digest (alle voortgang sinds de upgrade vervalt dan; Emby blijft op zijn actuele bibliotheek).
 
 Als de kern of de AV1-engine in de huidige bronstand een onbekende schemaversie vindt,

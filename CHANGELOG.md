@@ -12,6 +12,22 @@ met een `RecursionError` afwijst. Alle wijzigingen van 1.4.0 hieronder gelden da
   het gedrag op elke Python-versie gelijk is. Haken in strings en `\"`/`\\`-escapes tellen niet mee.
 - Versienummers in `VERSION`, manifesten, web, OpenAPI en de installatiedocumentatie staan op 1.4.1. Het
   upgradebewijs blijft de drie poorten 1.2.2, 1.3.6 en 1.3.8 → 1.4.1 gebruiken.
+- **AV1 weer doorspoelbaar (GPU en CPU):** GPU-encodes (`av1_qsv`) kregen geen `-g` en hadden op de NAS
+  geen tussentijdse keyframes, waardoor Emby niet kon doorspoelen. Elke AV1-encode krijgt nu altijd `-g`:
+  automatisch elke ~5 s een keyframe op basis van de framerate (begrensd op 48–300 beelden, 120 als de
+  framerate onbekend is), bij `av1_qsv` met `-forced_idr 1`. De knop *GOP-lengte op de GPU* blijft
+  0–600; 0 betekent nu "automatisch" in plaats van "de driver beslist".
+- **Matroska-zoekindex vooraan:** het eindbestand (ook de samenvoeging van de hervatfragmenten) krijgt
+  `-reserve_index_space 500k -cues_to_front 1`; de segmentmuxer krijgt die opties niet. Na het
+  terugzetten van HDR10-metadata met mkvmerge staat de index achteraan, met een verwijzing vooraan.
+- **Verplichte spoelbaarheidscontrole:** de eindcontrole en de lookahead-poort lezen de videopakketten
+  (zonder decoderen) en keuren een resultaat langer dan 15 s af bij minder dan twee keyframes, een eerste
+  keyframe na 10 s, een gat groter dan max(15 s, 2,5 × de GOP-lengte) of een mislukte spoelproef naar het
+  midden. Het origineel wordt dan niet vervangen; na lookahead volgt automatisch VBR zonder lookahead.
+  Opschonen (alleen remuxen) valt erbuiten.
+- NIET GEVALIDEERD (hardware): Intel Arc A310 GPU-encode op de echte NAS; lokaal bewezen op FFmpeg
+  8.1.3-encodervlaggen, libsvtav1 + hervatpunten (-f segment / -f concat) + mkvmerge en de
+  spoelbaarheidscontrole in verificatie.py.
 
 ## 1.4.0
 

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from app.media import commandos
 from app.media.beslissen import Besluit
 from app.media.dv_controle import controleer_dv, kleur_gelijk, mediainfo_kleur
 from app.media.hdr10plus_controle import controleer_hdr10plus
@@ -64,6 +66,61 @@ def _content_light_equal(source: object, result: object) -> bool:
     # waarden blijven hieronder bewust exact vergeleken.
     empty_values = {"", "0,0"}
     return source_value in empty_values and result_value in empty_values
+
+
+KORTE_CLIP_S = 15.0
+EERSTE_KEYFRAME_S = 10.0
+
+
+def _video_pakketten(path: Path, interval: list[str], timeout: float) -> list[tuple[float, bool]]:
+    """(pts, keyframe) van de videopakketten; leest alleen pakketkoppen, decodeert niets."""
+    result = subprocess.run(
+        ["ffprobe", "-v", "error", "-threads", "1", "-select_streams", "v:0", *interval,
+         "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0", str(path)],
+        capture_output=True, text=True, timeout=timeout, check=False)
+    if result.returncode:
+        raise ValueError((result.stderr.strip() or f"exitcode {result.returncode}")[:200])
+    pakketten = []
+    for regel in result.stdout.splitlines():
+        pts, _, flags = regel.partition(",")
+        if pts and pts != "N/A":
+            pakketten.append((float(pts), "K" in flags))
+    return pakketten
+
+
+def controleer_keyframes(path: Path, duration: float, gop: int = 0,
+                         timeout: float = 600) -> str | None:
+    """Spoelbaarheid van een geëncodeerd resultaat (MG-141). None = goed, anders de reden.
+
+    Eist minstens twee keyframes, de eerste binnen 10 s, geen gat tussen keyframes (en tot het
+    einde) groter dan max(15 s, 2,5 × de GOP-lengte) en een werkende spoelproef naar het midden
+    via de zoekindex. Clips van hooguit 15 s worden niet gecontroleerd."""
+    if duration <= KORTE_CLIP_S:
+        return None
+    timeout = max(timeout, duration)  # trage opslag mag een lange film niet afkeuren
+    try:
+        pakketten = _video_pakketten(path, [], timeout)
+        keys = sorted(t for t, key in pakketten if key)
+        if len(keys) < 2:
+            return f"{len(keys)} keyframe(s) in het videospoor"
+        start = min(t for t, _ in pakketten)
+        if keys[0] - start > EERSTE_KEYFRAME_S:
+            return f"eerste keyframe pas na {keys[0] - start:.1f} s"
+        # GOP in seconden met de gemeten beeldsnelheid: r_frame_rate kan bij VFR misleiden.
+        gop_s = (gop or commandos.GOP_TERUGVAL) * duration / len(pakketten)
+        drempel = max(KORTE_CLIP_S, 2.5 * gop_s)
+        grenzen = zip(keys, [*keys[1:], start + duration], strict=True)
+        gat, waar = max((b - a, a) for a, b in grenzen)
+        if gat > drempel:
+            return f"{gat:.1f} s zonder keyframe vanaf {waar - start:.1f} s (grens {drempel:.1f} s)"
+        midden = start + duration / 2
+        # Spoelproef: de demuxer moet via de index op een keyframe vlak vóór het midden landen.
+        eerste = _video_pakketten(path, ["-read_intervals", f"{midden:.3f}%+#1"], timeout)
+        if not eerste or not eerste[0][1] or not midden - drempel <= eerste[0][0] <= midden + 1:
+            return f"spoelen naar {midden - start:.0f} s landt niet op een keyframe"
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        return f"keyframes niet leesbaar ({exc})"
+    return None
 
 
 def verify_result(
@@ -129,6 +186,14 @@ def verify_result(
         reason = ("speelduur wijkt af van de bron" if _known_duration(result.get("duration"))
                   else "speelduur van het resultaat is onbekend")
         return VerificationResult(False, reason, result, mastering_equal)
+    if decision.actie != "opschonen" and result_path.exists():
+        # Alleen bij een nieuwe videostroom; opschonen kopieert de bronvideo ongewijzigd.
+        gop = max(commandos.auto_gop(source_probe), commandos.gpu_gop(source_probe))
+        probleem = controleer_keyframes(result_path, float(source_probe.get("duration") or 0),
+                                        gop)
+        if probleem:
+            return VerificationResult(False, "resultaat is niet goed doorspoelbaar: " + probleem,
+                                      result, mastering_equal)
     if bool(source_probe.get("is_hdr10")) or int(source_probe.get("dv_profile") or 0):
         kleur_ok, kleur_reden = kleur_gelijk(source_probe.get("kleur"), result.get("kleur"))
         if not kleur_ok:

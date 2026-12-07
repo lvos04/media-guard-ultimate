@@ -32,7 +32,7 @@ from app.media.beslissen import STANDAARD, Besluit
 from app.media.probe import probe
 from app.mediaguard.handoff import stage_for_commit
 from app.onderhoud import append_job_log, record_failure
-from app.verificatie import VerificationResult, verify_result
+from app.verificatie import VerificationResult, controleer_keyframes, verify_result
 from app.vervanging import ReplacementError, atomic_replace
 
 LOGGER = logging.getLogger(__name__)
@@ -1353,12 +1353,17 @@ async def _gate_count(database: Database, job_id: int, path: Path, threads: int,
 
 
 async def lookahead_gate(database: Database, job_id: int, source: Path, result: Path,
-                         timeout: float, threads: int = 1) -> str | None:
+                         timeout: float, threads: int = 1, duration: float = 0.0,
+                         gop: int = 0) -> str | None:
     """Corruptiepoort na een GPU-encode met lookahead (MG-137, RAPPORT-LOOKAHEAD-2: 26.1.2 met
     AEnc verloor beelden en gaf decodeerfouten op lange titels). Bron én resultaat worden
     gedecodeerd geteld, zoals de hervatpunten: pakketten tellen klopt niet bij open GOP
     (RASL-beelden na een CRA vallen weg) of losse veldpakketten. Elke foutregel in het
-    resultaat of een ander aantal beelden keurt af. Reden of None; GateTimeout bij te lang."""
+    resultaat of een ander aantal beelden keurt af. Reden of None; GateTimeout bij te lang.
+    Eerst de snelle spoelbaarheidscontrole (MG-141): te weinig keyframes keurt ook af."""
+    probleem = await asyncio.to_thread(controleer_keyframes, result, duration, gop)
+    if probleem:
+        return f"niet goed doorspoelbaar: {probleem}"
     deadline = [asyncio.get_running_loop().time() + timeout]  # gedeeld door beide tellingen
     expected, _ = await _gate_count(database, job_id, source, threads, deadline)
     if expected is None:
@@ -2058,7 +2063,8 @@ async def run_job(
                 try:
                     problem = await lookahead_gate(
                         database, job_id, encode_source, partial, timeout,
-                        int(profile.get("cpu_budget_threads") or 1))
+                        int(profile.get("cpu_budget_threads") or 1), duration,
+                        commandos.gpu_gop(command_probe))
                 except GateTimeout:
                     log_text = (f"Corruptiepoort na lookahead niet afgerond binnen "
                                 f"{int(timeout)} s (time-out); uitvoer niet gebruikt, "

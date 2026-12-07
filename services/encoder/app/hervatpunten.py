@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Self
 
 from app.db import Database
+from app.media.commandos import CUES_VOORIN
 from app.vervanging import file_sha256
 
 INTERVAL = 60
@@ -406,7 +407,8 @@ def _video(args: list[str], state: Hervatpunt, frames: int) -> list[str]:
         if (
             (flag == "-map" and video[i + 1] != "0:v:0")
             or flag.startswith("-c:s:")
-            or flag in ("-map_chapters", "-f")
+            # Matroska-indexopties horen bij het eindbestand (_mux), niet bij de segmentmuxer.
+            or flag in ("-map_chapters", "-f", *CUES_VOORIN[::2])
         ):
             del video[i : i + 2]
         else:
@@ -489,6 +491,7 @@ def _mux(args: list[str], state: Hervatpunt) -> list[str]:
         "1",
         "-max_muxing_queue_size",
         "9999",
+        *CUES_VOORIN,
         "-f",
         "matroska",
         args[-1],

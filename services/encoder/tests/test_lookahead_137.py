@@ -373,11 +373,11 @@ async def test_poort_afgekeurd_uitvoer_weg_en_opnieuw_zonder_lookahead(
         deel.write_bytes(b"geen echte video")
         return True
 
-    gates: list[tuple[Path, int]] = []
+    gates: list[tuple[Path, int, float, int]] = []
 
     async def gate(_db: Any, _job: int, _source: Path, result: Path, _timeout: float,
-                   threads: int = 1) -> str:
-        gates.append((result, threads))
+                   threads: int = 1, duration: float = 0.0, gop: int = 0) -> str:
+        gates.append((result, threads, duration, gop))
         return "17505 van 17620 beelden"
 
     monkeypatch.setattr(uitvoerder.hervatpunten, "encode", fake_encode)
@@ -386,6 +386,7 @@ async def test_poort_afgekeurd_uitvoer_weg_en_opnieuw_zonder_lookahead(
                                         storage_validator=lambda: None)
     assert len(calls) == 2 and len(gates) == 1  # de poort alleen na de lookahead-encode
     assert gates[0][1] >= 1  # threadbudget meegegeven
+    assert gates[0][2] > 0 and gates[0][3] >= 48  # MG-141: duur en GOP voor de keyframecontrole
     assert "-look_ahead_depth" in calls[0] and "-look_ahead_depth" not in calls[1]
     assert "afgekeurd (17505 van 17620 beelden)" in _logs(database, job_id)
     row = database.fetch_one("SELECT status FROM job WHERE id=?", (job_id,))

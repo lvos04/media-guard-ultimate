@@ -83,8 +83,9 @@ KNOBS: tuple[Knob, ...] = (
          "Adaptieve I/B-frames op de GPU",
          "Variant B: -adaptive_i 1 -adaptive_b 1 -b_strategy 1. Uit = de driver beslist."),
     Knob("gpu_gop", "int", 0, 0, 600, None, "GOP-lengte op de GPU (frames)",
-         "Variant C: vaste afstand tussen keyframes (-g), bijvoorbeeld 240. 0 = de driver "
-         "beslist."),
+         "Vaste afstand tussen keyframes (-g), bijvoorbeeld 240. 0 = automatisch: elke ~5 s "
+         "een keyframe op basis van de framerate (120 bij 24 fps, 150 bij 30 fps), nooit "
+         "onbegrensd. Zonder keyframes kan Emby niet doorspoelen."),
     Knob("gpu_ratemodus", "keuze", "vbr", None, None, None, "GPU-ratemodus",
          "VBR (standaard): doelbitrate uit het proefstuk. ICQ (variant D): vaste "
          "kwaliteitswaarde (-global_quality), zonder lookahead, bitrateplafond of VMAF-sturing "
