@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.4.2
+
+Eerste gepubliceerde PostgreSQL-18-release, met de AV1 GPU/CPU keyframe- en spoelbaarheidsfix van 1.4.1.
+`v1.4.0` en `v1.4.1` zijn **niet gepubliceerd** (geen image op GHCR, geen GitHub-release): de poortcontroles
+vóór publicatie hielden ze tegen. Alles onder 1.4.1 en 1.4.0 geldt voor 1.4.2; daarnaast:
+
+- **AIO-rooktest voor PostgreSQL 18** (`scripts/aio-smoke.py`, vanaf 1.4.0): de afscherming van de forks
+  controleert de PostgreSQL-datamap, beide tokenbestanden, alle passfiles en een verbinding zonder wachtwoord
+  (in plaats van de niet meer bestaande `encode/app.db`); `/admin/version` moet de SQLite-migraties plus
+  `200_basis` noemen; het omzettingstoken (`core.pg_meta` en beide bestanden) wordt gecontroleerd, na een
+  herstart wordt niet opnieuw omgezet, de vergelijking per tabel (ook `system_state`) leest de live
+  PostgreSQL en de SQLite-bron blijft byte-gelijk. Punt 6 toetst het 1.4.x-gedrag: een los tokenbestand zonder
+  cluster laat de schemavoorcontrole weigeren, de probleempagina blijft staan, de forks starten niet en SQLite
+  en token blijven ongewijzigd.
+- Versienummers staan op 1.4.2; het upgradebewijs blijft de poorten 1.2.2, 1.3.6 en 1.3.8 → 1.4.2 gebruiken.
+
 ## 1.4.1
 
 **Voor het updaten:** laat lopende of half-afgemaakte **GPU**-AV1-jobs (`av1_qsv`/`av1_vaapi`) eerst afronden, want door de nieuwe keyframevlaggen passen oude GPU-hervatpunten niet meer en een halve GPU-job start dan opnieuw; er gaat geen bron- of kijkgegeven verloren. Lopende CPU-jobs (`libsvtav1`) worden wél hervat.

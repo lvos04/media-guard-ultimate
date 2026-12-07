@@ -14,7 +14,15 @@ versie, met de standaard rootstart en als vaste app-gebruiker, en controleert:
    te migreren viel);
 6. 1.3.8 (MG-140 §10.1): met een omzettingstoken van 1.4.0 zonder export start het image
    alleen-lezen: health 503 met de PG-melding, de web-UI toont haar, en ``mediaguard.db`` is
-   na de stop byte-gelijk.
+   na de stop byte-gelijk. Vanaf 1.4.0: met hetzelfde token (zonder kopie, zonder cluster) weigert
+   de schemavoorcontrole ("tokenbestand ontbreekt; alleen-lezen" in het log) en blijft de
+   probleempagina van de bewaker staan (503), ook na een bewakingsronde; de forks starten niet,
+   en SQLite en tokenbestand blijven byte-gelijk.
+7. Vanaf 1.4.0 (PostgreSQL 18, ADR-0026): de eerste start zet de SQLite om; het tokencontract
+   (beide bestanden en ``core.pg_meta``) klopt, ``/admin/version`` noemt de SQLite-migraties plus
+   ``migrations_pg/core``, na een herstart wordt niet opnieuw omgezet, de meting per tabel komt
+   uit de live PostgreSQL (``upgradebewijs.py meet-pg``, ook ``system_state``) en de SQLite-bron
+   is na de stop byte-gelijk (vangnet).
 5. HARDE EIS (contract 1.3 §2.3 regel 7b): **per tabel** is niets verloren. De fixture vult elk
    domein van de voortgang (encodes, wachtrij, quarantaine, herstel, wanted, geschiedenis,
    instellingen, mediaserver …); de meting van vóór de start wordt met de meting na de stop
@@ -36,6 +44,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import html
 import importlib.util
 import json
 import os
@@ -58,6 +67,16 @@ WEB_ID = 65534
 # alle diensten die mediaguard.aio start; elk moet draaien zonder één herstart
 # hookguard: wachter tussen de forks en core (houdt de noodstop vast als core herstart)
 # postgres: database van core en encoder (MG-140 S1)
+#: vanaf deze versie draaien core en encoder op PostgreSQL 18 (MG-140)
+PG_VANAF = (1, 4, 0)
+PG_MIGRATIONS = ROOT / "apps" / "core" / "mediaguard" / "migrations_pg" / "core"
+PG_SOCKET = "/run/mediaguard/pg/.s.PGSQL.5432"
+#: privébestanden van PostgreSQL: datamap, beide tokenbestanden en elke passfile (cluster.ROLLEN)
+PG_PRIVATE = ("/config/core/postgres/18/data/PG_VERSION",
+              "/config/core/postgres/18/data/postgresql.conf",
+              "/config/core/pg-status.json", "/config/core/postgres/pg-status.json",
+              "/config/secrets/core/pg-admin", "/config/secrets/core/pg-core",
+              "/config/secrets/encode/pg", "/config/secrets/hookguard/pg")
 SERVICES = ("postgres", "core", "recovery", "encode", "web", "hookguard", "sonarr-series",
             "sonarr-anime", "radarr-films", "radarr-animefilms")
 
@@ -87,11 +106,14 @@ def measure(config: Path, fixture: dict[str, Any]) -> tuple[dict[str, Any], list
 
 
 def compare(config: Path, voor: dict[str, Any], exceptions: Path,
-            title: str, versies: tuple[str, str] | None = None) -> tuple[list[str], str]:
-    """Meting na de stop tegen de meting van vóór: (problemen, rapport per tabel)."""
+            title: str, versies: tuple[str, str] | None = None,
+            pg: dict[str, Any] | None = None) -> tuple[list[str], str]:
+    """Meting na de stop tegen de meting van vóór: (problemen, rapport per tabel). ``pg``: de
+    meting van PostgreSQL; die vervangt de (bevroren) SQLite van MediaGuard zelf."""
     ub = upgradebewijs()
     uitz = json.loads(exceptions.read_text("utf-8")) if exceptions.is_file() else {}
-    fouten, toegepast, overzicht = ub.vergelijk(voor, ub.meet(config), uitz, versies=versies)
+    na = ub.meet(config) if pg is None else ub.vervang_mg(ub.meet(config), pg)
+    fouten, toegepast, overzicht = ub.vergelijk(voor, na, uitz, versies=versies)
     return [f"per tabel: {f}" for f in fouten], ub.rapport(title, fouten, toegepast, overzicht)
 
 
@@ -101,6 +123,15 @@ def version_tuple(text: str) -> tuple[int, ...]:
         digits = "".join(ch for ch in part if ch.isdigit())
         parts.append(int(digits or 0))
     return tuple(parts)
+
+
+def is_pg(version: str) -> bool:
+    return version_tuple(version) >= PG_VANAF
+
+
+def pg_schema_versions() -> list[str]:
+    """Kernmigraties die alleen op PostgreSQL bestaan (``200_basis`` …)."""
+    return sorted(p.stem for p in PG_MIGRATIONS.glob("*.sql"))
 
 
 def pick_fixture(folder: Path, release: str) -> tuple[Path, dict[str, Any]]:
@@ -156,6 +187,37 @@ def verify_db(db: Path, fixture: dict[str, Any], expected: list[str]) -> list[st
     # losse kopie (t/m 1.2.1) of een set-map met kopie + meta.json (daarna)
     if pending and not list((db.parent / "backups" / "voor-update").rglob("*.db")):
         problems.append("geen back-up van vóór de migratie in core/backups/voor-update")
+    return problems
+
+
+def verify_pg_db(meting: dict[str, Any], fixture: dict[str, Any], config: Path,
+                 sqlite_voor: dict[str, Any]) -> list[str]:
+    """``verify_db`` op PostgreSQL (vanaf 1.4.0): dezelfde inhoudscontroles op de meting van de
+    live database, en de SQLite-bron van vóór de start byte-gelijk (vangnet)."""
+    problems: list[str] = []
+    core = meting.get("databases", {}).get("core/mediaguard.db")
+    if not core:
+        return ["PostgreSQL-meting zonder core"]
+    if core.get("integriteit") != "ok":
+        problems.append(f"integrity_check (meting): {core.get('integriteit')}")
+    tabellen = core.get("tabellen", {})
+    for table, minimum in fixture.get("min_rows", {}).items():
+        n = tabellen.get(table, {}).get("rijen", 0)
+        if n < minimum:
+            problems.append(f"tabel {table}: {n} rijen in PostgreSQL, verwacht minstens {minimum}")
+    users = tabellen.get("users", {})
+    kol = users.get("kolommen", [])
+    rows = [*users.get("per_sleutel", {}).values(), *users.get("zonder_sleutel", [])]
+    if not any(dict(zip(kol, r, strict=False)).get("username") == fixture["user"]
+               and dict(zip(kol, r, strict=False)).get("role") == "admin" for r in rows):
+        problems.append(f"beheerder {fixture['user']} ontbreekt in PostgreSQL")
+    ub = upgradebewijs()
+    for key, value in fixture.get("settings", {}).items():
+        if ub.instelling(meting, key) != value:
+            problems.append(f"instelling {key} niet behouden in PostgreSQL "
+                            f"({ub.instelling(meting, key)!r} i.p.v. {value!r})")
+    if ub.sqlite_ident(config) != sqlite_voor:
+        problems.append("de SQLite-bron van MediaGuard is veranderd (identiteit of SHA-256)")
     return problems
 
 
@@ -271,26 +333,40 @@ def verify_process_tree(processes: dict[str, Any], services: dict[str, Any],
     return problems
 
 
-def verify_web_isolation(name: str) -> None:
+def verify_web_isolation(name: str, pg: bool = False) -> None:
+    private = ["/config/core/mediaguard.db", "/config/secrets/internal/token",
+               *(PG_PRIVATE if pg else ())]
     docker("exec", "--user", f"{WEB_ID}:{WEB_ID}", name, "/opt/venv/bin/python", "-c", """\
-import os
+import os, sys
 from pathlib import Path
 
 public = Path("/run/mediaguard/core-status.json")
 if not os.access(public, os.R_OK) or os.access(public.parent, os.W_OK) or os.access(public, os.W_OK):
     raise SystemExit("web mag de openbare status alleen lezen")
-for path in ("/config/core/mediaguard.db", "/config/secrets/internal/token"):
+for path in sys.argv[1:]:
     if os.access(path, os.R_OK):
-        raise SystemExit("web kan private appdata lezen")
-""")
+        raise SystemExit(f"web kan private appdata lezen: {path}")
+""", *private)
 
 
 ISOLATION_PROBE = """\
-import sys
+import os, stat, sys
 from pathlib import Path
 
 eigen, vreemd = Path(sys.argv[1]), sys.argv[2:]
 for pad in vreemd:
+    if stat.S_ISSOCK(os.stat(pad).st_mode):
+        # de PG-socket is bereikbaar (ontwerp §2.4); afgeschermd is hij door scram-sha-256
+        import psycopg
+        try:
+            psycopg.connect(host=str(Path(pad).parent), dbname="mediaguard", user="mg_admin",
+                            passfile="/nonexistent", password="", connect_timeout=5).close()
+        except psycopg.OperationalError as exc:
+            # alleen een geweigerde aanmelding of toegang bewijst iets (niet: niemand luistert)
+            if any(t in str(exc) for t in ("password", "authentication", "Permission denied")):
+                continue
+            raise SystemExit(f"{pad}: {exc}")
+        raise SystemExit(f"{eigen.name} kan PostgreSQL gebruiken zonder wachtwoord")
     try:
         Path(pad).open("rb").close()
     except PermissionError:
@@ -325,9 +401,10 @@ try:
     if not pids:
         sys.exit(f"geen draaiend proces van {ander} gevonden")
     doelen = [str(proef), *vreemd, f"/proc/{pids[0]}/environ"]
-    sleutel = Path("/config/encode/secrets.key")
-    if sleutel.exists():
-        doelen.append(str(sleutel))
+    # optioneel: de encodersleutel, en vanaf 1.4.0 een overgebleven SQLite van de encoder
+    for sleutel in (Path("/config/encode/secrets.key"), Path("/config/encode/app.db")):
+        if sleutel.exists():
+            doelen.append(str(sleutel))
     for pad in doelen:
         if not os.path.exists(pad):
             sys.exit(f"{pad} ontbreekt, de proef bewijst niets")
@@ -340,15 +417,17 @@ sys.exit(proc.returncode)
 """
 
 
-def verify_fork_isolation(name: str) -> list[str]:
+def verify_fork_isolation(name: str, pg: bool = False) -> list[str]:
     """R2: een fork (zelfde afscherming als de bewaker hem geeft) opent alleen zijn eigen map:
     niet de encoder, de interne token, een andere fork, de logs of de environ van een andere
-    fork."""
+    fork. Vanaf 1.4.0 (``pg``) bestaat ``encode/app.db`` niet meer; dan ook niet de datamap,
+    de tokenbestanden en passfiles van PostgreSQL, en geen verbinding zonder wachtwoord."""
     problems = []
     forks = [s for s in SERVICES if s.startswith(("sonarr-", "radarr-"))]
     for fork in forks:
         other = next(f for f in forks if f != fork)
-        vreemd = ["/config/encode/app.db", "/config/secrets/internal/token",
+        eigen = [*PG_PRIVATE, PG_SOCKET] if pg else ["/config/encode/app.db"]
+        vreemd = [*eigen, "/config/secrets/internal/token",
                   f"/config/{other}/config.xml", "/config/logs/core.log"]
         out = subprocess.run(["docker", "exec", "-i", "--user", f"{APP_UID}:{APP_GID}", name,
                               "/opt/venv/bin/python", "-I", "-c", ISOLATION_RUN, fork, other,
@@ -408,7 +487,8 @@ def check_api(base: str, fixture: dict[str, Any], version: str,
         return problems
     if info.get("version") != version:
         problems.append(f"/admin/version meldt {info.get('version')}")
-    if info.get("schema_versions") != expected:
+    # als verzameling met aantal: PostgreSQL sorteert met zijn eigen collatie
+    if sorted(info.get("schema_versions") or []) != sorted(expected):
         problems.append("schemaversies wijken af van het release-manifest: "
                         f"{info.get('schema_versions')}")
     # het image moet het manifest van deze release meedragen (MG_RELEASE_MANIFEST)
@@ -416,6 +496,40 @@ def check_api(base: str, fixture: dict[str, Any], version: str,
     if not info.get("manifest_found") or bundled.get("version") != version:
         problems.append("release-manifest in het image ontbreekt of hoort bij versie "
                         f"{bundled.get('version')}")
+    return problems
+
+
+def container_logs(name: str) -> str:
+    out = subprocess.run(["docker", "logs", name], capture_output=True, text=True, check=False)
+    return out.stdout + out.stderr
+
+
+def pg_info(name: str) -> dict[str, Any]:
+    """``upgradebewijs.py pg-info`` in de draaiende container (als 568): tokenbestanden,
+    SQLite-identiteit en ``core.pg_meta``."""
+    info: dict[str, Any] = json.loads(docker(
+        "exec", "--user", f"{APP_UID}:{APP_GID}", name, "/opt/venv/bin/python",
+        "/s/upgradebewijs.py", "pg-info", "--config", "/config"))
+    return info
+
+
+def verify_pg_start(info: dict[str, Any], logs: str,
+                    eerste: dict[str, Any] | None = None) -> list[str]:
+    """Vanaf 1.4.0: de app draait op PostgreSQL met een geldig omzettingstoken (ONTWERP-PG
+    §3.5: beide bestanden, ``core.pg_meta`` klaar met hetzelfde database_id, geen export), er
+    is precies één keer omgezet, en na een herstart (``eerste``) zijn de tokenbestanden gelijk."""
+    ub = upgradebewijs()
+    f_tok, token = ub.token_controle(info, export=False)
+    problems = [f"omzettingstoken: {f}" for f in f_tok]
+    meta = info.get("meta") or {}
+    if not meta.get("klaar") or meta.get("database_id") != token.get("database_id"):
+        problems.append(f"core.pg_meta past niet bij het token ({info.get('fout') or meta})")
+    n = logs.count(ub.OMZETTING_BEGINT)
+    if n != 1:
+        problems.append(f"omzetting naar PostgreSQL {n}x begonnen, verwacht precies 1x")
+    if eerste is not None and (info.get("hoofd"), info.get("kopie")) != (eerste.get("hoofd"),
+                                                                          eerste.get("kopie")):
+        problems.append("tokenbestanden veranderd bij de herstart")
     return problems
 
 
@@ -432,6 +546,9 @@ def run(args: argparse.Namespace, root_start: bool) -> tuple[list[str], str]:
     label = "rootstart" if root_start else "vaste gebruiker"
     manifest = json.loads(Path(args.manifest).read_text("utf-8"))
     expected = manifest["schema_versions"]["core"]
+    pg = is_pg(args.version)
+    # op PostgreSQL noemt /admin/version ook de PG-migraties (pg_known_versions)
+    api_expected = [*expected, *pg_schema_versions()] if pg else expected
     sql, fixture = pick_fixture(Path(args.fixtures), args.version)
     pending = [v for v in expected if v not in fixture["schema_versions"]]
     print(f"{label}, fixture: {sql.name} (schema {len(fixture['schema_versions'])} migraties, release "
@@ -444,6 +561,10 @@ def run(args: argparse.Namespace, root_start: bool) -> tuple[list[str], str]:
         d.mkdir(parents=True, exist_ok=True)
     restore(sql, config / "core" / "mediaguard.db")
     voor, problems = measure(config, fixture)
+    sqlite_voor = upgradebewijs().sqlite_ident(config) if pg else {}
+    pg_meting: dict[str, Any] | None = None
+    # het upgradebewijs (pg-info, meet-pg) draait in de container zelf, alleen lezend gekoppeld
+    scripts = ["-v", f"{ROOT / 'scripts'}:/s:ro"] if pg else []
     name = f"mg-aio-smoke-{os.getpid()}-{'root' if root_start else 'apps'}"
     loopback = socket.inet_ntoa(socket.INADDR_LOOPBACK.to_bytes(4, "big"))
     base = f"http://{loopback}:{args.port}"
@@ -458,7 +579,8 @@ def run(args: argparse.Namespace, root_start: bool) -> tuple[list[str], str]:
         try:
             docker("run", "-d", "--name", name, "--cidfile", str(cidfile), *user, *netwerk,
                    "-e", "TZ=UTC", "-e", f"MG_HOST={loopback}",
-                   "-v", f"{config}:/config", "-v", f"{work}:/work", "-v", f"{data}:/data", args.image)
+                   "-v", f"{config}:/config", "-v", f"{work}:/work", "-v", f"{data}:/data",
+                   *scripts, args.image)
         finally:
             # Docker schrijft de ID bij aanmaak, ook als de daaropvolgende start mislukt.
             with contextlib.suppress(FileNotFoundError):
@@ -474,13 +596,34 @@ def run(args: argparse.Namespace, root_start: bool) -> tuple[list[str], str]:
                                       PROC_SNAPSHOT))
         problems += verify_process_tree(processes, snapshot["services"], root_start)
         problems += verify_healthcheck(container_id, root_start)
-        problems += verify_fork_isolation(container_id)
+        problems += verify_fork_isolation(container_id, pg)
         if root_start:
-            verify_web_isolation(container_id)
+            verify_web_isolation(container_id, pg)
         if health.get("version") != args.version:
             problems.append(f"health meldt versie {health.get('version')}, verwacht "
                             f"{args.version}")
-        problems += check_api(base, fixture, args.version, expected)
+        problems += check_api(base, fixture, args.version, api_expected)
+        if pg:
+            eerste = pg_info(container_id)
+            problems += verify_pg_start(eerste, container_logs(container_id))
+            # herstart: geen nieuwe omzetting, zelfde token, en daarna de live stand meten
+            docker("stop", "-t", str(args.stop_timeout), container_id)
+            code = docker("inspect", "-f", "{{.State.ExitCode}}", container_id)
+            if code != "0":
+                problems.append(f"geen nette stop vóór de herstart (exitcode {code})")
+            docker("start", container_id)
+            if testnet:
+                base = upgradebewijs().testnet_url(container_id, testnet)
+            health, _snap = wait_until_ready(container_id, base, args.timeout)
+            if health.get("version") != args.version:
+                problems.append(f"na herstart: health meldt versie {health.get('version')}")
+            problems += [f"na herstart: {p}"
+                         for p in check_api(base, fixture, args.version, api_expected)]
+            problems += [f"na herstart: {p}" for p in verify_pg_start(
+                pg_info(container_id), container_logs(container_id), eerste)]
+            pg_meting = json.loads(docker(
+                "exec", "--user", f"{APP_UID}:{APP_GID}", container_id, "/opt/venv/bin/python",
+                "/s/upgradebewijs.py", "meet-pg", "--config", "/config"))
     except (RuntimeError, OSError, ValueError, TypeError, KeyError) as exc:
         problems.append(str(exc))
     finally:
@@ -498,12 +641,20 @@ def run(args: argparse.Namespace, root_start: bool) -> tuple[list[str], str]:
             set_fixture_owner(args.image, testdata, os.getuid(), os.getgid())
     if exit_code is not None and exit_code != "0":
         problems.append(f"geen nette stop binnen {args.stop_timeout} s (exitcode {exit_code})")
-    problems += verify_db(config / "core" / "mediaguard.db", fixture, expected)
+    if not pg:
+        problems += verify_db(config / "core" / "mediaguard.db", fixture, expected)
+    elif pg_meting is None:
+        problems.append("geen meting van PostgreSQL (zie de fout hierboven)")
+    else:
+        problems += verify_pg_db(pg_meting, fixture, config, sqlite_voor)
     try:
+        if pg and pg_meting is None:
+            raise RuntimeError("geen meting van PostgreSQL")
         lost, report = compare(config, voor, Path(args.exceptions),
-                               f"Per tabel: fixture {fixture['version']} → {args.version}",
-                               (fixture["version"], args.version))
-    except (OSError, sqlite3.DatabaseError, KeyError) as exc:
+                               f"Per tabel: fixture {fixture['version']} → {args.version}"
+                               + (" (PostgreSQL na herstart)" if pg else ""),
+                               (fixture["version"], args.version), pg_meting)
+    except (OSError, sqlite3.DatabaseError, KeyError, RuntimeError) as exc:
         lost, report = [f"per tabel: meting na de stop mislukt ({exc})"], ""
     problems += lost
     if problems:
@@ -515,6 +666,15 @@ def run(args: argparse.Namespace, root_start: bool) -> tuple[list[str], str]:
     return [f"{label}: {problem}" for problem in problems], report
 
 
+def probleempagina(base: str, message: str) -> bool:
+    """De probleempagina van de bewaker (503, HTML met ``message``) op health én de web-UI."""
+    for path in ("/api/v1/health", "/login"):
+        code, body, _ = http(f"{base}{path}")
+        if code != 503 or not isinstance(body, str) or message not in html.unescape(body):
+            return False
+    return True
+
+
 def pg_message() -> str:
     spec = importlib.util.spec_from_file_location(
         "mg_schema", ROOT / "apps" / "core" / "mediaguard" / "schema.py")
@@ -524,10 +684,41 @@ def pg_message() -> str:
     return module.PG_MESSAGE
 
 
+#: 1.4.x met alleen het hoofdbestand van het token en geen cluster (gemeten op 1.4.1): de
+#: schemavoorcontrole weigert vóór PostgreSQL (``preupdate.check_pg``), de bewaker maakt geen
+#: cluster en start geen dienst, en toont zijn algemene probleempagina (``aio.problem_page``)
+PG_GEEN_OMZETTING = "MediaGuard kan nog niet starten"
+PG_GEEN_OMZETTING_LOG = "omzetting naar 1.4.0: tokenbestand ontbreekt; alleen-lezen"
+
+FORKS_RUNNING = """\
+import sys
+from pathlib import Path
+
+zoek = [f"-data=/config/{f}".encode() for f in sys.argv[1:]]
+for p in Path("/proc").glob("[0-9]*/cmdline"):
+    try:
+        argv = p.read_bytes()
+    except OSError:
+        continue
+    for z in zoek:
+        if z in argv:
+            print(z.decode())
+"""
+
+
+def forks_running(name: str) -> list[str]:
+    forks = [s for s in SERVICES if s.startswith(("sonarr-", "radarr-"))]
+    out = docker("exec", name, "/opt/venv/bin/python", "-I", "-c", FORKS_RUNNING, *forks)
+    return [f"fork draait ondanks de probleempagina: {r}" for r in sorted(set(out.split()))]
+
+
 def run_pg(args: argparse.Namespace) -> list[str]:
-    """Punt 6: rootstart met alleen het hoofdbestand van het omzettingstoken (geen export)."""
+    """Punt 6: rootstart met alleen het hoofdbestand van het omzettingstoken (geen export).
+    Tot 1.4.0: 1.3.8 wacht alleen-lezen. Vanaf 1.4.0: de schemavoorcontrole weigert (token
+    onvolledig), de probleempagina blijft staan; niets gewist, de forks starten niet."""
+    pg = is_pg(args.version)
     sql, _fixture = pick_fixture(Path(args.fixtures), args.version)
-    message = pg_message()
+    message = PG_GEEN_OMZETTING if pg else pg_message()
     tmp = Path(tempfile.mkdtemp(prefix="mg-aio-smoke-pg-"))
     testdata = tmp / "testdata"
     config, work, data = testdata / "config", testdata / "work", testdata / "data"
@@ -537,10 +728,12 @@ def run_pg(args: argparse.Namespace) -> list[str]:
     restore(sql, db)
     with contextlib.closing(sqlite3.connect(db)) as conn:  # zoals op de NAS: WAL
         conn.execute("PRAGMA journal_mode=WAL")
-    (config / "core" / "pg-status.json").write_text(json.dumps({
+    token = config / "core" / "pg-status.json"
+    token.write_text(json.dumps({
         "formaat": 1, "database_id": "00000000-0000-4000-8000-000000000001",
         "omgezet_op": "2026-12-03T00:00:00Z", "omgezet_door": "1.4.0", "sqlite": {},
         "export": None}), encoding="utf-8")
+    token_voor = token.read_bytes()
     def identity() -> tuple:
         info = db.stat()  # de identiteit die 1.4.0 vergelijkt (ONTWERP-PG §3.3)
         return (db.read_bytes(), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
@@ -568,17 +761,29 @@ def run_pg(args: argparse.Namespace) -> list[str]:
                     ("exited", "dead")):
                 raise RuntimeError("container gestopt")
             with contextlib.suppress(OSError):
+                if pg and probleempagina(base, message):
+                    break
                 code, body, _ = http(f"{base}/api/v1/health")
-                health = json.loads(body) if code == 503 and isinstance(body, str) else None
+                with contextlib.suppress(ValueError):
+                    health = json.loads(body) if code == 503 and isinstance(body, str) else None
                 last = f"health={code}"
-                if health and health.get("message") == message:
+                if not pg and health and health.get("message") == message:
                     _, page, _ = http(f"{base}/login")
                     if isinstance(page, str) and message in page:
                         break
             time.sleep(5)
         else:
             raise RuntimeError(f"geen PG-melding binnen {int(args.timeout)} s: {last}")
-        if health.get("reason_code") != "schema_nieuwer":
+        if pg:
+            if PG_GEEN_OMZETTING_LOG not in container_logs(container_id):
+                problems.append(f"de reden '{PG_GEEN_OMZETTING_LOG}' staat niet in het log")
+            # ook na een volgende bewakingsronde (elke 30 s): nog steeds gestopt, niets gestart
+            problems += forks_running(container_id)
+            time.sleep(35)
+            if not probleempagina(base, message):
+                problems.append("de probleempagina verdween na een bewakingsronde")
+            problems += forks_running(container_id)
+        elif health.get("reason_code") != "schema_nieuwer":
             problems.append(f"reason_code {health.get('reason_code')}")
     except (RuntimeError, OSError, ValueError, TypeError, KeyError) as exc:
         problems.append(str(exc))
@@ -596,6 +801,8 @@ def run_pg(args: argparse.Namespace) -> list[str]:
     if na != voor:
         problems.append("mediaguard.db of haar hulpbestanden zijn veranderd met een "
                         f"omzettingstoken: {voor[5]} -> {na[5]}")
+    if token.read_bytes() != token_voor:
+        problems.append("het omzettingstoken is veranderd")
     if problems:
         print("---- docker logs pg (laatste 200 regels) ----\n" + log_text, flush=True)
     if not args.keep:
@@ -625,7 +832,9 @@ def main(argv: list[str] | None = None) -> int:
     lines += [f"- ❌ {p}" for p in problems] or [
         ("- ✅ rootstart en vaste gebruiker: diensten, procesrechten, healthcheck, afscherming "
          "van de forks, versie, inloggen, migratie, nette stop en per tabel niets verloren; "
-         "met omzettingstoken alleen-lezen")
+         + ("op PostgreSQL: omzettingstoken, herstart zonder nieuwe omzetting, SQLite-bron "
+            "byte-gelijk; onvolledig token zonder cluster: probleempagina, forks gestopt"
+            if is_pg(args.version) else "met omzettingstoken alleen-lezen"))
     ]
     for label, (_errors, report) in zip(("Rootstart", "Vaste gebruiker"), results, strict=True):
         lines += ["", f"### {label}", "", report]

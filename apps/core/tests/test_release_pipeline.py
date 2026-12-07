@@ -14,6 +14,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -955,3 +956,142 @@ def test_smoke_requires_every_service_running_without_restarts():
 
     names = {s.name for s in aio.build_specs({"MG_AIO_CONFIG": "/tmp/x"})}
     assert names == set(smoke.SERVICES)
+
+
+# -- AIO-rooktest vanaf 1.4.0 (PostgreSQL 18, MG-142) -------------------------------------------
+def _pg_info(database_id="0f0e0d0c-0b0a-4908-8706-050403020100", **meta):
+    token = json.dumps({"formaat": 1, "database_id": database_id, "omgezet_op": "x",
+                        "omgezet_door": "1.4.0", "sqlite": {"core": [1, 2, 3, 4]},
+                        "export": None})
+    bestand = {"tekst": token, "mode": 0o600, "uid": 568, "regulier": True}
+    return {"hoofd": dict(bestand), "kopie": dict(bestand),
+            "sqlite": {"core": [1, 2, 3, 4, "sha"]},
+            "meta": {"klaar": True, "database_id": database_id, **meta}, "fout": None}
+
+
+def test_smoke_pg_vanaf_140_met_pg_migraties():
+    smoke = _smoke()
+    assert not smoke.is_pg("1.3.8") and smoke.is_pg("1.4.0") and smoke.is_pg("1.4.2")
+    assert smoke.is_pg(_manifest()["version"])
+    assert "200_basis" in smoke.pg_schema_versions()
+
+
+def test_smoke_pg_start_controleert_token_meta_en_een_omzetting():
+    smoke = _smoke()
+    ub = smoke.upgradebewijs()
+    logs = f"x\n[mediaguard] {ub.OMZETTING_BEGINT}\ny"
+    eerste = _pg_info()
+    assert smoke.verify_pg_start(eerste, logs) == []
+    assert smoke.verify_pg_start(_pg_info(), logs, eerste) == []
+    # opnieuw omgezet, geen omzetting, pg_meta niet klaar of van een andere database
+    assert any("2x" in p for p in smoke.verify_pg_start(eerste, logs + logs))
+    assert any("0x" in p for p in smoke.verify_pg_start(eerste, "geen"))
+    assert any("pg_meta" in p for p in smoke.verify_pg_start(
+        {**eerste, "meta": {"klaar": False, "database_id": "0f0e0d0c-0b0a-4908-8706-050403020100"}},
+        logs))
+    assert any("pg_meta" in p for p in smoke.verify_pg_start({**eerste, "meta": None}, logs))
+    # tokencontract: kopie weg, kopie anders, export niet ingetrokken
+    assert any("omzettingstoken" in p for p in smoke.verify_pg_start(
+        {**eerste, "kopie": None}, logs))
+    anders = _pg_info()
+    anders["kopie"]["tekst"] += " "
+    assert any("byte-gelijk" in p for p in smoke.verify_pg_start(anders, logs))
+    # na de herstart veranderde tokenbestanden vallen op
+    ander_id = _pg_info("1f0e0d0c-0b0a-4908-8706-050403020100")
+    assert any("herstart" in p for p in smoke.verify_pg_start(ander_id, logs, eerste))
+
+
+def test_smoke_pg_db_controleert_postgres_en_de_sqlite_bron(tmp_path):
+    smoke = _smoke()
+    ub = smoke.upgradebewijs()
+    sql, fixture = smoke.pick_fixture(FIXTURES, "1.4.1")
+    config = tmp_path / "config"
+    db = config / "core" / "mediaguard.db"
+    smoke.restore(sql, db)
+    voor, niet_gevuld = smoke.measure(config, fixture)
+    assert niet_gevuld == []
+    sqlite_voor = ub.sqlite_ident(config)
+    # de meting van PostgreSQL heeft hetzelfde formaat; hier staat de fixture er zelf in
+    pg = {"databases": {**voor["databases"],
+                        "encode/app.db": {"integriteit": "ok", "tabellen": {}}}}
+    assert smoke.verify_pg_db(pg, fixture, config, sqlite_voor) == []
+    verloren, rapport = smoke.compare(config, voor, UITZONDERINGEN, "x", None, pg)
+    assert verloren == [] and "✅ niets verloren" in rapport
+
+    # verlies in PostgreSQL: beheerder weg, instelling anders, een rij weg
+    kapot = json.loads(json.dumps(pg))
+    t = kapot["databases"]["core/mediaguard.db"]["tabellen"]
+    t["users"]["per_sleutel"] = {}
+    sleutel = json.dumps(["global", "", "backup.retention_count"])
+    rij = t["settings_values"]["per_sleutel"][sleutel]
+    rij[t["settings_values"]["kolommen"].index("value_json")] = "14"
+    problemen = smoke.verify_pg_db(kapot, fixture, config, sqlite_voor)
+    assert any("beheerder" in p for p in problemen)
+    assert any("backup.retention_count" in p for p in problemen)
+    assert smoke.compare(config, voor, UITZONDERINGEN, "x", None, kapot)[0]
+    # een onvolledige meting (encoder ontbreekt) is een fout, geen stil succes
+    with pytest.raises(RuntimeError):
+        smoke.compare(config, voor, UITZONDERINGEN, "x", None,
+                      {"databases": dict(voor["databases"])})
+    assert smoke.verify_pg_db({"databases": {}}, fixture, config, sqlite_voor)
+
+    # de SQLite-bron is het vangnet: elke wijziging valt op
+    with sqlite3.connect(db) as conn:
+        conn.execute("DELETE FROM users")
+    assert any("SQLite-bron" in p for p in smoke.verify_pg_db(pg, fixture, config, sqlite_voor))
+
+
+def test_smoke_fork_afscherming_op_pg_zonder_encoder_sqlite(monkeypatch):
+    smoke = _smoke()
+    aanroepen = []
+
+    def docker(argv, **kw):
+        aanroepen.append(argv)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(smoke.subprocess, "run", docker)
+    assert smoke.verify_fork_isolation("c", pg=True) == []
+    for argv in aanroepen:
+        assert "/config/encode/app.db" not in argv
+        assert set(smoke.PG_PRIVATE) <= set(argv) and smoke.PG_SOCKET in argv
+        assert "/config/secrets/internal/token" in argv
+    aanroepen.clear()
+    assert smoke.verify_fork_isolation("c") == []
+    assert all("/config/encode/app.db" in a and smoke.PG_SOCKET not in a for a in aanroepen)
+
+
+def test_smoke_pg_socketproef_accepteert_alleen_een_geweigerde_aanmelding(tmp_path):
+    """Een socket waar niemand luistert bewijst niets: dan faalt de proef."""
+    import socket
+
+    pytest.importorskip("psycopg")
+    eigen = tmp_path / "eigen"
+    eigen.mkdir()
+    (eigen / "config.xml").write_text("x")
+    pad = tmp_path / ".s.PGSQL.5432"
+    s = socket.socket(socket.AF_UNIX)
+    s.bind(str(pad))
+    s.close()  # gebonden maar niet luisterend: verbinding geweigerd
+    smoke = _smoke()
+    proc = subprocess.run([sys.executable, "-c", smoke.ISOLATION_PROBE, str(eigen), str(pad)],
+                          capture_output=True, text=True, check=False)
+    assert proc.returncode != 0
+    assert str(pad) in proc.stderr
+
+
+def test_smoke_punt6_pg_probleempagina_en_gestopte_forks(monkeypatch):
+    smoke = _smoke()
+    pagina = "<title>MediaGuard start niet</title><h1>MediaGuard kan nog niet starten</h1>"
+    antwoorden = {"/api/v1/health": (503, pagina, []), "/login": (503, pagina, [])}
+    monkeypatch.setattr(smoke, "http", lambda url, *_a, **_k: antwoorden[url[len("http://x"):]])
+    assert smoke.probleempagina("http://x", smoke.PG_GEEN_OMZETTING)
+    antwoorden["/login"] = (200, "<html>inloggen</html>", [])
+    assert not smoke.probleempagina("http://x", smoke.PG_GEEN_OMZETTING)
+    antwoorden["/login"] = (503, {"status": "ok"}, [])
+    assert not smoke.probleempagina("http://x", smoke.PG_GEEN_OMZETTING)
+
+    monkeypatch.setattr(smoke, "docker", lambda *a, **_k: "-data=/config/sonarr-anime\n")
+    assert smoke.forks_running("c") == ["fork draait ondanks de probleempagina: "
+                                        "-data=/config/sonarr-anime"]
+    monkeypatch.setattr(smoke, "docker", lambda *a, **_k: "")
+    assert smoke.forks_running("c") == []

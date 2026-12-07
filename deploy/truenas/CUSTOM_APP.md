@@ -43,8 +43,8 @@ STAPPEN_P6.md, onderdeel N-P6-05.
     voordat je overgaat. Houd cache en staging op dezelfde werkdataset.
 - Voor een draaiende installatie volg je eerst [Een bestaande MediaGuard bijwerken](BIJWERKEN.md).
   Dat draaiboek bevat de inventaris, nulmeting, de eenmalige omzetting naar PostgreSQL 18 en de terugweg.
-- Gebruik de gepubliceerde AIO van MediaGuard 1.4.1 (`1.4.1-aio` met de digest uit `digests.json`
-  van release `v1.4.1`) en lees `upgradebewijs.md` voor de overgang vanaf 1.2.2, 1.3.6 en 1.3.8.
+- Gebruik de gepubliceerde AIO van MediaGuard 1.4.2 (`1.4.2-aio` met de digest uit `digests.json`
+  van release `v1.4.2`) en lees `upgradebewijs.md` voor de overgang vanaf 1.2.2, 1.3.6 en 1.3.8.
   Laat RPO en RTO (D16) open tot de beheerder de hersteldoelen heeft vastgesteld.
   [Releases](https://github.com/lvos04/media-guard-ultimate/releases) · [Installatiemanifest](../manifest/mediaguard.manifest.yaml)
 
@@ -65,7 +65,7 @@ De oude app blijft als terugval gestopt zodra de vervangende app de datasets geb
 | Application Name | | `mediaguard` bij een eerste installatie. |
 | General | Notes | Optioneel. Leg hier geen aanmeldgegevens vast. |
 | Image Configuration | Repository | `ghcr.io/lvos04/mediaguard-core` |
-| | Tag | `1.4.1-aio@sha256:<digest uit digests.json van v1.4.1>`. Weigert het formulier het digestdeel, vul dan `1.4.1-aio` in. Controleer in beide gevallen de opgehaalde digest bij **Na het opslaan**. |
+| | Tag | `1.4.2-aio@sha256:<digest uit digests.json van v1.4.2>`. Weigert het formulier het digestdeel, vul dan `1.4.2-aio` in. Controleer in beide gevallen de opgehaalde digest bij **Na het opslaan**. |
 | | Pull Policy | *Pull the image if it is not already present on host*. |
 | Container Configuration | Hostname / Entrypoint / Command | Leeg bij een eerste installatie. |
 | | Timezone | De bevestigde tijdzone. |
