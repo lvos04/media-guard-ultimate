@@ -249,7 +249,7 @@ def new_database(pg_server: str, sql: dict[str, str]) -> Iterator[Any]:
 
 
 def pg_sql() -> dict[str, str]:
-    """Basisschema plus de vervolgbestanden (201_…, 101_…) in volgorde, als een verse installatie."""
+    """Basisschema plus de vervolgbestanden (201_…, 101_…) in volgorde, als een verse start."""
     return {schema: "\n".join(f.read_text(encoding="utf-8")
                               for f in sorted(path.parent.glob("*.sql")))
             for schema, path in PG_FILES.items()}
