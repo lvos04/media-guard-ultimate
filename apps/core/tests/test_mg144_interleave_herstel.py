@@ -153,6 +153,84 @@ async def test_noodstop_pauzeert_scan_en_weigert_herstel(client, ctx, fx):
     assert client.post("/api/v1/encoding/interleave/repair-all").status_code == 409
 
 
+async def _herstel_en_commit(client, ctx, rid, monkeypatch) -> int:  # type: ignore[no-untyped-def]
+    """Start het herstel, laat het recovery-proces de transactie uitvoeren; geeft het txn-id."""
+    assert client.post(f"/api/v1/encoding/interleave/{rid}/repair").status_code == 200
+    monkeypatch.setattr(il, "TRANSACTIE_POLL_S", 0.05)
+    taak = asyncio.create_task(_draai(ctx))
+    for _ in range(400):
+        txn_id = il._rij(ctx, rid)["herstel_transactie_id"]
+        if txn_id:
+            break
+        await asyncio.sleep(0.05)
+    assert txn_id, il._rij(ctx, rid)
+    assert (await executor.run_transaction(ctx, txn_id))["state"] == "committed"
+    await taak
+    return int(txn_id)
+
+
+async def test_herstel_na_terugzetten_origineel_remuxt_opnieuw(client, ctx, fx, monkeypatch):
+    """Regressie N5-B1: een oud transactie-id mag een nieuw herstel nooit overslaan."""
+    nep, kapot, _, _ = fx
+    client.post("/api/v1/encoding/interleave/scan")
+    await _draai(ctx)
+    rid = _per_pad(ctx)[str(kapot)]["id"]
+    eerste = await _herstel_en_commit(client, ctx, rid, monkeypatch)
+    rij = il._rij(ctx, rid)
+    assert rij["herstel_status"] == "hersteld" and rij["herstel_transactie_id"] is None
+    kapot.write_bytes(KAPOT)  # de gebruiker zet het origineel terug uit de quarantaine
+    client.post("/api/v1/encoding/interleave/scan")
+    await _draai(ctx)
+    assert il._rij(ctx, rid)["status"] == "afwijkend" and len(nep.remuxen) == 1
+    tweede = await _herstel_en_commit(client, ctx, rid, monkeypatch)
+    assert tweede != eerste and len(nep.remuxen) == 2
+    assert kapot.read_bytes() == HEEL and il._rij(ctx, rid)["herstel_status"] == "hersteld"
+
+
+async def test_conflict_bewaart_staging_en_wees_rijen_komen_vrij(client, ctx, fx, monkeypatch):
+    """N5-B2/B3 en N4-1/N4-4: conflict gooit de laatste kopie niet weg; geen eeuwige blokkade."""
+    nep, kapot, _, _ = fx
+    client.post("/api/v1/encoding/interleave/scan")
+    await _draai(ctx)
+    rid = _per_pad(ctx)[str(kapot)]["id"]
+    assert client.post(f"/api/v1/encoding/interleave/{rid}/repair").status_code == 200
+    monkeypatch.setattr(il, "TRANSACTIE_POLL_S", 0.05)
+    taak = asyncio.create_task(_draai(ctx))
+    for _ in range(400):
+        txn_id = il._rij(ctx, rid)["herstel_transactie_id"]
+        if txn_id:
+            break
+        await asyncio.sleep(0.05)
+    staged = il._rij(ctx, rid)["herstel_staged_pad"]
+    ctx.db.execute("UPDATE replacement_transactions SET state='conflict', error='test' "
+                   "WHERE id=?", (txn_id,))
+    await taak
+    rij = il._rij(ctx, rid)
+    assert rij["herstel_status"] == "mislukt" and "staging bewaard" in rij["herstel_fout"]
+    assert Path(staged).exists() and not nep.weggegooid
+    # wees: 'bezig' mét transactie zonder actieve job komt via het overzicht weer vrij
+    ctx.db.execute("UPDATE jobs SET status='failed' WHERE job_type=?", (il.JOB_REPAIR,))
+    il._zet(ctx, rid, herstel_status="bezig", herstel_transactie_id=txn_id)
+    assert client.get("/api/v1/encoding/interleave").json()["te_herstellen"] == 1
+    assert il._rij(ctx, rid)["herstel_status"] is None
+
+
+async def test_volgen_geeft_op_na_tijdgrens(client, ctx, fx, monkeypatch):
+    nep, kapot, _, _ = fx
+    client.post("/api/v1/encoding/interleave/scan")
+    await _draai(ctx)
+    rid = _per_pad(ctx)[str(kapot)]["id"]
+    monkeypatch.setattr(il, "TRANSACTIE_MAX_S", 0.0)
+    monkeypatch.setattr(il, "TRANSACTIE_POLL_S", 0.01)
+    assert client.post(f"/api/v1/encoding/interleave/{rid}/repair").status_code == 200
+    await _draai(ctx)
+    job = ctx.db.fetch_one("SELECT status FROM jobs WHERE job_type=? ORDER BY id DESC",
+                           (il.JOB_REPAIR,))
+    assert job["status"] == "retry_scheduled"
+    assert il._rij(ctx, rid)["herstel_status"] == "bezig"
+    assert il._rij(ctx, rid)["herstel_transactie_id"]
+
+
 async def test_herstel_via_transactie_met_quarantaine(client, ctx, fx, monkeypatch):
     nep, kapot, heel, _ = fx
     client.post("/api/v1/encoding/interleave/scan")
@@ -182,9 +260,8 @@ async def test_herstel_via_transactie_met_quarantaine(client, ctx, fx, monkeypat
     assert rij["herstel_status"] == "hersteld" and rij["status"] == "ok", rij
     assert kapot.read_bytes() == HEEL
     assert rij["bestandsgrootte"] == len(HEEL)
-    txn = ctx.db.fetch_one("SELECT state FROM replacement_transactions WHERE id=?",
-                           (rij["herstel_transactie_id"],))
-    assert txn["state"] == "committed"
+    txn = ctx.db.fetch_one("SELECT state FROM replacement_transactions WHERE id=?", (txn_id,))
+    assert txn["state"] == "committed" and rij["herstel_transactie_id"] is None
     # het origineel staat in quarantaine
     q = list(Path(ctx.settings.quarantine_dir).rglob("*"))
     assert any(p.is_file() and p.read_bytes() == KAPOT for p in q)

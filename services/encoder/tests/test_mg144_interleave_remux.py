@@ -180,3 +180,44 @@ def test_afwijkende_remux_wordt_afgekeurd_en_opgeruimd(mg_client, bronnen, monke
     assert "staged_path" not in res
     assert not list(settings.effective_staging_root.glob(f"{interleave.STAGING_PREFIX}*"))
     assert _sha(pad) == voor_sha
+
+
+def _data(taal: str = "nld", forced: int = 0, titel: str = "Deel 1") -> dict[str, Any]:
+    return {"streams": [{"codec_type": "video", "codec_name": "av1"},
+                        {"codec_type": "audio", "codec_name": "aac",
+                         "tags": {"language": taal},
+                         "disposition": {"default": 1, "forced": forced}}],
+            "chapters": [{"tags": {"title": titel}}], "format": {"duration": "10.0"}}
+
+
+def test_pariteit_keurt_afwijkende_spoormetadata_en_hdr_af(monkeypatch):  # type: ignore[no-untyped-def]
+    hdr = {"is_hdr10": True, "mastering_display": "m", "content_light": "c", "kleur": None}
+    uit: dict[str, Any] = {"bron": _data(), "doel": _data(), "hdr": dict(hdr)}
+    monkeypatch.setattr(interleave, "_sporen", lambda p: uit[p.name])
+    monkeypatch.setattr(interleave, "probe", lambda p: uit["hdr" if p == "bron" else "hdr_doel"])
+    monkeypatch.setattr(interleave, "kleur_gelijk", lambda a, b: (True, ""))
+    monkeypatch.setattr(interleave, "mediainfo_kleur", lambda p: None)
+    uit["hdr_doel"] = dict(hdr)
+    assert interleave._pariteit(Path("bron"), Path("doel")) is None
+    for afwijking, woord in ((_data(taal="eng"), "taal"), (_data(forced=1), "forced"),
+                             (_data(titel="Ander"), "hoofdstukken")):
+        uit["doel"] = afwijking
+        assert woord in str(interleave._pariteit(Path("bron"), Path("doel")))
+    uit["doel"] = _data()
+    uit["hdr_doel"] = {**hdr, "is_hdr10": False, "mastering_display": None}
+    assert "wijkt af" in str(interleave._pariteit(Path("bron"), Path("doel")))
+
+
+def test_bron_zonder_keyframes_wordt_eerlijk_beperkt_goedgekeurd(mg_client, bronnen, tmp_path):  # type: ignore[no-untyped-def]
+    client, _db, settings = mg_client
+    bron = tmp_path / "enkel.mkv"
+    _ff("-f", "lavfi", "-i", f"testsrc2=size=320x180:rate=24000/1001:duration={DUUR}",
+        "-c:v", "libsvtav1", "-preset", "12", "-crf", "50", "-g", "100000", "-pix_fmt", "yuv420p",
+        str(bron))
+    pad = _in_bibliotheek(settings, bron, "Show - S01E02.mkv")
+    st = pad.stat()
+    r = client.post(f"{B}/interleave/remux", headers=HEADERS, json={
+        "path": str(pad), "size": st.st_size, "mtime_ns": st.st_mtime_ns})
+    assert r.status_code == 200, r.text
+    res = r.json()
+    assert res["uitkomst"] == "goedgekeurd" and res["spoelbaarheid_beperkt"] is True, res

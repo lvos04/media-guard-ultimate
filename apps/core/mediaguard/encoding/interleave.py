@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -45,6 +46,15 @@ LOPEND_HERSTEL = ("wachtend", "bezig")
 VAST = ("ok", "afwijkend")
 NOODSTOP_WACHT_S = 300
 TRANSACTIE_POLL_S = 2.0
+#: Langer dan dit wachten op een transactie: de job geeft het op (Waiting) en volgt hem later.
+TRANSACTIE_MAX_S = 6 * 3600
+#: Transactiestaten waarin de transactie niets meer doet; alleen dan mag een oud id weg.
+_EINDSTATEN = "('committed','rolled_back','aborted','conflict')"
+#: Wis een transactie-id (en staging) alleen als die transactie klaar is; een lopende volgen we.
+_LOPEND = ("herstel_transactie_id IN (SELECT id FROM replacement_transactions "
+           f"WHERE state NOT IN {_EINDSTATEN})")
+_WIS_KLAAR_TXN = (f"herstel_transactie_id=CASE WHEN {_LOPEND} THEN herstel_transactie_id END, "
+                  f"herstel_staged_pad=CASE WHEN {_LOPEND} THEN herstel_staged_pad END")
 
 
 # ── kandidaten ─────────────────────────────────────────────────────────────────
@@ -105,8 +115,8 @@ def _rij(ctx: AppContext, rid: int) -> dict[str, Any] | None:
     return rows[0] if rows else None
 
 
-def _zet(ctx: AppContext, rid: int, where: str = "", **velden: Any) -> int:
-    kolommen = ",".join(f"{k}=?" for k in velden)
+def _zet(ctx: AppContext, rid: int, where: str = "", ruw: str = "", **velden: Any) -> int:
+    kolommen = ",".join([f"{k}=?" for k in velden] + ([ruw] if ruw else []))
     return ctx.db.execute(f"UPDATE interleave_checks SET {kolommen},bijgewerkt_op=? "  # noqa: S608
                           f"WHERE id=?{where}", (*velden.values(), utcnow(), rid))
 
@@ -116,6 +126,7 @@ def _zet(ctx: AppContext, rid: int, where: str = "", **velden: Any) -> int:
 async def _scan_job(jc: JobContext) -> dict[str, Any]:
     ctx = jc.app
     await asyncio.to_thread(bijwerken_kandidaten, ctx)
+    _ruim_wees(ctx)
     rijen = ctx.db.fetch_dicts("SELECT id FROM interleave_checks ORDER BY id")
     client = get_encoder_client(ctx)
     gelezen = overgeslagen = 0
@@ -148,7 +159,8 @@ async def _scan_job(jc: JobContext) -> dict[str, Any]:
             "ok", "afwijkend", "onbeslist", "ontbrekend") else "onbeslist"
         # een gewijzigd bestand is een ander bestand: een oude hersteluitkomst geldt niet meer
         _zet(ctx, rij["id"], " AND (herstel_status IS NULL OR herstel_status NOT IN "
-             "('wachtend','bezig'))", status=nieuw, max_offset_s=uitslag.get("max_offset_s"),
+             "('wachtend','bezig'))", _WIS_KLAAR_TXN, status=nieuw,
+             max_offset_s=uitslag.get("max_offset_s"),
              toelichting=str(uitslag.get("toelichting") or "")[:1000],
              bestandsgrootte=uitslag.get("size", st.size if st else None),
              mtime_ns=uitslag.get("mtime_ns", st.mtime_ns if st else None),
@@ -196,7 +208,7 @@ async def _herstel(jc: JobContext, rij: dict[str, Any]) -> None:
     if not rij["herstel_transactie_id"]:
         await _remux_en_transactie(ctx, rij)
         rij = _rij(ctx, rij["id"]) or rij
-    await _volg_transactie(ctx, rij)
+    await _volg_transactie(jc, rij)
 
 
 async def _remux_en_transactie(ctx: AppContext, rij: dict[str, Any]) -> None:
@@ -250,25 +262,38 @@ async def _remux_en_transactie(ctx: AppContext, rij: dict[str, Any]) -> None:
           new_value={"transaction_id": txn_id, "max_offset_s": res.get("max_offset_s")})
 
 
-async def _volg_transactie(ctx: AppContext, rij: dict[str, Any]) -> None:
+async def _volg_transactie(jc: JobContext, rij: dict[str, Any]) -> None:
     from mediaguard.recovery.executor import TERMINAL
 
+    ctx = jc.app
     txn_id = int(rij["herstel_transactie_id"])
+    begin = time.monotonic()
     while True:
         txn = ctx.db.fetch_one("SELECT state,error FROM replacement_transactions WHERE id=?",
                                (txn_id,))
         if txn is None or txn["state"] in TERMINAL:
             break
+        jc.check_cancelled()
         if ctx.emergency_stopped():
             # de transactie zelf breekt bij de noodstop veilig af; daarna hier verder
             raise jobs.Waiting("Noodstop actief: herstel gepauzeerd", NOODSTOP_WACHT_S)
+        if time.monotonic() - begin > TRANSACTIE_MAX_S:
+            raise jobs.Waiting(f"Transactie {txn_id} is nog niet afgerond; later verder", 600)
         await asyncio.sleep(TRANSACTIE_POLL_S)
+    if txn is not None and txn["state"] == "conflict":
+        # onverklaarbare toestand: de staging kan de laatste kopie zijn, dus niet opruimen
+        _zet(ctx, rij["id"], herstel_status="mislukt", herstel_transactie_id=None,
+             herstel_staged_pad=None,
+             herstel_fout=("Handmatige beoordeling nodig; staging bewaard in "
+                           f"{rij['herstel_staged_pad'] or 'onbekend'}: "
+                           f"{txn['error'] or 'conflict'}")[:1000])
+        return
     await _bewaar_staging(ctx, rij["herstel_staged_pad"])
     if txn is not None and txn["state"] == "committed":
         st = await asyncio.to_thread(_stat, rij["pad"])
         _zet(ctx, rij["id"], status="ok", herstel_status="hersteld", herstel_fout=None,
              bestandsgrootte=st.size if st else None, mtime_ns=st.mtime_ns if st else None,
-             gescand_op=utcnow(), herstel_staged_pad=None)
+             gescand_op=utcnow(), herstel_staged_pad=None, herstel_transactie_id=None)
         return
     _zet(ctx, rij["id"], herstel_status="mislukt", herstel_transactie_id=None,
          herstel_staged_pad=None,
@@ -352,6 +377,7 @@ def _job_view(ctx: AppContext, job_type: str) -> dict[str, Any] | None:
 
 
 def overzicht(ctx: AppContext) -> dict[str, Any]:
+    _ruim_wees(ctx)
     items = ctx.db.fetch_dicts(
         "SELECT id,pad,instance_id,media_kind,status,max_offset_s,toelichting,gescand_op,"
         "herstel_status,herstel_fout,herstel_transactie_id,bestandsgrootte FROM "
@@ -389,8 +415,8 @@ async def start_scan(principal: Principal = Depends(require_operator),
 
 def _markeer(ctx: AppContext, ids: list[int] | None) -> int:
     sql = ("UPDATE interleave_checks SET herstel_status='wachtend', herstel_fout=NULL, "
-           "bijgewerkt_op=? WHERE status='afwijkend' AND (herstel_status IS NULL OR "
-           "herstel_status='mislukt')")
+           f"{_WIS_KLAAR_TXN}, bijgewerkt_op=? WHERE status='afwijkend' AND "
+           "(herstel_status IS NULL OR herstel_status='mislukt')")
     if ids is None:
         return ctx.db.execute(sql, (utcnow(),))
     if not ids:
@@ -400,12 +426,11 @@ def _markeer(ctx: AppContext, ids: list[int] | None) -> int:
 
 
 def _ruim_wees(ctx: AppContext) -> None:
-    """Zonder actieve herstel-job (opgegeven na fouten): 'wachtend' en 'bezig' zonder
-    transactie mogen opnieuw. 'bezig' mét transactie blijft: de volgende job volgt die."""
+    """Zonder actieve herstel-job (opgegeven na fouten): 'wachtend' en 'bezig' mogen opnieuw.
+    Een nog lopende transactie blijft aan de rij hangen; de volgende herstelronde volgt die."""
     if _actieve_job(ctx, JOB_REPAIR) is None:
         ctx.db.execute("UPDATE interleave_checks SET herstel_status=NULL, bijgewerkt_op=? "
-                       "WHERE herstel_status='wachtend' OR (herstel_status='bezig' AND "
-                       "herstel_transactie_id IS NULL)", (utcnow(),))
+                       "WHERE herstel_status IN ('wachtend','bezig')", (utcnow(),))
 
 
 def _start_herstel(ctx: AppContext, ids: list[int] | None, actor: str) -> dict[str, Any]:

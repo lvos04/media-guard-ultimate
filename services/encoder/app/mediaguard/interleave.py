@@ -148,14 +148,25 @@ def _soorten(data: dict[str, Any]) -> list[str]:
     return [f"{s.get('codec_type')}:{s.get('codec_name')}" for s in data.get("streams") or []]
 
 
+def _spoormeta(data: dict[str, Any]) -> list[tuple[Any, ...]]:
+    """Per spoor taal, titel, default/forced: Emby leunt erop; de vingerafdruk dekt ze niet."""
+    return [((s.get("tags") or {}).get("language"), (s.get("tags") or {}).get("title"),
+             (s.get("disposition") or {}).get("default"),
+             (s.get("disposition") or {}).get("forced")) for s in data.get("streams") or []]
+
+
 def _pariteit(bron: Path, doel: Path) -> str | None:
-    """Sporen, hoofdstukken, duur, HDR/DV-metadata gelijk? Anders de reden."""
+    """Sporen, taal/titel/disposition, hoofdstukken, duur, HDR/DV gelijk? Anders de reden."""
     voor, na = _sporen(bron), _sporen(doel)
     if _soorten(voor) != _soorten(na):
         return f"sporen wijken af ({_soorten(voor)} → {_soorten(na)})"
     if not any(s == "video:av1" for s in _soorten(na)):
         return "geen AV1-videospoor"
-    if len(voor.get("chapters") or []) != len(na.get("chapters") or []):
+    if _spoormeta(voor) != _spoormeta(na):
+        return "taal, titel of default/forced van een spoor wijkt af"
+    titels = [[(c.get("tags") or {}).get("title") for c in d.get("chapters") or []]
+              for d in (voor, na)]
+    if titels[0] != titels[1]:
         return "hoofdstukken wijken af"
     duur_voor = (voor.get("format") or {}).get("duration")
     duur_na = (na.get("format") or {}).get("duration")
