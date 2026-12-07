@@ -166,6 +166,10 @@ class FakeEncoder:
                 return httpx.Response(200, json={"job_id": job["job_id"],
                                                  "uitkomst": self.spoelcontrole,
                                                  "toelichting": f"proef: {self.spoelcontrole}"})
+            if len(parts) == 3 and parts[2] == "cancel" and job["status"] in (
+                    "rejected", "cancelled", "failed", "committed"):
+                # zoals de echte engine (cancel_job): een afgeronde job is niet te annuleren
+                return httpx.Response(409, json={"detail": "job is al afgerond"})
             if len(parts) == 3:
                 job["status"] = {"cancel": "cancelled", "committed": "committed",
                                  "rejected": "rejected"}[parts[2]]

@@ -286,3 +286,101 @@ def test_muxindeling_per_geluidsspoor_een_invoer(tmp_path: Path) -> None:
     stil = hervatpunten._mux(["ffmpeg", "-i", "b.mkv", "-map", "0:v:0", "-map", "0:3",
                               "uit.mkv"], state, set())
     assert stil.count("-i") == 2 and "1:3" in stil
+
+
+# ── I-N2: stroomverwerking met vast geheugen ──────────────────────────────────
+
+NEP_FFPROBE = '''#!{python}
+import sys, time
+modus = {modus!r}
+if modus == "hangt":
+    time.sleep(60)
+if modus == "fout":
+    sys.stderr.write("onleesbaar\\n" * 50000)
+    sys.exit(1)
+if modus == "zonder_tijd":
+    for i in range(10):
+        print(f"codec_type=video|pts_time=N/A|dts_time=N/A|pos={{2 * i}}")
+        print(f"codec_type=audio|pts_time=N/A|dts_time=N/A|pos={{2 * i + 1}}")
+    sys.exit(0)
+# TrueHD: 1200 pakketten/s geluid, 24 beelden/s, in bestandsvolgorde per 1/24 s.
+# 'slecht': het geluid van 100-107 s staat vóór het beeld van 100 s.
+pos = 0
+def uit(soort, t):
+    global pos
+    pos += 1000
+    sys.stdout.write(f"codec_type={{soort}}|pts_time={{t:.6f}}|dts_time={{t:.6f}}|pos={{pos}}\\n")
+    if soort == "audio" and pos % 7 == 0:
+        sys.stdout.write("codec_type=subtitle|pts_time=N/A|dts_time=N/A|pos=N/A\\n")
+blok = 0
+while blok * 50 < 300_000:
+    if modus == "slecht" and blok == 2400:  # 100 s
+        for b in range(2400, 2568):  # 7 s geluid eerst
+            for k in range(50):
+                uit("audio", b / 24 + k / 1200)
+        for b in range(2400, 2568):
+            uit("video", b / 24)
+        blok = 2568
+        continue
+    uit("video", blok / 24)
+    for k in range(50):
+        uit("audio", blok / 24 + k / 1200)
+    blok += 1
+'''
+
+
+def _nep_ffprobe(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, modus: str) -> None:
+    import os
+    import sys
+
+    bin_ = tmp_path / f"bin-{modus}"
+    bin_.mkdir()
+    script = bin_ / "ffprobe"
+    script.write_text(NEP_FFPROBE.format(python=sys.executable, modus=modus))
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_}{os.pathsep}{os.environ['PATH']}")
+
+
+@pytest.mark.parametrize("modus", ["goed", "slecht"])
+def test_300000_truehd_pakketten_met_klein_geheugen(monkeypatch: pytest.MonkeyPatch,
+                                                    tmp_path: Path, modus: str) -> None:
+    import tracemalloc
+
+    _nep_ffprobe(monkeypatch, tmp_path, modus)
+    tracemalloc.start()
+    try:
+        uitslag = verificatie.controleer_interleaving(tmp_path / "film.mkv", 250.0)
+        _, piek = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert piek < 30 * 1024 * 1024, piek  # was: alle pakketten als tuples (GB's bij UHD)
+    if modus == "goed":
+        assert uitslag.status == verificatie.GOEDGEKEURD, uitslag.toelichting
+        assert uitslag.max_voorsprong == 0.0  # geluid van elk blok ligt vóór het volgende beeld
+    else:
+        assert uitslag.status == verificatie.AFGEKEURD, uitslag.toelichting
+        # laatste geluid van het blok (107 s − 1/1200) vóór het beeld van 100 s
+        assert uitslag.max_voorsprong == pytest.approx(7 - 1 / 1200, abs=1e-6)
+        assert "geluid van 107.0 s staat vóór beeld van 100.0 s" in uitslag.reason
+
+
+@pytest.mark.parametrize("modus", ["hangt", "fout", "zonder_tijd"])
+def test_stroomfouten_zijn_onbeslist(monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+                                     modus: str) -> None:
+    import time
+
+    _nep_ffprobe(monkeypatch, tmp_path, modus)
+    begin = time.monotonic()
+    uitslag = verificatie.controleer_interleaving(tmp_path / "film.mkv", None, timeout=2)
+    assert time.monotonic() - begin < 20  # time-out stopt ffprobe, ook bij veel stderr
+    assert uitslag.status == verificatie.ONBESLIST and not uitslag.passed, uitslag.toelichting
+    if modus == "hangt":
+        assert "timed out" in uitslag.reason
+
+
+def test_pakketten_buiten_bestandsvolgorde_zijn_onbeslist(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(verificatie, "_pakketten_op_schijf",
+                        lambda _p, _t: [(10, True, 0.0), (5, False, 0.0)])
+    uitslag = verificatie.controleer_interleaving(Path("x.mkv"))
+    assert uitslag.status == verificatie.ONBESLIST

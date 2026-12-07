@@ -5,6 +5,9 @@ from __future__ import annotations
 import io
 import math
 import subprocess
+import tempfile
+import threading
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -292,24 +295,49 @@ class Interleavecontrole:
                 f"{self.max_voorsprong:.1f} s uit de pas op schijf; {self.reason}")
 
 
-def _pakketten_op_schijf(path: Path, timeout: float) -> list[tuple[int, bool, float]]:
-    """(bytepositie, is_beeld, dts) van alle beeld- en geluidspakketten, in bestandsvolgorde."""
-    result = subprocess.run(
-        ["ffprobe", "-v", "error", "-threads", "1", "-show_entries",
-         "packet=codec_type,pts_time,dts_time,pos", "-of", "compact=p=0:nk=0", str(path)],
-        capture_output=True, text=True, timeout=timeout, check=False)
-    if result.returncode:
-        raise ValueError((result.stderr.strip() or f"exitcode {result.returncode}")[:200])
-    pakketten = []
-    for regel in result.stdout.splitlines():
-        velden = dict(veld.partition("=")[::2] for veld in regel.split("|"))
-        soort, pos = velden.get("codec_type"), velden.get("pos", "N/A")
-        tijd = velden.get("dts_time", "N/A")
-        tijd = velden.get("pts_time", "N/A") if tijd == "N/A" else tijd
-        if soort in ("video", "audio") and pos != "N/A" and tijd != "N/A":
-            pakketten.append((int(pos), soort == "video", float(tijd)))
-    pakketten.sort(key=lambda p: p[0])  # fysieke volgorde, niet de tijdvolgorde
-    return pakketten
+def _pakketten_op_schijf(path: Path, timeout: float
+                        ) -> Iterator[tuple[int | None, bool, float | None]]:
+    """(bytepositie, is_beeld, dts) van elk beeld- en geluidspakket, in leesvolgorde.
+
+    I-N2: een stroom, regel voor regel; niets wordt gebufferd (TrueHD: 1200 pakketten/s).
+    Na ``timeout`` s wordt ffprobe gestopt (``TimeoutExpired``); een stoppende lezer of een
+    fout stopt het proces ook. Positie of tijd ``N/A`` wordt ``None``."""
+    cmd = ["ffprobe", "-v", "error", "-threads", "1", "-show_entries",
+           "packet=codec_type,pts_time,dts_time,pos", "-of", "compact=p=0:nk=0", str(path)]
+    verlopen = threading.Event()
+    # stderr naar een bestand: een volle pijp zou ffprobe (en dus deze lus) laten hangen
+    with tempfile.TemporaryFile() as fouten, subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=fouten, text=True, bufsize=1 << 16) as proc:
+        def stop() -> None:
+            verlopen.set()
+            proc.kill()
+
+        wekker = threading.Timer(timeout, stop)
+        wekker.start()
+        try:
+            assert proc.stdout is not None
+            for regel in proc.stdout:
+                velden = dict(veld.partition("=")[::2] for veld in regel.rstrip("\n").split("|"))
+                soort = velden.get("codec_type")
+                if soort not in ("video", "audio"):
+                    continue
+                pos = velden.get("pos", "N/A")
+                tijd = velden.get("dts_time", "N/A")
+                tijd = velden.get("pts_time", "N/A") if tijd == "N/A" else tijd
+                yield (None if pos == "N/A" else int(pos), soort == "video",
+                       None if tijd == "N/A" else float(tijd))
+            proc.wait()
+        finally:
+            wekker.cancel()
+            if proc.poll() is None:  # lezer gestopt of fout: ffprobe niet laten doorlopen
+                proc.kill()
+                proc.wait()
+        if verlopen.is_set():
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        if proc.returncode:
+            fouten.seek(0)
+            tekst = fouten.read(400).decode(errors="replace").strip()
+            raise ValueError((tekst or f"exitcode {proc.returncode}")[:200])
 
 
 def controleer_interleaving(path: Path, duration: float | None = None,
@@ -317,35 +345,42 @@ def controleer_interleaving(path: Path, duration: float | None = None,
     """Liggen beeld en geluid op schijf afgewisseld (MG-143)? Een speler of transcoder die
     het bestand van voor naar achter leest, moet bij elk tijdstip beeld én geluid vinden.
 
-    Per geluidspakket in bestandsvolgorde: hoe ver loopt het vóór op het vroegste beeld dat
-    er ná staat, en hoe ver achter op het laatste beeld dat er vóór staat? Meer dan 5 s keurt
-    af (1.4.2: het geluid van de hele aflevering stond na het eerste beeldblok). Een lang
+    Over alle paren (geluid, beeld) in bestandsvolgorde: hoe ver loopt geluid vóór op beeld
+    dat er ná staat, en hoe ver achter op beeld dat er vóór staat? Meer dan 5 s keurt af
+    (1.4.2: het geluid van de hele aflevering stond na het eerste beeldblok). Een lang
     stilstaand beeld (VFR) of geluid dat langer loopt dan het beeld keurt zo niet af. Zonder
-    beeld of zonder geluid is er niets te controleren. Lees-, time-out- en ffprobe-fouten
-    geven ``onbeslist``, nooit ``afgekeurd``."""
+    beeld of zonder geluid in de hele stroom is er niets te controleren. Lees-, time-out- en
+    ffprobe-fouten geven ``onbeslist``, nooit ``afgekeurd``.
+
+    I-N2: in één doorgang met vast geheugen. Het maximum over de paren is exact gelijk aan,
+    per beeldpakket, (hoogste geluidstijd tot dan) − beeldtijd, en per geluidspakket,
+    (hoogste beeldtijd tot dan) − geluidstijd."""
+    aantal = {True: 0, False: 0}
+    hoogste = {True: -math.inf, False: -math.inf}  # hoogste beeld-/geluidstijd tot nu toe
+    slechtste, reden, vorige_pos = 0.0, "", -1
     try:
-        pakketten = _pakketten_op_schijf(path, max(timeout, duration or 0))
+        for pos, beeld, t in _pakketten_op_schijf(path, max(timeout, duration or 0)):
+            if pos is not None:
+                if pos < vorige_pos:
+                    raise ValueError("pakketten niet in bestandsvolgorde")
+                vorige_pos = pos
+            aantal[beeld] += 1
+            if t is None:
+                continue
+            achter = hoogste[not beeld] - t
+            if achter > slechtste:
+                slechtste = achter
+                reden = (f"geluid van {hoogste[False]:.1f} s staat vóór beeld van {t:.1f} s"
+                         if beeld else
+                         f"geluid van {t:.1f} s staat pas na beeld van {hoogste[True]:.1f} s")
+            hoogste[beeld] = max(hoogste[beeld], t)
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         return Interleavecontrole(ONBESLIST, f"pakketvolgorde niet leesbaar ({exc})")
-    beelden = [t for _, beeld, t in pakketten if beeld]
-    if not beelden or len(beelden) == len(pakketten):
+    if not aantal[True] or not aantal[False]:
         return Interleavecontrole(GOEDGEKEURD, INTERLEAVE_OVERGESLAGEN)
-    # Vroegste beeldtijd vanaf elke positie tot het einde (van achter naar voor).
-    vroegste_na: list[float] = [math.inf] * (len(pakketten) + 1)
-    for i in range(len(pakketten) - 1, -1, -1):
-        _, beeld, t = pakketten[i]
-        vroegste_na[i] = min(vroegste_na[i + 1], t) if beeld else vroegste_na[i + 1]
-    slechtste, reden, laatste_ervoor = 0.0, "", -math.inf
-    for i, (_, beeld, t) in enumerate(pakketten):
-        if beeld:
-            laatste_ervoor = max(laatste_ervoor, t)
-            continue
-        if t - vroegste_na[i + 1] > slechtste:
-            slechtste = t - vroegste_na[i + 1]
-            reden = (f"geluid van {t:.1f} s staat vóór beeld van {vroegste_na[i + 1]:.1f} s")
-        if laatste_ervoor - t > slechtste:
-            slechtste = laatste_ervoor - t
-            reden = f"geluid van {t:.1f} s staat pas na beeld van {laatste_ervoor:.1f} s"
+    if math.inf in (-hoogste[True], -hoogste[False]):
+        # K2: wel beeld én geluid, maar zonder tijden: niet stil goedkeuren
+        return Interleavecontrole(ONBESLIST, "pakketten zonder tijd; volgorde niet te toetsen")
     if slechtste > INTERLEAVE_GRENS_S:
         return Interleavecontrole(AFGEKEURD, f"{reden} (grens {INTERLEAVE_GRENS_S:.0f} s)",
                                   slechtste)

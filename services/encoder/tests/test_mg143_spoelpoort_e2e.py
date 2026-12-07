@@ -151,3 +151,41 @@ def test_leesfout_blokkeert_zonder_weggooien_en_daarna_lukt_vrijgeven(
     monkeypatch.setattr(verificatie, "_video_pakketten", hapering)
     assert asyncio.run(enc.sync_job(core, cid))["status"] == "committed"
     assert _engine_status(mg_client, eid) == "gecommit"
+
+
+def test_startcontrole_weigert_en_core_volgt_zonder_lus(
+    mg_client: Any, core: Any, zonder_keyframes: Path,
+) -> None:
+    """B-N1: een fout 1.4.2-resultaat wacht in de engine op commit en in core op activatie.
+    De engine keurt het bij de start af (staging weg); core volgt via de sync én via
+    activeren direct naar 'rejected', zonder 409-lus. Origineel byte-gelijk, 0 transacties,
+    en een nieuwe encode van dezelfde bron wordt niet meer geblokkeerd."""
+    from mediaguard.encoding import service as enc
+
+    from app.mediaguard import handoff
+
+    database, settings = mg_client[1], mg_client[2]
+    for route in ("sync", "activeren"):
+        cid, eid, source, bron, staged = _klaar(mg_client, core, f"start-{route}")
+        staged.write_bytes(zonder_keyframes.read_bytes())  # oude encode zonder keyframes
+        snapshot = json.loads(str(database.fetch_one(
+            "SELECT mg_snapshot FROM job WHERE id=?", (eid,))["mg_snapshot"]))
+        snapshot["probe"]["duration"] = 40.0
+        database.execute("UPDATE job SET mg_snapshot=? WHERE id=?", (json.dumps(snapshot), eid))
+        uitkomst = asyncio.run(handoff.hercontroleer_wachtende(database, settings))
+        assert uitkomst["afgekeurd"] == 1, uitkomst
+        assert _engine_status(mg_client, eid) == "geweigerd" and not staged.exists()
+        if route == "sync":
+            asyncio.run(enc.sync_active(core))
+        else:
+            with pytest.raises(enc.GateError) as gate:
+                asyncio.run(enc.handoff(core, cid, actor="test"))
+            assert gate.value.code == "SEEK_CHECK_FAILED"
+        job = enc.get_job(core, cid)
+        assert job is not None and job["status"] == "rejected", job
+        assert "Afgekeurd bij hercontrole" in str(job["error"])
+        assert _transacties(core) == 0 and source.read_bytes() == bron
+        assert enc.existing_result(core, str(source)) is None
+        # volgende pollronde: niets meer te activeren, geen lus
+        assert asyncio.run(enc.activate_waiting(core)) == 0
+        assert enc.get_job(core, cid)["status"] == "rejected"

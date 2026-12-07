@@ -634,7 +634,8 @@ def job_view(database: Database, job_id: int) -> dict[str, Any]:
         "status": STATUS_MAP.get(status, status),
         "status_internal": status,
         "skip_reason": row["fout"] if status == "overgeslagen" else None,
-        "error": row["fout"] if status == "mislukt" else None,
+        # B-N1: ook de afkeurreden, zodat core een weigering met reden kan volgen
+        "error": row["fout"] if status in ("mislukt", STATUS_GEWEIGERD) else None,
         "progress": round(min(percent, 100.0) / 100, 4),
         "fps": row["fps"],
         "eta_seconds": row["eta_seconden"],

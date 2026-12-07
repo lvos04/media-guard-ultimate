@@ -615,3 +615,71 @@ async def test_spoelpoort_voor_vervangen(client, ctx, fx):
     assert src.read_bytes() == SRC
     assert [p for _m, p, _b in fake.calls if p.endswith("/verify-staged")] == [
         f"/jobs/{fake.jobs[1]['job_id']}/verify-staged"] * 2
+
+
+async def test_engine_weigerde_bij_start_core_volgt(client, ctx, fx):
+    """B-N1: de engine keurde een wachtend resultaat bij de start af (staging weg). Core
+    volgt direct (sync én activeren), zonder 409-lus, en de bron is weer vrij."""
+    for pad in ("sync", "activeren", "annuleren"):
+        fake, src, job = await _ready_job(client, ctx, fx)
+        eid = int(job["encoder_job_id"])
+        fake.jobs[eid]["status"] = "rejected"  # hercontroleer_wachtende bij de start
+        fake.jobs[eid]["error"] = "Afgekeurd bij hercontrole: niet afgewisseld"
+        if pad == "sync":
+            await enc.sync_active(ctx)
+        elif pad == "activeren":
+            r = client.post(f"/api/v1/encoding/jobs/{job['id']}/activate",
+                            json={"confirm": True})
+            assert r.status_code == 409 and r.json()["detail"]["code"] == "SEEK_CHECK_FAILED"
+        else:
+            r = client.post(f"/api/v1/encoding/jobs/{job['id']}/cancel")
+            assert r.status_code == 200, r.text
+        na = enc.get_job(ctx, job["id"])
+        if pad == "annuleren":
+            assert na["status"] == "cancelled"
+        else:
+            assert na["status"] == "rejected" and "niet afgewisseld" in na["error"]
+        assert enc.existing_result(ctx, str(src)) is None  # nieuwe encode niet geblokkeerd
+        assert recovery.pending_handoff_bytes(ctx) == 0
+        assert ctx.db.fetch_one("SELECT COUNT(*) AS n FROM replacement_transactions")["n"] == 0
+        assert src.read_bytes() == SRC
+    # tweede ronde: niets meer om te activeren, geen verify-staged-lus
+    await enc.sync_active(ctx)
+    await enc.activate_waiting(ctx)
+    assert sum(p.endswith("/verify-staged") for _m, p, _b in fake.calls) == 1
+
+
+async def test_engine_kent_job_niet_meer_bij_activeren(client, ctx, fx):
+    fake, src, job = await _ready_job(client, ctx, fx)
+    del fake.jobs[int(job["encoder_job_id"])]  # 404 op verify-staged én get_job
+    r = client.post(f"/api/v1/encoding/jobs/{job['id']}/activate", json={"confirm": True})
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "SEEK_CHECK_FAILED"
+    assert enc.get_job(ctx, job["id"])["status"] == "rejected"
+
+
+async def test_afgebroken_spoelcontrole_laat_geen_handing_off_achter(client, ctx, fx,
+                                                                    monkeypatch):
+    """I-N1: CancelledError (containerstop) midden in verify_staged → terug naar wachten."""
+    import asyncio
+
+    from mediaguard.encoding import client as enc_client
+
+    fake, src, job = await _ready_job(client, ctx, fx)
+
+    async def gestopt(self, job_id):  # noqa: ANN001, ARG001
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(enc_client.EncoderClient, "verify_staged", gestopt)
+    with pytest.raises(asyncio.CancelledError):
+        await enc.handoff(ctx, job["id"], actor="test")
+    assert enc.get_job(ctx, job["id"])["status"] == "awaiting_activation"
+    assert ctx.db.fetch_one("SELECT COUNT(*) AS n FROM replacement_transactions")["n"] == 0
+    # harde stop (SIGKILL): de status bleef 'handing_off'; de start zet hem terug
+    ctx.db.execute("UPDATE encoding_jobs SET status='handing_off' WHERE id=?", (job["id"],))
+    assert enc.herstel_onderbroken_overdrachten(ctx) == 1
+    assert enc.get_job(ctx, job["id"])["status"] == "awaiting_activation"
+    # een lopende overdracht mét transactie blijft ongemoeid
+    ctx.db.execute("UPDATE encoding_jobs SET status='handing_off', transaction_id=99 "
+                   "WHERE id=?", (job["id"],))
+    assert enc.herstel_onderbroken_overdrachten(ctx) == 0
+    assert enc.get_job(ctx, job["id"])["status"] == "handing_off"

@@ -138,6 +138,11 @@ async def startup(ctx: AppContext) -> None:
     except Exception:  # noqa: BLE001 - nooit de start blokkeren
         LOGGER.exception("veilige spoorstandaard zetten mislukt")
     if ctx.settings.start_background and ctx.settings.role in ("core", "all"):
+        try:
+            # I-N1: eenmalig bij de start (de poll-lus wordt bij een fout herstart)
+            service.herstel_onderbroken_overdrachten(ctx)
+        except Exception:  # noqa: BLE001 - nooit de start blokkeren
+            LOGGER.exception("onderbroken overdrachten terugzetten mislukt")
         ctx.services["encoding_poll_task"] = taskwatch.spawn(
             ctx, "encoding_poll", _poll_loop, label_nl="AV1-engine bijhouden",
             every=IDLE_POLL_SECONDS)

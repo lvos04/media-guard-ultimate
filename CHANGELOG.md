@@ -6,16 +6,21 @@
   elke hercodering loopt via de hervatbare eindmux). De eindmux nam geluid, ondertitels en bijlagen
   uit één tweede invoer. In FFmpeg 8 (gemeten met 8.0.1 en 8.1.3) leest de planner steeds de invoer van het spoor dat het
   verst achterligt; een bijlage (geen pakketten) of ijle ondertitel ligt altijd achter, dus las
-  FFmpeg die invoer door en kwam het geluid van de hele aflevering vóór het beeld te staan. Emby
-  transcodeerde dan een eerste HLS-segment met al het geluid (tientallen MB, ±22 s wachten). Nu
-  krijgt elk geluidsspoor een eigen invoer en delen alle overige sporen één eigen invoer; Cues
-  voorin, keyframes en hoofdstukken blijven gelijk. `-cues_to_front` was niet de oorzaak.
+  FFmpeg die invoer door en kwam het geluid van de hele aflevering vóór het beeld te staan. Een
+  HLS-transcode maakte dan een eerste segment met al het geluid (tientallen MB; getoetst met een
+  FFmpeg-HLS-rooktest, niet met Emby zelf). Nu krijgt elk geluidsspoor een eigen invoer en delen
+  alle overige sporen één eigen invoer; Cues voorin, keyframes en hoofdstukken blijven gelijk.
+  `-cues_to_front` was niet de oorzaak. **Let op:** AV1-bestanden die 1.4.2 al in de bibliotheek
+  heeft geplaatst, worden door 1.4.3 niet automatisch herschreven; zo nodig zijn ze te herstellen
+  met een eenmalige verliesloze remux (bijvoorbeeld `mkvmerge`).
 - Nieuwe verplichte **interleavecontrole** in de eindcontrole en in de hercontrole van wachtende
   resultaten (`wacht_op_commit`, ook vlak vóór vrijgeven): per geluidspakket in bestandsvolgorde
   mag beeld hooguit 5 s voor- of achterlopen. Afgekeurd: de encode wordt geweigerd en het origineel
   blijft staan (een 1.4.2-resultaat dat nog wacht, wordt zo bij de start afgekeurd). Lees- of
   time-outfout: niet vastgesteld, er wordt niets weggegooid. Log en verificatietoelichting tonen
   de uitkomst (INFO/WARNING). Een eerdere hercontrole zonder interleavecontrole telt niet mee.
+  De controle leest de pakketlijst als stroom in één doorgang met vast geheugen (ook bij uren
+  UHD met TrueHD); pakketten zonder tijd of buiten bestandsvolgorde geven niet vastgesteld.
 - Nieuwe HLS-rooktest: echte hervatbare encode met twee geluidssporen, twee ondertitels en een
   bijlage (ook met begintijd 1 s), muxopdracht uit CPU- én GPU-parameters, controles en een echte
   H.264-HLS-transcode van 3 s-segmenten; de muxindeling van 1.4.2 wordt aantoonbaar afgekeurd.
@@ -33,6 +38,13 @@
   Afgekeurd: geen transactie, job geweigerd, staging opgeruimd, origineel onaangeroerd. Niet
   vastgesteld: geen transactie, niets weggegooid, later opnieuw. De terugmelding `/committed` na de
   vervanging controleert niet meer en weigert dus nooit achteraf.
+- Core volgt een wachtende job die de encoder zelf heeft afgesloten (bijvoorbeeld afgekeurd bij de
+  start): de job gaat direct naar geweigerd met de reden van de encoder, ook via de periodieke
+  sync, zodat de bron weer vrij is voor een nieuwe encode. Annuleren van zo'n job lukt ook als de
+  encoder hem al had afgesloten. De encoder geeft bij een geweigerde job nu ook de reden mee.
+- Wordt core gestopt tijdens de controle vlak vóór het vrijgeven, dan blijft de job niet op
+  "wordt overgedragen" staan: hij gaat terug naar wachten op activatie, en bij de start van core
+  ook na een harde stop. Er is dan niets vervangen.
 - Bij encoderstart draait de hercontrole van wachtende resultaten op de achtergrond (start niet
   geblokkeerd); een ongewijzigd, eerder goedgekeurd bestand wordt via een vingerafdruk overgeslagen.
 - De AIO-stop volgt een tijdlijn binnen het standaardbudget van 9 s: PostgreSQL krijgt na ongeveer
