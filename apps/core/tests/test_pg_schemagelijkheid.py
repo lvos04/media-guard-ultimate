@@ -54,6 +54,7 @@ VLUCHTIG = {
     ("core", "offsite_target_generation", "generation"): lambda v: re.fullmatch(r"[0-9a-f]{32}", v),
     ("core", "outbox_generation", "generation"): lambda v: isinstance(v, bytes) and len(v) == 16,
     ("core", "outbox_cursor_history", "witness"): lambda v: isinstance(v, bytes) and len(v) == 16,
+    ("core", "hub_pool_revision", "revision"): lambda v: re.fullmatch(r"[0-9a-f]{32}", v),
     ("encode", "functie", "gewijzigd_op"): lambda v: re.fullmatch(
         r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d", v
     ),
@@ -111,6 +112,9 @@ def norm_default(value: str | None) -> str | None:
     if value is None:
         return None
     value = re.sub(r"::[a-z ]+$", "", value.strip())
+    if value == ("to_char((statement_timestamp() AT TIME ZONE 'UTC'::text), "
+                 "'YYYY-MM-DD HH24:MI:SS'::text)"):
+        return "CURRENT_TIMESTAMP"  # UTC-tekst zoals SQLite (encode kent geen eigen functie)
     if len(value) >= 2 and value[0] == value[-1] == "'":
         value = value[1:-1].replace("''", "'")
     return value
@@ -245,7 +249,10 @@ def new_database(pg_server: str, sql: dict[str, str]) -> Iterator[Any]:
 
 
 def pg_sql() -> dict[str, str]:
-    return {schema: path.read_text(encoding="utf-8") for schema, path in PG_FILES.items()}
+    """Basisschema plus de vervolgbestanden (201_…, 101_…) in volgorde, zoals een verse installatie."""
+    return {schema: "\n".join(f.read_text(encoding="utf-8")
+                              for f in sorted(path.parent.glob("*.sql")))
+            for schema, path in PG_FILES.items()}
 
 
 @pytest.fixture
@@ -328,9 +335,9 @@ def test_tabellen_en_kolommen(pg: Any, schema: str) -> None:
     extra = extra_columns(schema)
     assert set(columns) - extra_tables(schema) == set(sqlite_tables(lite))
     if schema == "core":
-        assert len(sqlite_tables(lite)) == 122
+        assert len(sqlite_tables(lite)) == 123
     else:
-        assert len(sqlite_tables(lite)) == 31  # 30 + schema_versie
+        assert len(sqlite_tables(lite)) == 33  # 32 + schema_versie
     for table in sqlite_tables(lite):
         alias = rowid_alias(lite, table)
         want = []
@@ -409,7 +416,7 @@ def test_indexen(pg: Any, schema: str) -> None:
         if not constraint
     }
     assert got == want
-    assert len(want) == (76 if schema == "core" else 21)
+    assert len(want) == (76 if schema == "core" else 22)
 
 
 @SCHEMAS
@@ -463,7 +470,7 @@ def test_checks_per_tabel(pg: Any, schema: str) -> None:
         if table not in extra_tables(schema)
     ]
     assert sorted(got) == sorted(want)
-    assert len(want) == (57 if schema == "core" else 14)
+    assert len(want) == (58 if schema == "core" else 14)
 
 
 @SCHEMAS
@@ -481,7 +488,7 @@ def test_triggers_met_dezelfde_namen(pg: Any, schema: str) -> None:
         ).fetchall()
     )
     assert got == want
-    assert len(want) == (17 if schema == "core" else 0)
+    assert len(want) == (26 if schema == "core" else 0)
 
 
 @SCHEMAS

@@ -980,8 +980,10 @@ def test_b2_upgrade_emby_blijft_gevolgd_zonder_handeling(servers: dict[str, Any]
           and na["instellingen"] == voor["instellingen"] and na["geheimen"] == voor["geheimen"],
           {"voor": voor, "na": na})
     # PostgreSQL kent de SQLite-migraties tot 157 (overgenomen bij de omzetting) plus 200_basis
+    # 158 t/m 160 bestaan alleen als SQLite-migratie van ccr; PostgreSQL heeft er 201 voor.
     verwacht = sorted(p.stem for d in ("migrations", "migrations_pg/core")
-                      for p in (ROOT / "apps/core/mediaguard" / d).glob("*.sql"))
+                      for p in (ROOT / "apps/core/mediaguard" / d).glob("*.sql")
+                      if not (d == "migrations" and p.stem[:3] > "157"))
     servermigratie = "150_mediaserver_servers"
     releasefixture = ROOT / "tests/fixtures/aio" / f"core-{VORIGE_VERSIE}.json"
     releaseschema = json.loads(releasefixture.read_text("utf-8"))["schema_versions"]
