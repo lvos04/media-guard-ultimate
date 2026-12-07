@@ -1064,7 +1064,10 @@ def test_smoke_pg_socketproef_accepteert_alleen_een_geweigerde_aanmelding(tmp_pa
     """Een socket waar niemand luistert bewijst niets: dan faalt de proef."""
     import socket
 
-    pytest.importorskip("psycopg")
+    try:
+        import psycopg  # noqa: F401
+    except ImportError as exc:  # ook "no pq wrapper available" zonder libpq
+        pytest.skip(str(exc))
     eigen = tmp_path / "eigen"
     eigen.mkdir()
     (eigen / "config.xml").write_text("x")
@@ -1077,6 +1080,35 @@ def test_smoke_pg_socketproef_accepteert_alleen_een_geweigerde_aanmelding(tmp_pa
                           capture_output=True, text=True, check=False)
     assert proc.returncode != 0
     assert str(pad) in proc.stderr
+
+
+def test_smoke_punt6_keurt_aangemaakt_pg_cluster_of_passfile_af(tmp_path):
+    smoke = _smoke()
+    assert smoke.verify_geen_pg_cluster(tmp_path) == []
+    (tmp_path / "core" / "postgres").mkdir(parents=True)
+    assert smoke.verify_geen_pg_cluster(tmp_path) == [
+        "er is toch PostgreSQL aangemaakt: core/postgres"]
+    (tmp_path / "core" / "postgres").rmdir()
+    for spoor in smoke.PG_SPOREN[1:]:
+        (tmp_path / spoor).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / spoor).write_text("x")
+    assert len(smoke.verify_geen_pg_cluster(tmp_path)) == 4
+
+
+def test_smoke_pg_socketproef_slaat_over_zonder_pq_wrapper(tmp_path, monkeypatch):
+    import builtins
+    import sys as _sys
+
+    def kapot(name, *a, **k):
+        if name == "psycopg":
+            raise ImportError("no pq wrapper available")
+        return real(name, *a, **k)
+
+    real = builtins.__import__
+    monkeypatch.delitem(_sys.modules, "psycopg", raising=False)
+    monkeypatch.setattr(builtins, "__import__", kapot)
+    with pytest.raises(pytest.skip.Exception, match="no pq wrapper"):
+        test_smoke_pg_socketproef_accepteert_alleen_een_geweigerde_aanmelding(tmp_path)
 
 
 def test_smoke_punt6_pg_probleempagina_en_gestopte_forks(monkeypatch):

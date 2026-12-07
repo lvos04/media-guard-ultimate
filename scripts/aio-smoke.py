@@ -712,6 +712,16 @@ def forks_running(name: str) -> list[str]:
     return [f"fork draait ondanks de probleempagina: {r}" for r in sorted(set(out.split()))]
 
 
+PG_SPOREN = ("core/postgres", "secrets/core/pg-admin", "secrets/core/pg-core",
+             "secrets/encode/pg", "secrets/hookguard/pg")
+
+
+def verify_geen_pg_cluster(config: Path) -> list[str]:
+    """Een geweigerde omzetting maakt geen cluster en geen PG-wachtwoordbestand aan."""
+    return [f"er is toch PostgreSQL aangemaakt: {spoor}" for spoor in PG_SPOREN
+            if (config / spoor).exists()]
+
+
 def run_pg(args: argparse.Namespace) -> list[str]:
     """Punt 6: rootstart met alleen het hoofdbestand van het omzettingstoken (geen export).
     Tot 1.4.0: 1.3.8 wacht alleen-lezen. Vanaf 1.4.0: de schemavoorcontrole weigert (token
@@ -783,8 +793,8 @@ def run_pg(args: argparse.Namespace) -> list[str]:
             if not probleempagina(base, message):
                 problems.append("de probleempagina verdween na een bewakingsronde")
             problems += forks_running(container_id)
-        elif health.get("reason_code") != "schema_nieuwer":
-            problems.append(f"reason_code {health.get('reason_code')}")
+        elif (health or {}).get("reason_code") != "schema_nieuwer":
+            problems.append(f"reason_code {(health or {}).get('reason_code')}")
     except (RuntimeError, OSError, ValueError, TypeError, KeyError) as exc:
         problems.append(str(exc))
     finally:
@@ -797,6 +807,8 @@ def run_pg(args: argparse.Namespace) -> list[str]:
             docker("rm", "-f", container_id, check=False)
         if os.geteuid() != 0:
             set_fixture_owner(args.image, testdata, os.getuid(), os.getgid())
+    if pg:
+        problems += verify_geen_pg_cluster(config)
     na = identity()
     if na != voor:
         problems.append("mediaguard.db of haar hulpbestanden zijn veranderd met een "
