@@ -2,6 +2,23 @@
 
 ## 1.4.3
 
+- **Kritiek herstel: AV1-resultaten van 1.4.2 hadden beeld en geluid niet afgewisseld** (GPU én CPU:
+  elke hercodering loopt via de hervatbare eindmux). De eindmux nam geluid, ondertitels en bijlagen
+  uit één tweede invoer. In FFmpeg 8 (gemeten met 8.0.1 en 8.1.3) leest de planner steeds de invoer van het spoor dat het
+  verst achterligt; een bijlage (geen pakketten) of ijle ondertitel ligt altijd achter, dus las
+  FFmpeg die invoer door en kwam het geluid van de hele aflevering vóór het beeld te staan. Emby
+  transcodeerde dan een eerste HLS-segment met al het geluid (tientallen MB, ±22 s wachten). Nu
+  krijgt elk geluidsspoor een eigen invoer en delen alle overige sporen één eigen invoer; Cues
+  voorin, keyframes en hoofdstukken blijven gelijk. `-cues_to_front` was niet de oorzaak.
+- Nieuwe verplichte **interleavecontrole** in de eindcontrole en in de hercontrole van wachtende
+  resultaten (`wacht_op_commit`, ook vlak vóór vrijgeven): per geluidspakket in bestandsvolgorde
+  mag beeld hooguit 5 s voor- of achterlopen. Afgekeurd: de encode wordt geweigerd en het origineel
+  blijft staan (een 1.4.2-resultaat dat nog wacht, wordt zo bij de start afgekeurd). Lees- of
+  time-outfout: niet vastgesteld, er wordt niets weggegooid. Log en verificatietoelichting tonen
+  de uitkomst (INFO/WARNING). Een eerdere hercontrole zonder interleavecontrole telt niet mee.
+- Nieuwe HLS-rooktest: echte hervatbare encode met twee geluidssporen, twee ondertitels en een
+  bijlage (ook met begintijd 1 s), muxopdracht uit CPU- én GPU-parameters, controles en een echte
+  H.264-HLS-transcode van 3 s-segmenten; de muxindeling van 1.4.2 wordt aantoonbaar afgekeurd.
 - PostgreSQL kent `mg_core` bij iedere clusterstart het tijdelijke-tabellenrecht toe; bestaande
   1.4.2-clusters herstellen daardoor zonder handwerk en bibliotheeksync werkt onder de beperkte rol.
 - Retryverwerking gebruikt PostgreSQL `GREATEST`; een statische audit bewaakt de runtime-SQL tegen

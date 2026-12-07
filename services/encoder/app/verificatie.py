@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import math
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -266,6 +267,91 @@ def controleer_spoelbaarheid(path: Path, duration: float | None, gop: int = 0,
                          len(keys), gat, cues)
 
 
+INTERLEAVE_GRENS_S = 5.0
+INTERLEAVE_OVERGESLAGEN = "Interleavecontrole overgeslagen (geen beeld én geluid)"
+
+
+@dataclass(frozen=True, slots=True)
+class Interleavecontrole:
+    status: str
+    reason: str
+    max_voorsprong: float = 0.0
+
+    @property
+    def passed(self) -> bool:
+        return self.status == GOEDGEKEURD
+
+    @property
+    def toelichting(self) -> str:
+        if self.reason == INTERLEAVE_OVERGESLAGEN:
+            return INTERLEAVE_OVERGESLAGEN
+        if self.status == ONBESLIST:
+            return f"Interleavecontrole niet vastgesteld: {self.reason}"
+        oordeel = "goedgekeurd" if self.passed else "afgekeurd"
+        return (f"Interleavecontrole {oordeel}: beeld en geluid hooguit "
+                f"{self.max_voorsprong:.1f} s uit de pas op schijf; {self.reason}")
+
+
+def _pakketten_op_schijf(path: Path, timeout: float) -> list[tuple[int, bool, float]]:
+    """(bytepositie, is_beeld, dts) van alle beeld- en geluidspakketten, in bestandsvolgorde."""
+    result = subprocess.run(
+        ["ffprobe", "-v", "error", "-threads", "1", "-show_entries",
+         "packet=codec_type,pts_time,dts_time,pos", "-of", "compact=p=0:nk=0", str(path)],
+        capture_output=True, text=True, timeout=timeout, check=False)
+    if result.returncode:
+        raise ValueError((result.stderr.strip() or f"exitcode {result.returncode}")[:200])
+    pakketten = []
+    for regel in result.stdout.splitlines():
+        velden = dict(veld.partition("=")[::2] for veld in regel.split("|"))
+        soort, pos = velden.get("codec_type"), velden.get("pos", "N/A")
+        tijd = velden.get("dts_time", "N/A")
+        tijd = velden.get("pts_time", "N/A") if tijd == "N/A" else tijd
+        if soort in ("video", "audio") and pos != "N/A" and tijd != "N/A":
+            pakketten.append((int(pos), soort == "video", float(tijd)))
+    pakketten.sort(key=lambda p: p[0])  # fysieke volgorde, niet de tijdvolgorde
+    return pakketten
+
+
+def controleer_interleaving(path: Path, duration: float | None = None,
+                            timeout: float = 600) -> Interleavecontrole:
+    """Liggen beeld en geluid op schijf afgewisseld (MG-143)? Een speler of transcoder die
+    het bestand van voor naar achter leest, moet bij elk tijdstip beeld én geluid vinden.
+
+    Per geluidspakket in bestandsvolgorde: hoe ver loopt het vóór op het vroegste beeld dat
+    er ná staat, en hoe ver achter op het laatste beeld dat er vóór staat? Meer dan 5 s keurt
+    af (1.4.2: het geluid van de hele aflevering stond na het eerste beeldblok). Een lang
+    stilstaand beeld (VFR) of geluid dat langer loopt dan het beeld keurt zo niet af. Zonder
+    beeld of zonder geluid is er niets te controleren. Lees-, time-out- en ffprobe-fouten
+    geven ``onbeslist``, nooit ``afgekeurd``."""
+    try:
+        pakketten = _pakketten_op_schijf(path, max(timeout, duration or 0))
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        return Interleavecontrole(ONBESLIST, f"pakketvolgorde niet leesbaar ({exc})")
+    beelden = [t for _, beeld, t in pakketten if beeld]
+    if not beelden or len(beelden) == len(pakketten):
+        return Interleavecontrole(GOEDGEKEURD, INTERLEAVE_OVERGESLAGEN)
+    # Vroegste beeldtijd vanaf elke positie tot het einde (van achter naar voor).
+    vroegste_na: list[float] = [math.inf] * (len(pakketten) + 1)
+    for i in range(len(pakketten) - 1, -1, -1):
+        _, beeld, t = pakketten[i]
+        vroegste_na[i] = min(vroegste_na[i + 1], t) if beeld else vroegste_na[i + 1]
+    slechtste, reden, laatste_ervoor = 0.0, "", -math.inf
+    for i, (_, beeld, t) in enumerate(pakketten):
+        if beeld:
+            laatste_ervoor = max(laatste_ervoor, t)
+            continue
+        if t - vroegste_na[i + 1] > slechtste:
+            slechtste = t - vroegste_na[i + 1]
+            reden = (f"geluid van {t:.1f} s staat vóór beeld van {vroegste_na[i + 1]:.1f} s")
+        if laatste_ervoor - t > slechtste:
+            slechtste = laatste_ervoor - t
+            reden = f"geluid van {t:.1f} s staat pas na beeld van {laatste_ervoor:.1f} s"
+    if slechtste > INTERLEAVE_GRENS_S:
+        return Interleavecontrole(AFGEKEURD, f"{reden} (grens {INTERLEAVE_GRENS_S:.0f} s)",
+                                  slechtste)
+    return Interleavecontrole(GOEDGEKEURD, "beeld en geluid zijn afgewisseld", slechtste)
+
+
 def controleer_keyframes(path: Path, duration: float, gop: int = 0,
                          timeout: float = 600) -> str | None:
     """Compatibele buitenkant: None bij goedkeuring, anders de concrete afkeurreden."""
@@ -371,6 +457,12 @@ def verify_result(
             result_path, float(source_probe.get("duration") or 0), gop)
         spoeltekst = spoel.toelichting
         if not spoel.passed:
+            return VerificationResult(False, spoeltekst, result, mastering_equal,
+                                      dv_details, hdr10plus_details)
+        # MG-143: elk eindbestand, ook na herstel_hdr (mkvmerge); niet vastgesteld weigert ook.
+        interleave = controleer_interleaving(result_path, float(source_probe.get("duration") or 0))
+        spoeltekst += f"; {interleave.toelichting}"
+        if not interleave.passed:
             return VerificationResult(False, spoeltekst, result, mastering_equal,
                                       dv_details, hdr10plus_details)
     return VerificationResult(

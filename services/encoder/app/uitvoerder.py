@@ -2153,11 +2153,13 @@ async def run_job(
         )
         if verification_hook is not None:
             verification = verification_hook(verification)
-        if "Spoelcontrole " in verification.reason:
-            spoelregel = "Spoelcontrole " + verification.reason.split("Spoelcontrole ", 1)[1]
-            fout = spoelregel.startswith(("Spoelcontrole afgekeurd",
-                                          "Spoelcontrole niet vastgesteld"))
-            append_job_log(database, job_id, "warning" if fout else "info", spoelregel)
+        for soort in ("Spoelcontrole ", "Interleavecontrole "):
+            if soort not in verification.reason:
+                continue
+            regel = soort + verification.reason.split(soort, 1)[1]
+            regel = regel.split("; Interleavecontrole ", 1)[0]
+            fout = regel.startswith((f"{soort}afgekeurd", f"{soort}niet vastgesteld"))
+            append_job_log(database, job_id, "warning" if fout else "info", regel)
         result_probe = verification.result_probe or {}
         database.execute(
             """

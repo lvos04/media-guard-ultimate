@@ -109,7 +109,7 @@ def test_segmentmuxer_krijgt_geen_indexopties_eindbestand_wel(tmp_path: Path) ->
     video = hervatpunten._video(args, _state(tmp_path), 0)
     assert "-reserve_index_space" not in video and "-cues_to_front" not in video
     assert _value(video, "-g") == "120" and _value(video, "-f") == "segment"
-    mux = hervatpunten._mux(args, _state(tmp_path))
+    mux = hervatpunten._mux(args, _state(tmp_path), set())
     assert mux[-7:] == [*commandos.CUES_VOORIN, "-f", "matroska", args[-1]]
     assert _value(mux, "-f") == "concat"
 

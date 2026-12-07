@@ -457,7 +457,24 @@ def _video(args: list[str], state: Hervatpunt, frames: int) -> list[str]:
     ]
 
 
-def _mux(args: list[str], state: Hervatpunt) -> list[str]:
+def geluidsporen(path: Path, timeout: float = 300) -> set[int]:
+    """Indexen van de audiosporen van de bron (voor de invoerindeling van _mux)."""
+    try:
+        result = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=index",
+             "-of", "csv=p=0", str(path)],
+            capture_output=True, text=True, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired as exc:
+        raise Hervatfout("De sporen van de bron konden niet op tijd worden bepaald") from exc
+    try:
+        if result.returncode:
+            raise ValueError
+        return {int(regel.strip(",")) for regel in result.stdout.split()}
+    except ValueError as exc:
+        raise Hervatfout("De sporen van de bron konden niet worden bepaald") from exc
+
+
+def _mux(args: list[str], state: Hervatpunt, geluid: set[int]) -> list[str]:
     concat = state.map / "beeld.ffconcat"
     lines = ["ffconcat version 1.0"]
     for i, chunk in enumerate(state.delen):
@@ -466,13 +483,33 @@ def _mux(args: list[str], state: Hervatpunt) -> list[str]:
             end = state.delen[i + 1].begin
         lines += [f"file {state.pad(i).name}", f"duration {end - chunk.begin:.6f}"]
     concat.write_text("\n".join(lines) + "\n")
-    tracks = []
+    # MG-143: met meer invoeren leest de FFmpeg-planner steeds de invoer met het spoor dat
+    # het verst achterligt. Een spoor zonder pakketten (bijlage), tussen of na zijn laatste
+    # pakketten (ondertitel, korter geluidsspoor) ligt altijd achter: deelde het een invoer
+    # met het geluid, dan liep het geluid tot het einde door terwijl het beeld wachtte
+    # (clusters met alleen geluid, het hele geluid in het eerste HLS-segment). Daarom krijgt
+    # elk geluidsspoor een eigen invoer en delen alle overige sporen één eigen invoer. De
+    # geluidsinvoeren lezen gelijk op, dus dezelfde bronblokken komen uit de paginacache.
+    bron = args[args.index("-i") + 1]
+    kaarten = [args[i + 1] for i, a in enumerate(args[:-1])
+               if a == "-map" and args[i + 1] != "0:v:0"]
+
+    def is_geluid(kaart: str) -> bool:
+        spoor = kaart.removeprefix("0:")
+        return spoor.isdecimal() and int(spoor) in geluid
+
+    # Invoer 1 levert ook metadata en hoofdstukken.
+    geluidkaarten = [k for k in kaarten if is_geluid(k)]
+    invoer = {k: 1 + i for i, k in enumerate(geluidkaarten)}
+    overig = 1 + len(geluidkaarten) if geluidkaarten else 1
+    tracks = [x for k in kaarten
+              for x in ("-map", f"{invoer.get(k, overig)}:{k.removeprefix('0:')}")]
     codecs = []
     for i, arg in enumerate(args[:-1]):
-        if arg == "-map" and args[i + 1] != "0:v:0":
-            tracks.extend(["-map", args[i + 1].replace("0:", "1:", 1)])
         if arg.startswith("-c:s:"):
             codecs.extend([arg, args[i + 1]])
+    hoogste = max((int(t.partition(":")[0]) for t in tracks[1::2]), default=1)
+    extra = ["-i", bron] * (hoogste - 1)
     return [
         args[0],
         "-hide_banner",
@@ -489,7 +526,8 @@ def _mux(args: list[str], state: Hervatpunt) -> list[str]:
         "-i",
         str(concat),
         "-i",
-        args[args.index("-i") + 1],
+        bron,
+        *extra,
         "-map",
         "0:v:0",
         *tracks,
@@ -598,7 +636,8 @@ async def encode(
     vastgelegd(state.percent)
     state.compleet = True
     state.bewaar()
-    mux = _mux(args, state)
+    geluid = await asyncio.to_thread(geluidsporen, invoer, max(300.0, duration))
+    mux = _mux(args, state, geluid)
     if not frames and not any(f.kopie for f in state.delen):
         return await run(mux)
     # Houd bij een afgebroken mux ook het oude deelbestand intact tot de

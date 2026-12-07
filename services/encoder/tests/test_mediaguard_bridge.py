@@ -435,6 +435,49 @@ def zonder_keyframes(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return path
 
 
+@pytest.fixture(scope="module")
+def niet_afgewisseld(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """1.4.2-mux nagebootst (MG-143): AV1-beeld met een keyframe per 5 s uit invoer 0, geluid
+    en een lettertypebijlage uit invoer 1. De bijlage houdt de FFmpeg-planner op invoer 1, dus
+    al het geluid komt op schijf vóór het beeld. Keyframes en Cues zijn wel in orde."""
+    map_ = tmp_path_factory.mktemp("oud142")
+    beeld, geluid, uit = map_ / "beeld.mkv", map_ / "geluid.mkv", map_ / "oud-142.mkv"
+    font = map_ / "font.ttf"
+    font.write_bytes(b"\x00\x01\x00\x00" + bytes(1024))
+    stil = ["ffmpeg", "-hide_banner", "-v", "error", "-y"]
+    subprocess.run([*stil, "-f", "lavfi", "-i", "testsrc2=s=160x96:r=24:d=40", "-c:v",
+                    "libsvtav1", "-preset", "12", "-crf", "50", "-g", "120", str(beeld)],
+                   check=True)
+    subprocess.run([*stil, "-f", "lavfi", "-i", "sine=d=40", "-attach", str(font),
+                    "-metadata:s:t", "mimetype=application/x-truetype-font", "-c:a", "aac",
+                    str(geluid)], check=True)
+    subprocess.run([*stil, "-i", str(beeld), "-i", str(geluid), "-map", "0:v", "-map", "1:a",
+                    "-map", "1:t", "-c", "copy", "-reserve_index_space", "500k",
+                    "-cues_to_front", "1", str(uit)], check=True)
+    return uit
+
+
+def test_niet_afgewisselde_staging_wordt_bij_start_echt_afgekeurd(
+    mg_client: MgClient, niet_afgewisseld: Path,
+) -> None:
+    """MG-143: een 1.4.2-resultaat op wacht_op_commit wordt bij de hercontrole afgekeurd,
+    ook al zijn keyframes en Cues in orde. Het origineel blijft onaangeroerd."""
+    client, database, configured = mg_client
+    job_id, source, bron, staged = _wachtend_met(client, database, configured, "oud142",
+                                                 niet_afgewisseld)
+    assert asyncio.run(hercontroleer_wachtende(database, configured))["afgekeurd"] == 1
+    row = database.fetch_one("SELECT status,fout FROM job WHERE id=?", (job_id,))
+    assert row is not None and row["status"] == "geweigerd"
+    fout = str(row["fout"])
+    assert fout.startswith("Afgekeurd bij hercontrole: Spoelcontrole goedgekeurd:")
+    assert "; Interleavecontrole afgekeurd: " in fout
+    toelichting = database.fetch_one("SELECT toelichting FROM verificatie WHERE job_id=?",
+                                     (job_id,))
+    assert toelichting is not None and "Interleavecontrole afgekeurd" in str(toelichting[0])
+    assert source.read_bytes() == bron  # origineel onaangeroerd
+    assert not staged.exists() and not (configured.effective_staging_root / str(job_id)).exists()
+
+
 def _status(database: Database, job_id: int) -> str:
     row = database.fetch_one("SELECT status FROM job WHERE id=?", (job_id,))
     assert row is not None
@@ -492,13 +535,15 @@ def test_geldige_staging_blijft_wachten_en_wordt_niet_opnieuw_gelezen(
     client, database, configured = mg_client
     job_id, _source, _bron, _staged = _wachtend_met(client, database, configured, "nieuw")
     assert asyncio.run(hercontroleer_wachtende(database, configured))["goedgekeurd"] == 1
-    monkeypatch.setattr("app.mediaguard.handoff.controleer_spoelbaarheid",
-                        lambda *_a, **_k: pytest.fail("ongewijzigd bestand opnieuw gelezen"))
+    for naam in ("controleer_spoelbaarheid", "controleer_interleaving"):
+        monkeypatch.setattr(f"app.mediaguard.handoff.{naam}",
+                            lambda *_a, **_k: pytest.fail("ongewijzigd bestand opnieuw gelezen"))
     assert asyncio.run(hercontroleer_wachtende(database, configured))["goedgekeurd"] == 1
     row = database.fetch_one("SELECT status,mg_verificatie FROM job WHERE id=?", (job_id,))
     assert row is not None and row["status"] == "wacht_op_commit"
     rapport = json.loads(str(row["mg_verificatie"]))
-    assert rapport["hercontrole_spoelen"] == "Spoelcontrole overgeslagen (korte clip < 15 s)"
+    assert rapport["hercontrole_spoelen"].startswith(
+        "Spoelcontrole overgeslagen (korte clip < 15 s); Interleavecontrole goedgekeurd:")
     assert rapport["hercontrole_vingerafdruk"]
 
 
@@ -593,6 +638,8 @@ def test_uitvoerder_logt_en_bewaart_de_spoelregel(
     """INFO bij goedkeuring, WARNING bij afkeuring; de regel staat in de toelichting naast de
     bestaande tekst."""
     client, database, configured = mg_client
+    interleave = verificatie.Interleavecontrole(verificatie.GOEDGEKEURD, "proef", 0.1)
+    monkeypatch.setattr(verificatie, "controleer_interleaving", lambda *_a, **_k: interleave)
     for status, niveau in ((verificatie.GOEDGEKEURD, "info"), (verificatie.AFGEKEURD, "warning")):
         uitslag = verificatie.Spoelcontrole(status, "proef", 24, 5.0, "voorin")
         monkeypatch.setattr(verificatie, "controleer_spoelbaarheid", lambda *_a, u=uitslag, **_k: u)
@@ -606,9 +653,16 @@ def test_uitvoerder_logt_en_bewaart_de_spoelregel(
         toelichting = database.fetch_one("SELECT toelichting FROM verificatie WHERE job_id=?",
                                          (job_id,))
         assert toelichting is not None and uitslag.toelichting in str(toelichting[0])
+        interleaveregels = database.fetch_all(
+            "SELECT niveau,tekst FROM logregel WHERE job_id=? AND tekst LIKE 'Interleave%'",
+            (job_id,))
         if status == verificatie.GOEDGEKEURD:
             assert str(toelichting[0]) == ("metadata en verplichte sporen zijn behouden; "
-                                           + uitslag.toelichting)
+                                           f"{uitslag.toelichting}; {interleave.toelichting}")
+            assert [(r["niveau"], r["tekst"]) for r in interleaveregels] == [
+                ("info", interleave.toelichting)]
+        else:
+            assert not interleaveregels  # na een spoelafkeuring niet meer gemeten
 
 
 @pytest.mark.alleen_sqlite  # leest sqlite_master; PG-schema komt uit 100_basis

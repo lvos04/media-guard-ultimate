@@ -25,7 +25,14 @@ from app.config import Settings
 from app.db import Database
 from app.jobstatus import STATUS_GECOMMIT, STATUS_GEWEIGERD, STATUS_WACHT_OP_COMMIT
 from app.media.beslissen import Besluit
-from app.verificatie import ONBESLIST, VerificationResult, controleer_spoelbaarheid
+from app.verificatie import (
+    AFGEKEURD,
+    GOEDGEKEURD,
+    ONBESLIST,
+    VerificationResult,
+    controleer_interleaving,
+    controleer_spoelbaarheid,
+)
 from app.vervanging import ReplacementError, file_sha256
 
 __all__ = [
@@ -57,12 +64,13 @@ def _vingerafdruk(path: Path) -> str:
 
 
 def hercontroleer(database: Database, settings: Settings, job_id: int) -> tuple[str, str]:
-    """Spoelcontrole op een klaargezet resultaat (job op ``wacht_op_commit``).
+    """Spoel- en interleavecontrole op een klaargezet resultaat (job op ``wacht_op_commit``).
 
     Geeft (uitkomst, toelichting): ``goedgekeurd``, ``afgekeurd`` of ``niet_vastgesteld``.
-    - afgekeurd (aantoonbare keyframe-/zoekfout): eerst de status ``geweigerd``, daarna de
-      staging weg (stroom weg ertussen: de opstartsweep ruimt de map op). Het origineel wordt
-      nooit aangeraakt; ``remove_staging`` raakt alleen ``<staging>/<job-id>``.
+    - afgekeurd (aantoonbare keyframe-, zoek- of interleavefout): eerst de status
+      ``geweigerd``, daarna de staging weg (stroom weg ertussen: de opstartsweep ruimt de map
+      op). Het origineel wordt nooit aangeraakt; ``remove_staging`` raakt alleen
+      ``<staging>/<job-id>``.
     - niet_vastgesteld (lees-/time-outfout, bestand onbereikbaar): niets wijzigen, alleen een
       WARNING; de job blijft wachten en vrijgeven blokkeert tot een nieuwe controle slaagt.
     - goedgekeurd: vingerafdruk (grootte, mtime, inode) opslaan; een ongewijzigd bestand
@@ -75,7 +83,8 @@ def hercontroleer(database: Database, settings: Settings, job_id: int) -> tuple[
     staged = Path(str(row["mg_staged_pad"] or ""))
     report = _json(row["mg_verificatie"])
     try:
-        vinger = _vingerafdruk(staged)
+        # Voorvoegsel: een goedkeuring zonder interleavecontrole telt niet meer als gedaan.
+        vinger = "interleave:" + _vingerafdruk(staged)
     except OSError as exc:
         tekst = f"Spoelcontrole niet vastgesteld: klaargezet bestand onbereikbaar ({exc})"
         logger.warning("Hercontrole job %s: %s", job_id, tekst)
@@ -89,13 +98,17 @@ def hercontroleer(database: Database, settings: Settings, job_id: int) -> tuple[
     except (KeyError, TypeError, ValueError):
         duur = None  # onbekend: controleer_spoelbaarheid leest de duur uit het bestand
     uitslag = controleer_spoelbaarheid(staged, duur)
-    tekst = uitslag.toelichting
-    if uitslag.status == ONBESLIST:
+    # MG-143: ook de interleaving; zo wordt een niet-afgewisseld 1.4.2-resultaat afgekeurd.
+    interleave = controleer_interleaving(staged, duur)
+    tekst = f"{uitslag.toelichting}; {interleave.toelichting}"
+    statussen = {uitslag.status, interleave.status}
+    goed = statussen == {GOEDGEKEURD}
+    if AFGEKEURD not in statussen and ONBESLIST in statussen:
         logger.warning("Hercontrole job %s: %s; staging blijft staan", job_id, tekst)
         return "niet_vastgesteld", tekst
     report["hercontrole_spoelen"] = tekst
-    report["passed"] = bool(report.get("passed", True)) and uitslag.passed
-    if uitslag.passed:
+    report["passed"] = bool(report.get("passed", True)) and goed
+    if goed:
         report["hercontrole_vingerafdruk"] = vinger
     database.execute("UPDATE job SET mg_verificatie=? WHERE id=?",
                      (json.dumps(report, ensure_ascii=False), job_id))
@@ -105,7 +118,7 @@ def hercontroleer(database: Database, settings: Settings, job_id: int) -> tuple[
         database.execute(
             "UPDATE verificatie SET toelichting=COALESCE(toelichting,'') || ? WHERE job_id=?",
             (f"; {tekst}", job_id))
-    if uitslag.passed:
+    if goed:
         logger.info("Hercontrole job %s: %s", job_id, tekst)
         return "goedgekeurd", tekst
     reden = f"Afgekeurd bij hercontrole: {tekst}"
