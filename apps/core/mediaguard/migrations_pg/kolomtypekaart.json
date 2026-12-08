@@ -104,6 +104,7 @@
   },
   "extra_tabellen": {
     "core.pg_meta": "omzettingstoken (§3.5)",
-    "core.pg_omzetting": "voortgang van de omzetting per tabel (§3.2 stap 6)"
+    "core.pg_omzetting": "voortgang van de omzetting per tabel (§3.2 stap 6)",
+    "core.interleave_checks": "interleave-hercontrole (201); 1.3.8 kent de tabel niet, de export laat haar weg"
   }
 }

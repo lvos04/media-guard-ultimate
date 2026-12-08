@@ -413,7 +413,7 @@ def test_indexen(pg: Any, schema: str) -> None:
         for table, name, unique, partial, cols, options, constraint in pg.execute(
             PG_INDEXES, (schema,)
         )
-        if not constraint
+        if not constraint and table not in extra_tables(schema)
     }
     assert got == want
     assert len(want) == (76 if schema == "core" else 22)

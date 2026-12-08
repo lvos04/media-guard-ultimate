@@ -47,9 +47,15 @@ BESTANDEN = {"core": ("core", "mediaguard.db"), "encode": ("encode", "app.db")}
 # PostgreSQL-eigen boekhouding die 1.3.8 niet kent (een onbekende versie maakt 1.3.8
 # alleen-lezen). Een latere 1.4.x-migratie levert hier haar terugvertaling (§4.2).
 PG_EIGEN: dict[str, tuple[str, set[object]]] = {
-    # 201: de enige terugvertaling is het weglaten van core.interleave_checks (EXTRA_TABELLEN)
-    "core.schema_migrations": ("version", {"200_basis", "201_interleave_hercontrole"}),
-    "encode.schema_versie": ("versie", {100})}
+    # 201: de enige terugvertaling is het weglaten van core.interleave_checks (EXTRA_TABELLEN);
+    # 202: tabellen staan al in het legacy-schema (158 t/m 160), alleen de versie valt weg
+    "core.schema_migrations": ("version", {"200_basis", "201_interleave_hercontrole",
+                                           "202_hub_pool_en_job_revisie"}),
+    "encode.schema_versie": ("versie", {100, 101})}
+# PG-versie die in 1.3.8 meerdere migraties is: die rijen komen uit het verse 1.3.8-schema
+TERUGVERTALING = {"core.schema_migrations": {"202_hub_pool_en_job_revisie": (
+    "158_hub_poolbron", "159_hub_poolrevisie", "160_encoding_job_revision")},
+    "encode.schema_versie": {101: (28, 29)}}
 EXIT_PROBLEEM = 3
 
 
@@ -172,6 +178,22 @@ def vul(pg, db: sqlite3.Connection, schema_: str, doel: dict, k: dict) -> dict[s
     return gelezen
 
 
+def vertaal_versies(pg, db: sqlite3.Connection, vers: sqlite3.Connection,  # type: ignore[no-untyped-def]
+                    schema_: str) -> None:
+    for tabel, map_ in TERUGVERTALING.items():
+        if not tabel.startswith(schema_ + "."):
+            continue
+        naam, kolom = _ident(tabel.split(".", 1)[1]), PG_EIGEN[tabel][0]
+        for pg_versie, oud in map_.items():
+            if not pg.execute(f"SELECT 1 FROM {tabel} WHERE {kolom} = %s",  # noqa: S608
+                              (pg_versie,)).fetchone():
+                continue
+            for rij in vers.execute(f"SELECT * FROM {naam} WHERE {kolom} IN "  # noqa: S608
+                                    f"({', '.join('?' * len(oud))})", oud).fetchall():
+                db.execute(f"INSERT OR IGNORE INTO {naam} "  # noqa: S608
+                           f"VALUES ({', '.join('?' * len(rij))})", rij)
+
+
 def controleer(db: sqlite3.Connection, vers: sqlite3.Connection, schema_: str, doel: dict,
                k: dict, gelezen: dict[str, tuple]) -> None:
     fouten = []
@@ -202,7 +224,8 @@ def controleer(db: sqlite3.Connection, vers: sqlite3.Connection, schema_: str, d
                 f"SELECT {kolom} FROM {_ident(tabel.split('.', 1)[1])}")}  # noqa: S608
             in_vers = {r[0] for r in vers.execute(
                 f"SELECT {kolom} FROM {_ident(tabel.split('.', 1)[1])}")}  # noqa: S608
-            if in_export != in_vers:
+            vertaald = {v for oud in TERUGVERTALING.get(tabel, {}).values() for v in oud}
+            if in_export != in_vers - vertaald:  # de teruggevertaalde rijen volgen na de controle
                 fouten.append(f"{tabel}: versies zonder terugvertaling naar 1.3.8: "
                               f"{sorted(map(str, in_export ^ in_vers))[:5]}")
     if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
@@ -361,6 +384,7 @@ def exporteer(config: Path, encoder_migraties: Path, cluster, *,  # type: ignore
                         contextlib.closing(sqlite3.connect(vers[schema_])) as ref:
                     gelezen = vul(pg, db, schema_, doel, k)
                     controleer(db, ref, schema_, doel, k, gelezen)
+                    vertaal_versies(pg, db, ref, schema_)
                     if schema_ == "core":  # token-rij (§3.5), pas na de controle
                         db.execute("INSERT OR REPLACE INTO system_state(key, value_json, "
                                    "updated_at) VALUES ('pg_export', ?, ?)", (json.dumps(
