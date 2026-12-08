@@ -401,7 +401,7 @@ def controleer_interleaving(path: Path, duration: float | None = None,
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         return Interleavecontrole(ONBESLIST, f"pakketvolgorde niet leesbaar ({exc})")
     finally:
-        if hasattr(stroom, "close"):
+        if stroom is not None and hasattr(stroom, "close"):
             stroom.close()  # stopt ffprobe meteen bij een vroege stop
     if kop:
         reden = (reden + "; ondergrens: gemeten aan het begin van het bestand") if (
