@@ -17,6 +17,8 @@ export const nl = {
   "interleave.repairAll": "Herstel alles",
   "interleave.repairStarted": "Herstel gestart",
   "interleave.offset": "Geluid {s} s voor op beeld",
+  "interleave.sev.severe": "Ernstig",
+  "interleave.sev.light": "Licht",
   "interleave.confirmTitle": "{n} bestand(en) herstellen?",
   "interleave.confirmBody": "MediaGuard pakt elk bestand verliesloos opnieuw in, controleert het resultaat volledig en vervangt het daarna met een gewone vervangingstransactie. Eén bestand tegelijk; de noodstop houdt het tegen.",
   "interleave.confirmRollback": "Het origineel staat in de quarantaine en is daar terug te zetten.",

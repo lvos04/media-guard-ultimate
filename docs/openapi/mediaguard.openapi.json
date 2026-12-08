@@ -6989,7 +6989,7 @@
   "info": {
     "description": "Rollen: viewer < operator < admin. API-sleutels (header X-Api-Key) hebben rol viewer of operator, nooit admin.",
     "title": "MediaGuard Ultimate API",
-    "version": "1.4.5"
+    "version": "1.4.6"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -21353,6 +21353,51 @@
           }
         },
         "summary": "Cancel",
+        "tags": [
+          "optimization"
+        ]
+      }
+    },
+    "/api/v1/optimization/plans/{plan_id}/close": {
+      "post": {
+        "description": "MG-146: een lopend of gepauzeerd plan afsluiten. Alleen nog niet verstuurde\n('planned') items worden afgesloten; verstuurde zoekopdrachten, lopende en afgeronde\nencodes en de historie blijven staan. De gekoppelde jobs lopen gewoon door.",
+        "operationId": "close_api_v1_optimization_plans__plan_id__close_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "plan_id",
+            "required": true,
+            "schema": {
+              "title": "Plan Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Close Api V1 Optimization Plans  Plan Id  Close Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Close",
         "tags": [
           "optimization"
         ]

@@ -37,6 +37,7 @@ export function LibraryOptimize({ params }: { params: URLSearchParams }) {
   useCoreEvents("optimization", () => { void plan.reload(); void plans.reload(); });
   const { run, pending } = useAction();
   const [confirm, setConfirm] = useState(false);
+  const [confirmClose, setConfirmClose] = useState(false);
   const filters = {
     instance_ids: params.get("instance") ? [params.get("instance") as string] : [],
     media_types: params.get("type") ? [params.get("type") as string] : [],
@@ -56,6 +57,7 @@ export function LibraryOptimize({ params }: { params: URLSearchParams }) {
         footer={p ? <><span>{t("migration.planMeta", { id: p.id, status: disp?.status_nl ?? planStatus(p.status, locale), at: dateTime(p.created_at) })}</span><span className="row">
           {p.status === "running" ? <Button size="sm" pending={pending === "pause"} onClick={() => void run("pause", "post", `/optimization/plans/${p.id}/pause`, {}, t("toast.saved")).then(() => plan.reload())}>{t("action.pause")}</Button> : null}
           {p.status === "paused" ? <Button size="sm" pending={pending === "resume"} onClick={() => void run("resume", "post", `/optimization/plans/${p.id}/resume`, {}, t("toast.saved")).then(() => plan.reload())}>{t("action.resume")}</Button> : null}
+          {p.status === "running" || p.status === "paused" ? <Button size="sm" variant="danger" disabled={!can("operator")} data-testid="plan-close" onClick={() => setConfirmClose(true)}>{t("plan.close")}</Button> : null}
           <Button size="sm" variant="primary" icon={Zap} disabled={!can("operator") || !(disp?.can_start ?? p.status === "dry_run") || actionable === 0} onClick={() => setConfirm(true)}>{t("migration.startOptimize")}</Button>
         </span></> : undefined}>
         <ResourceView resource={plan} endpoint="GET /api/v1/optimization/plan" empty={null}>
@@ -96,6 +98,9 @@ export function LibraryOptimize({ params }: { params: URLSearchParams }) {
           )}
         </ResourceView>
       </Card>
+      <DangerDialog open={confirmClose} onClose={() => setConfirmClose(false)} pending={pending === "close"} title={t("plan.closeTitle", { id: p?.id ?? 0 })} description={t("plan.closeBody")}
+        confirmLabel={t("plan.close")}
+        onConfirm={() => { if (p) void run("close", "post", `/optimization/plans/${p.id}/close`, {}, t("plan.closed")).then(() => { setConfirmClose(false); void plan.reload(); void plans.reload(); }); }} />
       <DangerDialog open={confirm} onClose={() => setConfirm(false)} icon={Zap} pending={pending === "run"} title={t("migration.optimizeConfirmTitle", { count: num(actionable) })} description={t("migration.optimizeConfirmBody")}
         impact={[{ label: t("plan.av1Count"), value: num(p?.summary.AV1 ?? 0) }, { label: t("plan.saves"), value: p ? `± ${bytes(Math.abs(p.forecast.estimated_savings_bytes ?? 0))}` : "—" }, { label: t("migration.peakCache"), value: p ? bytes(p.forecast.staging_total_needed_bytes) : "—" }]}
         facts={[{ label: t("dialog.rollback"), value: t("migration.optimizeRollback") }]}
@@ -152,7 +157,7 @@ function ContinuousCard({ onChange }: { onChange: () => void }) {
 interface PlanItem { id: number; title: string | null; path: string | null; status: string; encode: { id: number; status: string; encoder_job_id: string | null } | null }
 
 const ITEM_TONE: Record<string, "neutral" | "accent" | "success" | "warning" | "danger"> = {
-  planned: "neutral", encode_submitted: "accent", encode_skipped: "neutral", blocked: "warning", failed: "danger", done: "success",
+  planned: "neutral", encode_submitted: "accent", encode_skipped: "neutral", encode_done: "success", encode_rejected: "danger", encode_failed: "danger", encode_cancelled: "neutral", closed: "neutral", blocked: "warning", failed: "danger", done: "success",
 };
 const ENC_TONE: Record<string, "neutral" | "accent" | "success" | "warning" | "danger"> = {
   committed: "success", rejected: "danger", failed: "danger", running: "accent", verifying: "accent", awaiting_commit: "warning",

@@ -17,6 +17,8 @@ export const en: Record<keyof typeof nl, string> = {
   "interleave.repairAll": "Repair all",
   "interleave.repairStarted": "Repair started",
   "interleave.offset": "Audio {s} s ahead of video",
+  "interleave.sev.severe": "Severe",
+  "interleave.sev.light": "Minor",
   "interleave.confirmTitle": "Repair {n} file(s)?",
   "interleave.confirmBody": "MediaGuard repackages each file losslessly, fully verifies the result and then replaces it with a regular replacement transaction. One file at a time; the emergency stop holds it.",
   "interleave.confirmRollback": "The original is kept in quarantine and can be restored from there.",

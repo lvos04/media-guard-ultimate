@@ -34,7 +34,8 @@ START_DELAY_S = 60
 MIN_GAP_S = 3600  # minstens zoveel tussen twee rondes die iets deden
 MAX_GAP_S = 12 * 3600  # langste wachttijd na lege rondes
 ACTIVE = ("running", "paused")
-USEFUL = ("search_sent", "encode_submitted", "encode_done")  # voortgang: blijft bij het opruimen staan
+# voortgang: blijft bij het opruimen staan
+USEFUL = ("search_sent", "encode_submitted", "encode_done")
 KEEP_PLANS = 3  # zoveel afgeronde continue plannen blijven volledig bewaard
 
 

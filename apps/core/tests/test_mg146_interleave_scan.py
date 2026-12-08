@@ -19,7 +19,8 @@ async def test_scanvolgorde_eigen_encodes_eerst_dan_kleine_bibliotheekbestanden(
             "media_info_json,synced_at) VALUES ('sonarr-series','episode',?,5,?,?,"
             "'{\"videoCodec\": \"AV1\"}','t')", (pid, str(pad), size))
     il.bijwerken_kandidaten(ctx)
-    pad_van = {r["id"]: r["pad"] for r in ctx.db.fetch_dicts("SELECT id,pad FROM interleave_checks")}
+    pad_van = {r["id"]: r["pad"]
+               for r in ctx.db.fetch_dicts("SELECT id,pad FROM interleave_checks")}
     volgorde = [pad_van[r["id"]].rsplit("/", 1)[1] for r in il.scanvolgorde(ctx)]
     assert volgorde[0] == "Show - S01E01.mkv"  # eigen encode (hervatpunten) voorop
     assert volgorde.index("Klein.mkv") < volgorde.index("Groot.mkv")

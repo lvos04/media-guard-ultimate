@@ -396,7 +396,7 @@ def _job_view(ctx: AppContext, job_type: str) -> dict[str, Any] | None:
     return job
 
 
-#: Vanaf zoveel seconden voorsprong is het bestand echt kapot voor een transcoder (1.4.2: 100-1400 s).
+#: Vanaf zoveel seconden voorsprong is het bestand echt kapot voor een transcoder (1.4.2: 100+ s).
 ERNSTIG_S = 30.0
 
 

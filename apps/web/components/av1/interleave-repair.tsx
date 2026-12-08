@@ -20,6 +20,7 @@ export interface InterleaveItem {
   toelichting: string | null;
   herstel_status: "wachtend" | "bezig" | "hersteld" | "mislukt" | null;
   herstel_fout: string | null;
+  ernst?: "ernstig" | "licht" | null;
 }
 
 interface JobView { id: number; status: string; progress: number | null; error: string | null; active: boolean }
@@ -98,7 +99,7 @@ export function InterleaveRepair() {
         actions={operator ? (
           <span style={{ display: "inline-flex", gap: 6, flexWrap: "wrap" }}>
             <Button size="sm" icon={RefreshCw} pending={pending === "scan" || scanning} disabled={scanning} onClick={() => void scan()}>{t("interleave.scan")}</Button>
-            {deviating > 0 ? <Button size="sm" variant="primary" icon={Wrench} disabled={repairing || scanning} pending={pending === "all"} onClick={() => setConfirm(true)}>{t("interleave.repairAll")}</Button> : null}
+            {deviating > 0 ? <Button size="sm" variant="primary" icon={Wrench} disabled={repairing} pending={pending === "all"} onClick={() => setConfirm(true)}>{t("interleave.repairAll")}</Button> : null}
           </span>
         ) : undefined}>
         <div className="list">
@@ -122,8 +123,9 @@ export function InterleaveRepair() {
                   </div>
                 </div>
                 <span style={{ display: "inline-flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                  {i.ernst && i.status === "afwijkend" && !i.herstel_status ? <StatusChip tone={i.ernst === "ernstig" ? "danger" : "neutral"}>{t(i.ernst === "ernstig" ? "interleave.sev.severe" : "interleave.sev.light")}</StatusChip> : null}
                   <StatusChip tone={st.tone} pending={i.herstel_status === "bezig"}>{t(st.key)}</StatusChip>
-                  {canRepair ? <Button size="sm" disabled={scanning} pending={pending === `r-${i.id}`} onClick={() => void repairOne(i)}>{t("interleave.repair")}</Button> : null}
+                  {canRepair ? <Button size="sm" pending={pending === `r-${i.id}`} onClick={() => void repairOne(i)}>{t("interleave.repair")}</Button> : null}
                 </span>
               </div>
             );

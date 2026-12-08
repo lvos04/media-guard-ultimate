@@ -9,7 +9,7 @@ ondertitels) en je bibliotheek veilig naar AV1 omzet met behoud van HDR10, HDR10
 Dolby Vision. Alles bedien je vanuit de web-UI; je hoeft Sonarr/Radarr zelf niet meer te
 openen.
 
-> **MediaGuard 1.4.5.** Bestaande AV1-bestanden zijn opnieuw te controleren op afgewisseld geluid en beeld (Emby-starttijd) en verliesloos te herstellen via een gewone vervangingstransactie met quarantaine (AV1-pagina › "Controleer AV1-bestanden"). Sonarr/Radarr krijgen altijd het echte, hoofdlettergevoelige pad van de hoofdmap. Uit 1.4.3: PostgreSQL-rolrechten en SQL-portabiliteit zijn hersteld, de spoelcontrole is zichtbaar en elk klaargezet resultaat wordt vlak vóór de vervanging opnieuw gecontroleerd. Pauzeer in TrueNAS lopende encodes in de UI vóór stoppen of bijwerken: de alles-in-één stopt standaard binnen 10 s en geeft PostgreSQL na ongeveer 3,5 s een fast shutdown. Wie bij Compose/YAML `stop_grace_period` verlengt, zet `MG_STOP_TIMEOUT` op dezelfde waarde. Laat eerst 1.3.8 stabiel draaien; het terugvalpunt blijft 1.3.8. Keuze van image, opslag en terugweg: [Een bestaande MediaGuard bijwerken](deploy/truenas/BIJWERKEN.md).
+> **MediaGuard 1.4.6.** Plannen sluiten betrouwbaar af en geven GPU-werk altijd ruimte, een mislukte beeldtijdcontrole valt terug op een gewone encode, en de interleave-hercontrole is snel en laat herstel tijdens de scan toe. Bestaande AV1-bestanden zijn opnieuw te controleren op afgewisseld geluid en beeld (Emby-starttijd) en verliesloos te herstellen via een gewone vervangingstransactie met quarantaine (AV1-pagina › "Controleer AV1-bestanden"). Sonarr/Radarr krijgen altijd het echte, hoofdlettergevoelige pad van de hoofdmap. Uit 1.4.3: PostgreSQL-rolrechten en SQL-portabiliteit zijn hersteld, de spoelcontrole is zichtbaar en elk klaargezet resultaat wordt vlak vóór de vervanging opnieuw gecontroleerd. Pauzeer in TrueNAS lopende encodes in de UI vóór stoppen of bijwerken: de alles-in-één stopt standaard binnen 10 s en geeft PostgreSQL na ongeveer 3,5 s een fast shutdown. Wie bij Compose/YAML `stop_grace_period` verlengt, zet `MG_STOP_TIMEOUT` op dezelfde waarde. Laat eerst 1.3.8 stabiel draaien; het terugvalpunt blijft 1.3.8. Keuze van image, opslag en terugweg: [Een bestaande MediaGuard bijwerken](deploy/truenas/BIJWERKEN.md).
 
 > **Eerdere release 1.2.2** — gebouwd en getest in containers (zie [Testresultaten](#8-testen)) én in zes
 > testrondes op een echte TrueNAS SCALE-installatie met Intel Arc A310, Emby en Sonarr/Radarr
@@ -125,8 +125,7 @@ Details, ACL-plan en GPU: [`docs/INSTALL_TRUENAS.md`](docs/INSTALL_TRUENAS.md).
 ### 3.2 Installeren als standaard Custom App
 
 Gebruik het [Custom App-formulier](deploy/truenas/CUSTOM_APP.md#formulier) voor de
-alles-in-één-image `ghcr.io/lvos04/mediaguard-core:1.4.5-aio@sha256:83c5521f3b891e1c7f2d5b187804c73a211fe85649e10f5bbdbf731f67726ef1`
-(gelijk aan `digests.json` van release `v1.4.5`).
+alles-in-één-image `ghcr.io/lvos04/mediaguard-core:1.4.6-aio` (controleer na publicatie de digest in `digests.json`).
 Vergelijk de opgehaalde digest met de releasebijlage `digests.json`. Voor een draaiende MediaGuard
 volg je [Een bestaande installatie bijwerken](deploy/truenas/BIJWERKEN.md).
 Het formulier en de bestaande NAS-installatie zijn **NIET GEVALIDEERD (echte NAS)**.

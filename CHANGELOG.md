@@ -1,5 +1,38 @@
 # Changelog
 
+## 1.4.6
+
+- **Plannen houden geen plekken meer vast.** Een planitem op "naar AV1" volgt nu zijn encodejob:
+  bij geplaatst, afgekeurd, mislukt, overgeslagen, geannuleerd of verdwenen krijgt het zijn
+  eindstatus ("AV1 geplaatst", "AV1 afgekeurd", …) en komt de plek direct vrij. Dit gebeurt bij elke
+  batch en elke minuut op de achtergrond, dus ook voor al vastgelopen oude plannen (zoals plan #9)
+  direct na de update, zonder handwerk. Een encodejob die de encoder al had geplaatst bleef in
+  MediaGuard op "In wachtrij" staan en bezette een baanplek; een job die nooit bij de encoder aankwam
+  (langer dan 30 minuten "ingediend") wordt mislukt gemeld.
+- **Baanverdeling:** de in-vluchtplekken zijn per baan (CPU en GPU apart, `Instellingen › Systeem &
+  prestaties`); CPU-only 4K/DV-werk vult nooit de GPU-plekken. Zit een baan vol, dan kijkt het plan
+  tot 8 keer verder dan de eerste batch, zodat GPU-werk achter CPU-werk aan de beurt komt.
+- **Plan afsluiten** (`POST /api/v1/optimization/plans/{id}/close`, knop "Plan afsluiten" met
+  bevestiging, NL en EN): nog niet verstuurde items worden "afgesloten"; verstuurde zoekopdrachten,
+  lopende en afgeronde encodes en alle media blijven ongemoeid.
+- **Hervatten gepauzeerd: "De laatste beeldtijden konden niet worden gecontroleerd".** De controle
+  las de bron met een strenge stderr-eis: elke decodeermelding van de bron (anime- en BD-rips
+  geven er onschuldige, zoals ontbrekende POC's of ongeldige NAL-groottes) telde als fout, ook bij
+  exitcode 0 en bruikbare tijden. Bronmetingen eisen nu alleen exitcode 0 met
+  oplopende tijden; eigen uitvoer blijft streng. Gaat de beeldtijdcontrole toch mis, dan valt de
+  encoder eenmalig terug op één gewone encode zonder hervatpunten (met logregel); VMAF-,
+  keyframe- en interleavecontrole gelden daarna ongewijzigd en de GPU-baan blijft niet gepauzeerd.
+  Niet op echte Arc-hardware getoetst; de oorzaak is afgeleid uit de code en met echte ffmpeg
+  nagebootst, zie het bouwrapport.
+- **Interleave-hercontrole veel sneller:** de bibliotheekscan leest alleen het begin van het
+  bestand (32 MiB; bij een afwijking door tot het beeld is ingelopen, hooguit 256 MiB) in plaats van
+  alle pakketkoppen van een 4K-bestand. Volgorde: eerst eigen encodes (nieuwste eerst), dan de
+  overige AV1-bestanden van klein naar groot.
+- **Herstel tijdens de scan:** de knoppen "Herstel" en "Herstel alles" blijven aan terwijl de scan
+  loopt. De scan overschrijft een vers herstelde of gewijzigde rij nooit met verouderde gegevens.
+  Afwijkend staat gesorteerd op ernst (grootste voorsprong eerst, ook in de bulkvolgorde), met label
+  "Ernstig" (≥ 30 s) of "Licht" (5–30 s).
+
 ## 1.4.5
 
 - **Bevat alle wijzigingen van 1.4.4**, dat nooit is gepubliceerd: de release-run van 1.4.4 faalde bij
