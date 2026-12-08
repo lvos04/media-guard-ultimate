@@ -808,7 +808,9 @@ async def sync_job(ctx: AppContext, job_id: int) -> dict[str, Any]:
     if est in ("queued", "running", "verifying"):
         _update(ctx, job_id, status=est, **fields)
         return get_job(ctx, job_id) or {}
-    if est in ("failed", "skipped", "cancelled", "rejected"):
+    if est in ("failed", "skipped", "cancelled", "rejected", "committed"):
+        # MG-146: ook 'committed' (de engine heeft het resultaat al geplaatst) is een
+        # eindtoestand; anders bleef de job op 'queued' een baanplek bezetten.
         _update(ctx, job_id, status=est, **fields)
         return get_job(ctx, job_id) or {}
     if est != "awaiting_commit":

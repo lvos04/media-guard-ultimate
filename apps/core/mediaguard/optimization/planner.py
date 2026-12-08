@@ -279,6 +279,9 @@ ITEM_STATUS_NL = {"planned": "gepland", "not_applicable": "niets te doen",
                   "auto_identity": "MediaGuard controleert zelf", "kept_info": "blijft staan",
                   "search_sent": "zoekopdracht verstuurd", "encode_submitted": "naar AV1",
                   "encode_skipped": "AV1 overgeslagen", "blocked": "geblokkeerd",
+                  "encode_done": "AV1 geplaatst", "encode_rejected": "AV1 afgekeurd",
+                  "encode_failed": "AV1 mislukt", "encode_cancelled": "AV1 geannuleerd",
+                  "closed": "afgesloten",
                   "failed": "mislukt", "search_recent": "kort geleden al gezocht",
                   "awaiting_download_confirmation":
                   "wacht op jouw akkoord voor downloaden"}

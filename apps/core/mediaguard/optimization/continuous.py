@@ -34,7 +34,7 @@ START_DELAY_S = 60
 MIN_GAP_S = 3600  # minstens zoveel tussen twee rondes die iets deden
 MAX_GAP_S = 12 * 3600  # langste wachttijd na lege rondes
 ACTIVE = ("running", "paused")
-USEFUL = ("search_sent", "encode_submitted")  # voortgang: blijft bij het opruimen staan
+USEFUL = ("search_sent", "encode_submitted", "encode_done")  # voortgang: blijft bij het opruimen staan
 KEEP_PLANS = 3  # zoveel afgeronde continue plannen blijven volledig bewaard
 
 
@@ -172,6 +172,9 @@ async def _loop(ctx: AppContext) -> None:
     await asyncio.sleep(START_DELAY_S)
     while True:
         try:
+            from mediaguard.optimization.runner import sync_items
+
+            await asyncio.to_thread(sync_items, ctx)  # ook vastgelopen oude plannen
             result = await asyncio.to_thread(round_once, ctx)
             if "started" in result:
                 await asyncio.to_thread(ctx.state_set, f"{STATE}_last",

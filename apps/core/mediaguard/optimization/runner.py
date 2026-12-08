@@ -216,11 +216,59 @@ def _recent_searches(ctx: AppContext) -> set[tuple[Any, Any, Any]]:
         "status='search_sent' AND started_at>=?", (_since(SEARCH_COOLDOWN_HOURS),))}
 
 
+# MG-146: eindtoestand van de gekoppelde encode-job -> definitieve status van het planitem.
+# Een item op 'encode_submitted' ("naar AV1") telt als in uitvoering; zodra de job klaar is
+# (of weg), krijgt het zijn eindstatus en is de plek in het plan weer vrij.
+ITEM_END = {"committed": "encode_done",
+            "rejected": "encode_rejected", "conflict_review": "encode_rejected",
+            "failed": "encode_failed", "skipped": "encode_skipped",
+            "cancelled": "encode_cancelled"}
+ITEM_GONE = "encode_cancelled"  # job verdwenen uit encoding_jobs
+STALE_SUBMIT_MIN = 30  # 'submitted' zonder encoderjob na zo lang: nooit aangekomen
+
+
+def sync_items(ctx: AppContext, plan_id: int | None = None) -> int:
+    """Laat plan-items hun gekoppelde encode-job volgen (ook voor oude, vastgelopen
+    plannen: elke tick/start). Geeft het aantal bijgewerkte items."""
+    # een job die nooit bij de encoder aankwam houdt anders voor altijd een baanplek vast
+    stale = (datetime.now(UTC) - timedelta(minutes=STALE_SUBMIT_MIN)).isoformat(
+        timespec="seconds")
+    ctx.db.execute(
+        "UPDATE encoding_jobs SET status='failed', updated_at=?, error=COALESCE(error,"
+        "'Nooit bij de encoder aangekomen') WHERE status='submitted' AND "
+        "COALESCE(encoder_job_id,'')='' AND updated_at<?", (utcnow(), stale))
+    where, args = "status='encode_submitted'", ()
+    if plan_id is not None:
+        where, args = where + " AND plan_id=?", (plan_id,)
+    rows = ctx.db.fetch_dicts(
+        f"SELECT id, result_json FROM optimization_items WHERE {where}", args)  # noqa: S608
+    changed = 0
+    for row in rows:
+        result = loads(row.get("result_json"), {}) or {}
+        job_id = result.get("encoding_job_id") if isinstance(result, dict) else None
+        job = ctx.db.fetch_one("SELECT status, error FROM encoding_jobs WHERE id=?",
+                               (int(job_id),)) if job_id is not None else None
+        end = ITEM_END.get(str(job["status"])) if job is not None else ITEM_GONE
+        if end is None:
+            continue  # job loopt nog
+        if job is not None and job["error"]:
+            result["reason"] = str(job["error"])[:500]
+        elif job is None:
+            result["reason"] = "De encodejob bestaat niet meer"
+        ctx.db.execute(
+            "UPDATE optimization_items SET status=?, result_json=?, finished_at=? WHERE id=? "
+            "AND status='encode_submitted'", (end, dumps(result), utcnow(), row["id"]))
+        changed += 1
+    return changed
+
+
 async def run_batch(ctx: AppContext, plan_id: int) -> dict[str, Any]:
     plan = ctx.db.fetch_one("SELECT status, created_by FROM optimization_plans WHERE id=?",
                             (plan_id,))
     if plan is None or plan["status"] != "running":
         return {"stopped": True, "reason": f"plan status {plan['status'] if plan else '?'}"}
+    # eerst de eindtoestanden binnenhalen: plekken van afgeronde jobs komen zo direct vrij
+    sync_items(ctx)
     if ctx.emergency_stopped():
         return {"waiting": "noodstop actief", "processed": 0}
     # alleen plannen van de continue lus; uitzetten stopt een lopend continu plan niet
@@ -233,11 +281,17 @@ async def run_batch(ctx: AppContext, plan_id: int) -> dict[str, Any]:
     # dan bereikte het plan de AV1-items nooit en kreeg de GPU geen werk.
     # Bestanden die net 'baan vol' kregen (alleen op de volle CPU te doen) even overslaan,
     # zodat de rest van het plan de GPU kan voeden (verbeterpunt 6).
+    from mediaguard.encoding import lanes as _lanes
+
+    # Zit een baan vol (bv. CPU met 4K/DV), kijk dan verder dan de eerste ``batch`` items:
+    # anders vullen de eerste, CPU-only items elke ronde het venster en komt het GPU-werk
+    # erachter nooit aan de beurt (MG-146).
+    scan = batch * (8 if _lanes.LaneBudget.load(ctx, buffer=False).full_lanes() else 1)
     rows = ctx.db.fetch_dicts(
         "SELECT * FROM optimization_items WHERE plan_id=? AND status='planned' "
         "AND action='av1' AND COALESCE(path,'') NOT IN (SELECT path FROM "
         "encoding_autopilot_skips WHERE code='LANE_FULL' AND retry_after>?) "
-        "ORDER BY priority, id LIMIT ?", (plan_id, utcnow(), batch))
+        "ORDER BY priority, id LIMIT ?", (plan_id, utcnow(), scan))
     rows += ctx.db.fetch_dicts(
         "SELECT * FROM optimization_items WHERE plan_id=? AND status='planned' "
         "AND action<>'av1' ORDER BY priority, id LIMIT ?", (plan_id, batch))
