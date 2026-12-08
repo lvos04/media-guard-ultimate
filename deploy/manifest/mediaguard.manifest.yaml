@@ -12,7 +12,7 @@ install:
 image:
   repository: ghcr.io/lvos04/mediaguard-core
   tag: 1.4.5-aio
-  digest: null
+  digest: sha256:83c5521f3b891e1c7f2d5b187804c73a211fe85649e10f5bbdbf731f67726ef1
 custom_app:
   storage:
     - name: appdata
@@ -183,8 +183,3 @@ accounts:
     aanmaak: eerste_gebruik
     controle: beheerder_ingesteld
     beschrijving_nl: De beheerder maakt het account aan in MediaGuard tijdens de eerste start.
-accepted_findings:
-  - code: digest_pending_release
-    reden_nl: >-
-      BLOK-06. Vul na publicatie de registerdigest voor de AIO-tag in vanuit de geverifieerde
-      releasebijlage digests.json en verwijder dan deze uitzondering. Installatie en update wachten op dit bewijs.
