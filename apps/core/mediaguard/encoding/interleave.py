@@ -16,8 +16,10 @@ segment met het geluid van de hele aflevering. Deze module:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import time
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -25,11 +27,13 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from mediaguard import jobs
+from mediaguard.arr.client import ArrError, ArrNotFound, real_path
 from mediaguard.audit import audit
 from mediaguard.auth import Principal, require_operator, require_viewer
 from mediaguard.context import AppContext, get_app_context
 from mediaguard.db import dumps, loads, utcnow
 from mediaguard.encoding.client import EncoderError, EncoderUnavailable, get_encoder_client
+from mediaguard.instances.registry import arr_client, get_instance
 from mediaguard.recovery.fsops import FileStat
 
 if TYPE_CHECKING:
@@ -110,6 +114,129 @@ def _stat(pad: str) -> FileStat | None:
         return None
 
 
+# ── actueel pad bij Sonarr/Radarr (MG-146 punt 4) ──────────────────────────────
+REDEN_WEG = "Bestand niet gevonden (ook niet bij Sonarr/Radarr)"
+REDEN_ONBEREIKBAAR = "Bestand niet gevonden; instantie niet bereikbaar"
+REDEN_ONBEKEND = "Bestand niet gevonden"
+
+
+class ArrPaden:
+    """Per scan: hoofdmappen eenmalig per instantie, en een onbereikbare instantie wordt
+    daarna met rust gelaten (geen herhaalde time-outs, geen dubbele API-aanroepen)."""
+
+    def __init__(self, ctx: AppContext) -> None:
+        self.ctx = ctx
+        self.roots: dict[str, list[dict[str, Any]]] = {}
+        self.onbereikbaar: set[str] = set()
+
+    async def _roots(self, client: Any, instance_id: str) -> list[dict[str, Any]]:
+        if instance_id not in self.roots:
+            try:
+                self.roots[instance_id] = list(await client.root_folders())
+            except ArrError:  # zonder hoofdmappen: het pad zoals Sonarr/Radarr het geeft
+                self.roots[instance_id] = []
+        return self.roots[instance_id]
+
+    def _ids(self, rij: dict[str, Any]) -> tuple[int | None, int | None]:
+        """(bestand-id, aflevering- of film-id) uit de rij en de bibliotheekcache."""
+        db, iid = self.ctx.db, rij["instance_id"]
+        film = str(rij["media_kind"] or "").startswith("movie")
+        fid = int(rij["provider_id"]) if str(rij["provider_id"] or "").isdigit() and \
+            str(rij["media_kind"] or "").endswith("_file") else None
+        kind = "movie" if film else "episode"
+        lib = db.fetch_one("SELECT provider_id, owner_provider_id FROM lib_files WHERE "
+                           "instance_id=? AND kind=? AND (provider_id=? OR path=?) "
+                           "ORDER BY (provider_id=?) DESC", (iid, kind, fid or -1, rij["pad"],
+                                                              fid or -1))
+        if fid is None and lib:
+            fid = int(lib["provider_id"])
+        if film:
+            refresh = loads(rij["refresh_json"], {}) or {}
+            owner = (lib["owner_provider_id"] if lib else None) or refresh.get("movie_id")
+            return fid, int(owner) if owner else None
+        ep = db.fetch_one("SELECT provider_id FROM lib_episodes WHERE instance_id=? AND "
+                          "episode_file_id=?", (iid, fid)) if fid else None
+        return fid, int(ep["provider_id"]) if ep else None
+
+    async def _bestanden(self, client: Any, app: str, fid: int | None, oid: int | None
+                         ) -> AsyncIterator[dict[str, Any]]:
+        """Kandidaat-bestandsrecords, één voor één (de aanroeper stopt bij het eerste dat op
+        schijf staat): eerst via het bekende bestand-id (hernoemd = zelfde id), daarna via
+        aflevering/film (opnieuw gedownload = nieuw bestand-id, zelfde aflevering)."""
+        sonarr = app == "sonarr"
+        if fid:
+            with contextlib.suppress(ArrNotFound):
+                yield await (client.episode_file_get(fid) if sonarr else client.movie_file_get(fid))
+        if not oid:
+            return
+        try:
+            if sonarr:
+                nieuw = int((await client.episode_get(oid)).get("episodeFileId") or 0)
+                if nieuw and nieuw != fid:
+                    yield await client.episode_file_get(nieuw)
+            else:
+                for f in await client.movie_files(oid):
+                    if f.get("id") != fid:
+                        yield f
+        except ArrNotFound:
+            pass
+
+    async def zoek(self, rij: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
+        """(actueel bestandsrecord met bestaand pad | None, reden bij ontbreken). Gooit nooit."""
+        iid = str(rij["instance_id"] or "")
+        inst = get_instance(self.ctx, iid) if iid else None
+        if inst is None or inst.app not in ("sonarr", "radarr"):
+            return None, REDEN_ONBEKEND
+        if iid in self.onbereikbaar:
+            return None, REDEN_ONBEREIKBAAR
+        fid, oid = self._ids(rij)
+        if not fid and not oid:
+            return None, REDEN_ONBEKEND
+        try:
+            async with arr_client(self.ctx, iid) as client:
+                roots = await self._roots(client, iid)
+                async for f in self._bestanden(client, inst.app, fid, oid):
+                    if not f.get("path"):
+                        continue
+                    pad = real_path(roots, str(f["path"]))
+                    if await asyncio.to_thread(_stat, pad) is not None:
+                        return {**f, "path": pad}, ""
+        except ArrError as exc:
+            LOGGER.warning("actueel pad niet op te vragen (%s): %s", iid, exc.message)
+            self.onbereikbaar.add(iid)
+            return None, REDEN_ONBEREIKBAAR
+        except Exception:  # noqa: BLE001 - de scan mag hier nooit op stranden
+            LOGGER.warning("actueel pad niet op te vragen (%s)", iid, exc_info=True)
+            return None, REDEN_ONBEKEND
+        return None, REDEN_WEG
+
+
+def _verplaats(ctx: AppContext, rij: dict[str, Any], f: dict[str, Any]) -> dict[str, Any] | None:
+    """Zet pad (en bestand-id) van de rij en de bibliotheekcache op het actuele bestand.
+    None als dat pad al een eigen rij heeft: de verouderde rij verdwijnt dan."""
+    nieuw = str(f["path"])
+    if nieuw == rij["pad"]:
+        return rij
+    if ctx.db.fetch_one("SELECT 1 AS x FROM interleave_checks WHERE pad=?", (nieuw,)):
+        ctx.db.execute("DELETE FROM interleave_checks WHERE id=?", (rij["id"],))
+        return None
+    kind = "movie" if str(rij["media_kind"] or "").startswith("movie") else "episode"
+    ctx.db.execute("UPDATE lib_files SET path=?, relative_path=NULL, size=COALESCE(?,size) "
+                   "WHERE instance_id=? AND kind=? AND (path=? OR provider_id=?)",
+                   (nieuw, f.get("size"), rij["instance_id"], kind, rij["pad"],
+                    f.get("id") or -1))
+    fid = str(f["id"]) if f.get("id") else rij["provider_id"]
+    ctx.db.execute("UPDATE interleave_checks SET pad=?, provider_id=?, status='nieuw', "
+                   "bestandsgrootte=NULL, mtime_ns=NULL, bijgewerkt_op=? WHERE id=?",
+                   (nieuw, fid, utcnow(), rij["id"]))
+    return _rij(ctx, int(rij["id"]))
+
+
+def _geen_av1(f: dict[str, Any]) -> bool:
+    codec = str((f.get("mediaInfo") or {}).get("videoCodec") or "").lower()
+    return bool(codec) and codec not in ("av1", "av01")
+
+
 def _rij(ctx: AppContext, rid: int) -> dict[str, Any] | None:
     rows = ctx.db.fetch_dicts("SELECT * FROM interleave_checks WHERE id=?", (rid,))
     return rows[0] if rows else None
@@ -144,6 +271,7 @@ async def _scan_job(jc: JobContext) -> dict[str, Any]:
     _ruim_wees(ctx)
     rijen = scanvolgorde(ctx)
     client = get_encoder_client(ctx)
+    arr = ArrPaden(ctx)
     gelezen = overgeslagen = 0
     for i, r in enumerate(rijen):
         jc.progress(i / max(1, len(rijen)))
@@ -158,9 +286,25 @@ async def _scan_job(jc: JobContext) -> dict[str, Any]:
                 (st.size, st.mtime_ns) == (rij["bestandsgrootte"], rij["mtime_ns"]):
             overgeslagen += 1
             continue
+        reden = REDEN_ONBEKEND
+        if st is None:
+            # MG-146: hernoemd of opnieuw gedownload? Vraag het actuele pad bij Sonarr/Radarr
+            actueel, reden = await arr.zoek(rij)
+            if actueel is not None:
+                rij = await asyncio.to_thread(_verplaats, ctx, rij, actueel)
+                if rij is None:  # dat pad heeft al een eigen rij; die volgt de scan
+                    continue
+                st = await asyncio.to_thread(_stat, rij["pad"])
+                if _geen_av1(actueel):
+                    _zet(ctx, rij["id"], status="ok", max_offset_s=None,
+                         toelichting="Vervangen door een bestand dat geen AV1 is",
+                         bestandsgrootte=st.size if st else None,
+                         mtime_ns=st.mtime_ns if st else None, gescand_op=utcnow(),
+                         herstel_status=None, herstel_fout=None)
+                    continue
         if st is None:
             uitslag: dict[str, Any] = {"status": "ontbrekend", "max_offset_s": None,
-                                       "toelichting": "Bestand niet gevonden"}
+                                       "toelichting": reden}
         else:
             try:
                 uitslag = await client.interleave_check(rij["pad"])

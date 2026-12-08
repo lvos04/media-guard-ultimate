@@ -17931,6 +17931,16 @@
               "title": "Mode",
               "type": "string"
             }
+          },
+          {
+            "in": "query",
+            "name": "full",
+            "required": false,
+            "schema": {
+              "default": true,
+              "title": "Full",
+              "type": "boolean"
+            }
           }
         ],
         "responses": {

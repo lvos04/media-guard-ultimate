@@ -483,6 +483,10 @@ class ArrClient:
         self._require("sonarr")
         return await self.get("episodefile", seriesId=int(series_id)) or []
 
+    async def episode_file_get(self, file_id: int) -> dict[str, Any]:
+        self._require("sonarr")
+        return await self.get(f"episodefile/{int(file_id)}") or {}
+
     # -- films (Radarr) -------------------------------------------------------------
     async def movie_list(self) -> list[dict[str, Any]]:
         self._require("radarr")
@@ -512,6 +516,10 @@ class ArrClient:
         self._require("radarr")
         await self.delete(f"movie/{int(movie_id)}", deleteFiles=bool(delete_files),
                           addImportExclusion=add_import_exclusion)
+
+    async def movie_file_get(self, file_id: int) -> dict[str, Any]:
+        self._require("radarr")
+        return await self.get(f"moviefile/{int(file_id)}") or {}
 
     async def movie_files(self, movie_id: int) -> list[dict[str, Any]]:
         self._require("radarr")

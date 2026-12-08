@@ -126,6 +126,7 @@ def sync_status(_: Principal = Depends(require_viewer),
 
 @router.post("/library/sync")
 async def sync_now(instance_id: str | None = None, mode: Literal["queue", "inline"] = "queue",
+                   full: bool = True,
                    _: Principal = Depends(require_operator),
                    ctx: AppContext = Depends(get_app_context)) -> dict[str, Any]:
     targets = [i.id for i in list_instances(ctx) if instance_id in (None, i.id)]
@@ -135,11 +136,11 @@ async def sync_now(instance_id: str | None = None, mode: Literal["queue", "inlin
         results = {}
         for iid in targets:
             try:
-                results[iid] = await arr_call(sync_instance(ctx, iid, full=True))
+                results[iid] = await arr_call(sync_instance(ctx, iid, full=full))
             except HTTPException as exc:
                 results[iid] = {"error": exc.detail}
         return {"results": results}
-    ids = {iid: jobs.enqueue(ctx.db, "library.sync", {"full": True}, instance_id=iid,
+    ids = {iid: jobs.enqueue(ctx.db, "library.sync", {"full": full}, instance_id=iid,
                              max_attempts=2, created_by="ui") for iid in targets}
     runner = ctx.services.get("jobs")
     if runner is not None:

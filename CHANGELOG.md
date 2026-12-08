@@ -32,6 +32,25 @@
   loopt. De scan overschrijft een vers herstelde of gewijzigde rij nooit met verouderde gegevens.
   Afwijkend staat gesorteerd op ernst (grootste voorsprong eerst, ook in de bulkvolgorde), met label
   "Ernstig" (≥ 30 s) of "Licht" (5–30 s).
+- **Actuele paden bij de interleave-scan.** Ontbreekt een bestand op schijf (bijvoorbeeld
+  hernoemd, of verwijderd en opnieuw gedownload terwijl de synchronisatie faalde), dan vraagt de scan
+  eerst Sonarr/Radarr om het actuele pad: via het bekende bestand-id (hernoemd) en anders via de
+  aflevering of film (opnieuw gedownload = nieuw bestand-id). Het pad volgt de hoofdlettergevoelige
+  hoofdmappen van de instantie; bibliotheekcache en scanrij worden bijgewerkt en het actuele bestand
+  wordt direct gecontroleerd (is het geen AV1 meer, dan telt het als in orde). Bestaat het bestand
+  echt niet meer, dan blijft het "ontbrekend" met de reden "ook niet bij Sonarr/Radarr", of "instantie
+  niet bereikbaar"; de scan gaat altijd door. Hoofdmappen worden per scan eenmalig per instantie
+  opgehaald en een onbereikbare instantie wordt in die scan met rust gelaten.
+- **Na een mislukte bibliotheeksynchronisatie volgt automatisch één volledige.** Sinds 1.4.3
+  werkte de synchronisatie incrementeel en bleven gemiste hernoemingen of vervangingen staan.
+  Is er sinds de laatste volledige synchronisatie zonder fout van een instantie een run of job
+  mislukt, dan draait de volgende synchronisatie eenmalig volledig en daarna weer incrementeel. Dit
+  geldt ook direct na de update op een NAS met eerdere mislukte synchronisaties (bijvoorbeeld onder
+  1.4.2): de mislukte runs en jobs staan al in de database.
+- **Knop "Volledige synchronisatie" per instantie** (Instellingen › Instanties; EN "Full sync"):
+  plant een volledige synchronisatie voor die ene instantie in. `POST /api/v1/library/sync` kreeg
+  de optionele queryparameter `full` (standaard `true`, dus ongewijzigd voor bestaande aanroepers)
+  naast `instance_id`; alleen voor operators.
 
 ## 1.4.5
 
