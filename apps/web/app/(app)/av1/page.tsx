@@ -1,6 +1,7 @@
 "use client";
 
 import { AwaitingActivation } from "@/components/av1/awaiting-activation";
+import { InterleaveRepair } from "@/components/av1/interleave-repair";
 import { Av1PlanLink } from "@/components/optimization/av1-plan-link";
 import { CircleAlert, Gauge, ListOrdered, PiggyBank } from "lucide-react";
 import { Suspense, useEffect, useMemo, useState } from "react";
@@ -48,6 +49,7 @@ export default function Av1OverviewPage() {
   return (
     <div className="stack">
       <AwaitingActivation />
+      <InterleaveRepair />
       <Av1PlanLink />
       <section className="kpi-grid" aria-label={t("av1.tab.overview")}>
         <KpiCard icon={ListOrdered} label={t("av1.kpi.queue")} value={num(q?.wachtend)} unavailable={!q} unknown={liveDown} source={t("kpi.source.engineLive")}

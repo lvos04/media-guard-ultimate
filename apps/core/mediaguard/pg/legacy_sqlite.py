@@ -45,7 +45,7 @@ def migreer_kern(conn: sqlite3.Connection, core_dir: Path, *,
     applied = schema.versions_in(conn, "schema_migrations", "version")
     if applied - {f.stem for f in files}:
         raise schema.SchemaTooNew()
-    # basis_only (omzetting SQLite → PG): 158 t/m 160 horen bij 201_hub_pool_en_job_revisie, de
+    # basis_only (omzetting SQLite → PG): 158 t/m 160 horen bij 202_hub_pool_en_job_revisie, de
     # werkkopie blijft op het schema van 200_basis. De export (PG → SQLite) wil het volle schema.
     pending = [f for f in files if f.stem not in applied and not (basis_only and f.stem >= "158_")]
     previous = max(applied, default="")

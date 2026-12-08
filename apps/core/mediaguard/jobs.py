@@ -98,7 +98,7 @@ def allowed_for_role(job_type: str, role: str) -> bool:
 
 
 # Hiervan draait er maar één tegelijk (geheugen/schrijfslot bij grote bibliotheken).
-EXCLUSIVE_TYPES = {"library.sync"}
+EXCLUSIVE_TYPES = {"library.sync", "interleave.scan", "encode.interleave_repair"}
 
 
 def job_handler(job_type: str) -> Callable[[Handler], Handler]:

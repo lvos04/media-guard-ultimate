@@ -245,6 +245,34 @@ def cancel(plan_id: int, principal: Principal = Depends(require_operator),
     return {"plan_id": plan_id, "status": "cancelled"}
 
 
+@router.post("/plans/{plan_id}/close")
+def close(plan_id: int, principal: Principal = Depends(require_operator),
+          ctx: AppContext = Depends(get_app_context)) -> dict[str, Any]:
+    """MG-146: een lopend of gepauzeerd plan afsluiten. Alleen nog niet verstuurde
+    ('planned') items worden afgesloten; verstuurde zoekopdrachten, lopende en afgeronde
+    encodes en de historie blijven staan. De gekoppelde jobs lopen gewoon door."""
+    with ctx.db.transaction() as conn:
+        plan = conn.execute("SELECT status,run_job_id FROM optimization_plans WHERE id=?",
+                            (plan_id,)).fetchone()
+        if plan is None:
+            raise HTTPException(404, "Plan niet gevonden")
+        if plan["status"] not in ("running", "paused"):
+            raise HTTPException(409, f"Alleen een lopend of gepauzeerd plan kan worden "
+                                     f"afgesloten (status {plan['status']})")
+        if plan["run_job_id"]:
+            jobs.cancel(ctx.db, int(plan["run_job_id"]))
+        closed = ctx.db.execute(
+            "UPDATE optimization_items SET status='closed', finished_at=? WHERE plan_id=? "
+            "AND status='planned'", (utcnow(), plan_id))
+        ctx.db.execute("UPDATE optimization_plans SET status='cancelled', updated_at=? "
+                       "WHERE id=?", (utcnow(), plan_id))
+        audit(ctx.db, actor=principal.actor, action="optimization.close",
+              target_type="optimization_plan", target_id=plan_id,
+              new_value={"closed_items": closed})
+    runner.sync_items(ctx, plan_id)  # al klare jobs krijgen hun eindstatus
+    return {"plan_id": plan_id, "status": "cancelled", "closed_items": closed}
+
+
 @router.get("/plans/{plan_id}/export")
 def export(plan_id: int, format: Literal["csv", "json"] = "csv",  # noqa: A002
            _: Principal = Depends(require_viewer),

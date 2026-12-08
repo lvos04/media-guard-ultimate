@@ -998,14 +998,43 @@ def maak_bestandsproef(werk: Path, db: Path) -> None:
                          "VALUES (?,?,'quarantaine','done')", (transactie, NU))
 
 
+def _hersteltests_update_dump(voor: dict[str, Any], na: dict[str, Any]) -> int:
+    """Nieuwe kernjobs die de upgrade zelf hoort te maken: de hersteltest van de dump die de
+    bewaker vóór openstaande PG-migraties maakt (S7b, ``maintenance.api.startup``)."""
+    t_voor = voor["databases"].get("core/mediaguard.db", {}).get("tabellen", {}).get("jobs", {})
+    t_na = na["databases"].get("core/mediaguard.db", {}).get("tabellen", {}).get("jobs", {})
+    kol = t_na.get("kolommen", [])
+    if "job_type" not in kol or "target_id" not in kol:
+        return 0
+    bestaand = t_voor.get("per_sleutel", {})
+    return sum(1 for k, rij in t_na.get("per_sleutel", {}).items()
+               if k not in bestaand and rij[kol.index("job_type")] == "backup.hersteltest"
+               and re.fullmatch(r"mediaguard-update-[0-9TZ-]+\.dump",
+                                str(rij[kol.index("target_id")])))
+
+
+def s7b_regel(voor: dict[str, Any], na: dict[str, Any]) -> list[str]:
+    """Rapportregel (alleen bij N > 0) die de eigen S7b-jobs exact vermeldt; de
+    rapportcontrole (tests/upgradehistorie/controleer_rapport.py) eist precies dit aantal."""
+    n = _hersteltests_update_dump(voor, na)
+    if not n:
+        return []
+    tekst = (f"Eigen S7b-hersteltest van de update-dump: {n} nieuwe job(s) "
+             "(backup.hersteltest op mediaguard-update-*.dump), geteld bij core/mediaguard.db jobs.")
+    return [tekst]
+
+
 def tel_voortgang(voor: dict[str, Any], na: dict[str, Any]) -> list[str]:
     fouten = []
+    eigen = _hersteltests_update_dump(voor, na)
     for db, namen in (("core/mediaguard.db", ("jobs", "encoding_jobs", "replacement_transactions",
                                               "replacement_journal", "quarantine_items")),
                       ("encode/app.db", ("job",))):
         for tabel in namen:
             oud = voor["databases"].get(db, {}).get("tabellen", {}).get(tabel, {}).get("rijen")
             nieuw = na["databases"].get(db, {}).get("tabellen", {}).get(tabel, {}).get("rijen")
+            if (db, tabel) == ("core/mediaguard.db", "jobs") and nieuw is not None:
+                nieuw -= eigen
             if not oud or oud != nieuw:
                 fouten.append(f"{db} {tabel}: verwacht identieke aantallen, vóór {oud}, na {nieuw}")
     return fouten
@@ -2134,7 +2163,7 @@ print(json.dumps(controleer_bestanden(Path("/mnt"), sys.argv[1])))
         f_upg += open_upg
         fouten += [f"upgrade: {f}" for f in f_upg]
         tekst = rapport(f"Upgradebewijs {fixture['version']} → {self.a.versie}", f_upg, toegepast,
-                        overzicht, [regel_upg, *regels_vorige, *regels_pg])
+                        overzicht, [regel_upg, *s7b_regel(voor, na), *regels_vorige, *regels_pg])
         # 4. terugzetten = vorige image + snapshot van vóór de update (contract §2.3 regel 7a)
         self.stap("terugzetten: vorige release op de snapshot van vóór de update")
         self.shell("set -e; for d in config work data; do "
@@ -2169,7 +2198,7 @@ print(json.dumps(controleer_bestanden(Path("/mnt"), sys.argv[1])))
         f_terug += open_terug
         fouten += [f"terugzetten: {f}" for f in f_terug]
         tekst += "\n" + rapport("Terugzetten (vorige image + snapshot)", f_terug, t_terug, o_terug,
-                                [regel_terug, *regels_terug])
+                                [regel_terug, *s7b_regel(voor, terug), *regels_terug])
         backups = self.shell("ls -1 /mnt/config/core/backups/voor-update 2>/dev/null | head -5 "
                              "|| true")
         sets = backups or "geen (niets te migreren)"

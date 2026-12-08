@@ -96,16 +96,38 @@ def _full_due(ctx: AppContext, instance_id: str) -> bool:
     return (datetime.now(UTC) - when).total_seconds() >= FULL_SYNC_HOURS * 3600
 
 
+def _full_gemist(ctx: AppContext, instance_id: str) -> bool:
+    """MG-146: een mislukte sync (run of job) sinds de laatste foutloze volledige sync kan
+    hernoemingen of vervangingen hebben gemist; dan volgt één volledige sync. Geldt ook met
+    terugwerkende kracht: de mislukte runs/jobs staan al in de database."""
+    last = (ctx.state_get(f"library_full_sync:{instance_id}", {}) or {}).get("at") or ""
+    fouten = ctx.db.fetch_one(
+        "SELECT MAX(t) AS t FROM (SELECT started_at AS t FROM library_sync_runs WHERE "
+        "instance_id=? AND status='failed' UNION ALL SELECT COALESCE(started_at,created_at) "
+        "FROM jobs WHERE job_type='library.sync' AND instance_id=? AND status='failed') x",
+        (instance_id, instance_id))
+    nieuwste = str(fouten["t"] or "") if fouten else ""
+    return bool(nieuwste) and (not last or _utc(nieuwste) > _utc(last))
+
+
+def _utc(text: str) -> datetime:
+    when = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    return when if when.tzinfo else when.replace(tzinfo=UTC)
+
+
 async def sync_instance(ctx: AppContext, instance_id: str, *,
                         refresh_wanted: bool = True, full: bool | None = None
                         ) -> dict[str, Any]:
     """``full``: True = alle series opnieuw ophalen; False = alleen gewijzigde; None =
-    automatisch (eens per 24 uur volledig, anders alleen gewijzigde series)."""
+    automatisch (eens per 24 uur volledig, anders alleen gewijzigde series). Na een mislukte
+    sync volgt daarna altijd één volledige (ook bij ``full=False``)."""
     inst = get_instance(ctx, instance_id)
     if inst is None:
         raise KeyError(instance_id)
     if full is None:
         full = _full_due(ctx, instance_id)
+    if not full and _full_gemist(ctx, instance_id):
+        full = True
     run_id = ctx.db.execute_insert(
         "INSERT INTO library_sync_runs(instance_id,started_at,status) VALUES (?,?,?)",
         (instance_id, utcnow(), "running"))
@@ -113,10 +135,11 @@ async def sync_instance(ctx: AppContext, instance_id: str, *,
     try:
         if inst.app == "sonarr":
             counts = await _sync_sonarr(ctx, instance_id, marker, full=full)
-            if full and not counts.get("failed_items"):
+            if full:  # ook bij partial: een falende serie maakt niet elke sync volledig
                 ctx.state_set(f"library_full_sync:{instance_id}", {"at": utcnow()})
         else:
-            counts = await _sync_radarr(ctx, instance_id, marker)
+            counts = await _sync_radarr(ctx, instance_id, marker)  # altijd volledig
+            ctx.state_set(f"library_full_sync:{instance_id}", {"at": utcnow()})
         try:
             from mediaguard.instances.service import refresh_metadata
 

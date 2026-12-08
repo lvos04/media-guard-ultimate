@@ -47,7 +47,8 @@ BESTANDEN = {"core": ("core", "mediaguard.db"), "encode": ("encode", "app.db")}
 # PostgreSQL-eigen boekhouding die 1.3.8 niet kent (een onbekende versie maakt 1.3.8
 # alleen-lezen). Een latere 1.4.x-migratie levert hier haar terugvertaling (§4.2).
 PG_EIGEN: dict[str, tuple[str, set[object]]] = {
-    "core.schema_migrations": ("version", {"200_basis"}),
+    # 201: de enige terugvertaling is het weglaten van core.interleave_checks (EXTRA_TABELLEN)
+    "core.schema_migrations": ("version", {"200_basis", "201_interleave_hercontrole"}),
     "encode.schema_versie": ("versie", {100})}
 EXIT_PROBLEEM = 3
 

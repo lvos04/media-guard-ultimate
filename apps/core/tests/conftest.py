@@ -160,6 +160,11 @@ def domein_op_postgres(request: pytest.FixtureRequest,
             template = "template0" if aangepast else request.getfixturevalue("pg_sjabloon")
             namen[path] = f"t_{uuid.uuid4().hex[:12]}"
             _maak_core_db(server, namen[path], template)
+            if not aangepast:  # de sjabloon is sessiebreed; elke testapp is een verse installatie
+                with psycopg.connect(make_conninfo(**{**conninfo_to_dict(server),
+                                                      "dbname": namen[path]})) as conn:
+                    conn.execute("UPDATE core.schema_migrations SET applied_at = %s",
+                                 (dbmod.utcnow(),))
         assert server is not None
         dsn = make_conninfo(**{**conninfo_to_dict(server), "dbname": namen[path]})
         if aangepast:

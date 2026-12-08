@@ -12,7 +12,7 @@ import logging
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-from mediaguard.arr.client import ArrError, ArrNotFound, records_of
+from mediaguard.arr.client import ArrError, ArrNotFound, real_path, records_of
 from mediaguard.db import dumps, loads, utcnow
 from mediaguard.instances.registry import arr_client, instance_row
 from mediaguard.library.sync import iso_z, now_z
@@ -413,6 +413,9 @@ async def diagnose(ctx: AppContext, wanted_id: int, *, interactive: bool = False
         manual: list[dict[str, Any]] = []
         folder = item.get("path")
         if folder and not (is_episode and episode.get("has_file")):
+            # MG-144: serie onder /data/media/tv terwijl de echte map /data/Media/TV is →
+            # Sonarr gaf DirectoryNotFoundException; vraag de echte map
+            folder = real_path(roots or [], str(folder))
             found = await _safe(
                 errors, "manualimport",
                 client.manual_import_candidates(folder, series_id=item_pid if is_episode

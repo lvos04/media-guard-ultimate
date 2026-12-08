@@ -3,7 +3,7 @@
 # De kandidaat draait de kern en de volledige encoderbron (inclusief migraties) van
 # deze commit op de toolchain van de gepinde vorige release. De releasepoort
 # herhaalt de vergelijking met het te publiceren alles-in-één-image.
-ARG VORIGE=ghcr.io/lvos04/mediaguard-core:1.4.3-aio@sha256:f86e72392e7e4689aa306fe8c9df20c3647445de24397d31cd0874045db49c27
+ARG VORIGE=ghcr.io/lvos04/mediaguard-core:1.4.6-aio@sha256:85dec10930dc4886812649470f12b4f2441fe07962e048237ae2b0a8252ba283
 FROM scratch AS core
 FROM scratch AS encoder
 FROM scratch AS release
@@ -14,7 +14,7 @@ USER root
 # bereiken van apps/core/pyproject.toml (>=3.2,<4; puur Python, libpq5 komt uit het archief). Let op: de AIO
 # installeert ze uit pyproject.toml zonder pin, dus de release kan een andere versie binnen dat bereik krijgen.
 # Zonder PostgreSQL zou de kandidaat op SQLite blijven en niets bewijzen.
-ARG POSTGRESQL_VERSION=18.6-0ubuntu0.26.04.1
+ARG POSTGRESQL_VERSION=18.7-0ubuntu0.26.04.1
 RUN set -eu; \
     mkdir -p /etc/postgresql-common; \
     echo 'create_main_cluster = false' > /etc/postgresql-common/createcluster.conf; \

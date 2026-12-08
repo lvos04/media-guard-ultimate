@@ -340,8 +340,15 @@ def _pakketten_op_schijf(path: Path, timeout: float
             raise ValueError((tekst or f"exitcode {proc.returncode}")[:200])
 
 
+#: MG-146 snelle kopscan voor de bibliotheekscan: eerst minstens 32 MiB lezen en stoppen zodra
+#: beeld en geluid dan hooguit de grens uit elkaar lopen; zo niet, lees door tot het gat is
+#: ingelopen, hooguit 256 MiB (dan afgekeurd met het open gat als ondergrens).
+KOP_BYTES = 32 << 20
+KOP_MAX_BYTES = 256 << 20
+
+
 def controleer_interleaving(path: Path, duration: float | None = None,
-                            timeout: float = 600) -> Interleavecontrole:
+                            timeout: float = 600, kop: bool = False) -> Interleavecontrole:
     """Liggen beeld en geluid op schijf afgewisseld (MG-143)? Een speler of transcoder die
     het bestand van voor naar achter leest, moet bij elk tijdstip beeld én geluid vinden.
 
@@ -354,16 +361,33 @@ def controleer_interleaving(path: Path, duration: float | None = None,
 
     I-N2: in één doorgang met vast geheugen. Het maximum over de paren is exact gelijk aan,
     per beeldpakket, (hoogste geluidstijd tot dan) − beeldtijd, en per geluidspakket,
-    (hoogste beeldtijd tot dan) − geluidstijd."""
+    (hoogste beeldtijd tot dan) − geluidstijd.
+
+    ``kop`` (MG-146): alleen het begin van het bestand lezen, zie ``KOP_BYTES``. Een bestand
+    dat vooraan afgewisseld is, is dat achteraan ook (het mux-schema is overal gelijk). Een
+    kapotte mux (1.4.2) houdt het gat open; dat is ook zonder tweede beeldpakket zichtbaar.
+    Bij een afwijking die binnen de leesgrens niet is ingelopen is het getal een ondergrens,
+    en de toelichting zegt dat."""
     aantal = {True: 0, False: 0}
     hoogste = {True: -math.inf, False: -math.inf}  # hoogste beeld-/geluidstijd tot nu toe
     slechtste, reden, vorige_pos = 0.0, "", -1
+    afgekapt = False
+    stroom = None
     try:
-        for pos, beeld, t in _pakketten_op_schijf(path, max(timeout, duration or 0)):
+        stroom = _pakketten_op_schijf(path, max(timeout, duration or 0))
+        for pos, beeld, t in stroom:
             if pos is not None:
                 if pos < vorige_pos:
                     raise ValueError("pakketten niet in bestandsvolgorde")
                 vorige_pos = pos
+            # vroeg stoppen alleen als ook het lopende gat dicht is (B1: een beeldpakket
+            # vooraan gevolgd door alleen geluid laat `slechtste` op 0 staan)
+            if kop and vorige_pos >= KOP_BYTES and aantal[True] and aantal[False] and (
+                    abs(hoogste[True] - hoogste[False]) <= INTERLEAVE_GRENS_S):
+                break
+            if kop and vorige_pos >= KOP_MAX_BYTES:
+                afgekapt = True
+                break
             aantal[beeld] += 1
             if t is None:
                 continue
@@ -376,8 +400,29 @@ def controleer_interleaving(path: Path, duration: float | None = None,
             hoogste[beeld] = max(hoogste[beeld], t)
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         return Interleavecontrole(ONBESLIST, f"pakketvolgorde niet leesbaar ({exc})")
+    finally:
+        if stroom is not None and hasattr(stroom, "close"):
+            stroom.close()  # stopt ffprobe meteen bij een vroege stop
+    if kop:
+        reden = (reden + "; ondergrens: gemeten aan het begin van het bestand") if (
+            afgekapt and reden) else reden
+    if kop and afgekapt and aantal[False] and not aantal[True] and hoogste[False] > (
+            INTERLEAVE_GRENS_S):
+        # 256 MiB aan alleen geluid: het beeld begint minstens zo ver achter
+        return Interleavecontrole(
+            AFGEKEURD, f"geluid tot {hoogste[False]:.1f} s staat vóór het eerste beeld "
+            f"(grens {INTERLEAVE_GRENS_S:.0f} s); ondergrens: gemeten aan het begin van het "
+            "bestand", hoogste[False])
     if not aantal[True] or not aantal[False]:
         return Interleavecontrole(GOEDGEKEURD, INTERLEAVE_OVERGESLAGEN)
+    gat = abs(hoogste[True] - hoogste[False])
+    if kop and afgekapt and INTERLEAVE_GRENS_S < gat < math.inf:
+        # leesgrens bereikt en het ene spoor loopt nog steeds ver op het andere voor
+        voor = "geluid" if hoogste[False] > hoogste[True] else "beeld"
+        return Interleavecontrole(
+            AFGEKEURD, f"{voor} loopt {gat:.1f} s voor op het andere spoor na 256 MiB "
+            f"(grens {INTERLEAVE_GRENS_S:.0f} s); ondergrens: gemeten aan het begin van het "
+            "bestand", max(slechtste, gat))
     if math.inf in (-hoogste[True], -hoogste[False]):
         # K2: wel beeld én geluid, maar zonder tijden: niet stil goedkeuren
         return Interleavecontrole(ONBESLIST, "pakketten zonder tijd; volgorde niet te toetsen")

@@ -4,6 +4,7 @@ import { Inbox, Pause, Play, Route, Wrench } from "lucide-react";
 import Link from "next/link";
 import { useState } from "react";
 
+import { FullSyncButton } from "@/components/mg/full-sync-button";
 import { InstanceCard, InstanceLogo, InstanceStatusChip } from "@/components/mg/domain";
 import { Button, Card, Field, InlineState, LinkButton, Modal, StatusChip } from "@/components/mg/primitives";
 import { ResourceView, StateView } from "@/components/mg/states";
@@ -53,6 +54,7 @@ export default function InstancesPage() {
                 actions={<>
                   <Button size="sm" disabled={!can("operator")} pending={pending === `test-${inst.id}`} onClick={() => void test(inst.id)}>{t("action.test")}</Button>
                   <Button size="sm" icon={inst.suspended ? Play : Pause} disabled={!can("operator")} pending={pending === `toggle-${inst.id}`} onClick={() => void toggle(inst)}>{inst.suspended ? t("action.resume") : t("action.pause")}</Button>
+                  <FullSyncButton instanceId={inst.id} />
                   <Button size="sm" variant="ghost" icon={Wrench} onClick={() => { setForm({ name: inst.name, url: inst.url, public_url: inst.public_url ?? "", api_key: "" }); setManaging(inst); }}>{t("action.manage")}</Button>
                 </>} />
             ))}

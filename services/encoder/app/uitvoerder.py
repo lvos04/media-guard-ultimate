@@ -2027,8 +2027,12 @@ async def run_job(
         def vastgelegd(percent: float) -> None:
             HERVAT_PERCENT[job_id] = max(HERVAT_PERCENT.get(job_id, 0), percent)
 
+        zonder_hervat = False
+
         async def encode(args: list[str]) -> bool:
-            if command_override is None and decision.actie == "hercoderen" and duration > 0:
+            nonlocal zonder_hervat
+            if (command_override is None and decision.actie == "hercoderen" and duration > 0
+                    and not zonder_hervat):
                 gpu = None
                 if decision.encoder == "av1_qsv":
                     gpu = hervatpunten.GpuKeuze(gpu_state["factor"], "-hwaccel" in args,
@@ -2039,6 +2043,21 @@ async def run_job(
                     if not gelukt and job_id in HERVAT_PERCENT:
                         raise _step_failed(database, job_id, "encoderproces faalde")
                     return gelukt
+                except hervatpunten.Segmentfout as exc:
+                    if hervatpunten.heeft_oud_deel(cache_dir, None):
+                        raise  # een oud (1.2.2) deelbestand blijft bewaard: pauzeren
+                    # MG-146: een mislukte beeldtijdcontrole mag de GPU-baan niet blijvend
+                    # pauzeren. Eenmalig één gewone encode zonder hervatpunten; alle
+                    # verificaties (VMAF, keyframes, interleave) volgen daarna ongewijzigd.
+                    zonder_hervat = True
+                    append_job_log(database, job_id, "waarschuwing",
+                                   f"Hervatpunten werken niet voor deze job ({exc}); "
+                                   "opnieuw als gewone encode zonder hervatpunten.")
+                    await asyncio.to_thread(shutil.rmtree, cache_dir / hervatpunten.MAP,
+                                            ignore_errors=True)
+                    await asyncio.to_thread(partial.unlink, missing_ok=True)
+                    HERVAT_PERCENT.pop(job_id, None)
+                    return await run_media(args)
                 except ExecutionError as exc:
                     if job_id not in HERVAT_PERCENT:
                         raise

@@ -76,6 +76,17 @@ def _dump(cl, config: Path) -> Path:  # type: ignore[no-untyped-def]
     return doel
 
 
+def _eerste_start(cl) -> None:  # type: ignore[no-untyped-def]
+    """Zoals de eerste start van deze versie na de omzetting (die alleen 200_basis toepast):
+    de vervolgmigraties (201_interleave_hercontrole, ...) toegepast, niets meer open."""
+    appdb = PgDatabase(cl.config / "core" / "mediaguard.db", dsn=cl.dsn("mg_core"))
+    try:
+        appdb.initialize()
+    finally:
+        appdb.close()
+    assert preupdate.pg_migraties_open(cl) == []
+
+
 def _verzoek_ouder(config: Path) -> None:
     pad = config / "core" / preupdate.PG_STAGE
     info = json.loads(pad.read_text())
@@ -420,7 +431,7 @@ def extra_migraties(tmp_path, monkeypatch):  # type: ignore[no-untyped-def]
 def test_dump_voor_migraties_en_mislukte_migratie_rolt_alles_terug(live, extra_migraties,
                                                                     tmp_path):
     config = live.config
-    assert preupdate.pg_migraties_open(live) == []
+    _eerste_start(live)
     assert preupdate.dump_voor_migraties(config, live) is None  # niets open: geen dump
     (extra_migraties / "900_s7b_proef.sql").write_text("CREATE TABLE core.s7b_proef (x int);\n")
     (extra_migraties / "901_s7b_kapot.sql").write_text("SELECT * FROM core.bestaat_niet;\n")
@@ -505,6 +516,7 @@ def test_bewaker_cli_maakt_de_dump_en_zet_terug(live, tmp_path):
     """De subprocessen die aio.voor_diensten_pg start (echte CLI, eigen proces)."""
     env = {**os.environ, "MG_AIO_CONFIG": str(live.config), "MG_PG_BIN": str(live.bin),
            "MG_PG_SOCKET_DIR": str(live.socket_dir)}
+    _eerste_start(live)
     _zet(live, "cli.voor")
     preupdate.stage_pg(live.config / "core", _dump(live, live.config), actor="test")
     _zet(live, "cli.na")

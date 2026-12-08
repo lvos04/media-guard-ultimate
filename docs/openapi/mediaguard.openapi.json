@@ -4564,6 +4564,27 @@
         "title": "RenamePreviewBody",
         "type": "object"
       },
+      "RepairAllBody": {
+        "properties": {
+          "ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "integer"
+                },
+                "maxItems": 5000,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ids"
+          }
+        },
+        "title": "RepairAllBody",
+        "type": "object"
+      },
       "RequestBody": {
         "properties": {
           "is4k": {
@@ -7052,7 +7073,7 @@
   "info": {
     "description": "Rollen: viewer < operator < admin. API-sleutels (header X-Api-Key) hebben rol viewer of operator, nooit admin.",
     "title": "MediaGuard Ultimate API",
-    "version": "1.4.3"
+    "version": "1.4.6"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -10885,6 +10906,146 @@
           }
         },
         "summary": "Forecast",
+        "tags": [
+          "encoding"
+        ]
+      }
+    },
+    "/api/v1/encoding/interleave": {
+      "get": {
+        "operationId": "get_overview_api_v1_encoding_interleave_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Overview Api V1 Encoding Interleave Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Overview",
+        "tags": [
+          "encoding"
+        ]
+      }
+    },
+    "/api/v1/encoding/interleave/repair-all": {
+      "post": {
+        "operationId": "repair_all_api_v1_encoding_interleave_repair_all_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/RepairAllBody"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Repair All Api V1 Encoding Interleave Repair All Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Repair All",
+        "tags": [
+          "encoding"
+        ]
+      }
+    },
+    "/api/v1/encoding/interleave/scan": {
+      "post": {
+        "operationId": "start_scan_api_v1_encoding_interleave_scan_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Start Scan Api V1 Encoding Interleave Scan Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Start Scan",
+        "tags": [
+          "encoding"
+        ]
+      }
+    },
+    "/api/v1/encoding/interleave/{item_id}/repair": {
+      "post": {
+        "operationId": "repair_one_api_v1_encoding_interleave__item_id__repair_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "item_id",
+            "required": true,
+            "schema": {
+              "title": "Item Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Repair One Api V1 Encoding Interleave  Item Id  Repair Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Repair One",
         "tags": [
           "encoding"
         ]
@@ -17854,6 +18015,16 @@
               "title": "Mode",
               "type": "string"
             }
+          },
+          {
+            "in": "query",
+            "name": "full",
+            "required": false,
+            "schema": {
+              "default": true,
+              "title": "Full",
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -21276,6 +21447,51 @@
           }
         },
         "summary": "Cancel",
+        "tags": [
+          "optimization"
+        ]
+      }
+    },
+    "/api/v1/optimization/plans/{plan_id}/close": {
+      "post": {
+        "description": "MG-146: een lopend of gepauzeerd plan afsluiten. Alleen nog niet verstuurde\n('planned') items worden afgesloten; verstuurde zoekopdrachten, lopende en afgeronde\nencodes en de historie blijven staan. De gekoppelde jobs lopen gewoon door.",
+        "operationId": "close_api_v1_optimization_plans__plan_id__close_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "plan_id",
+            "required": true,
+            "schema": {
+              "title": "Plan Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Close Api V1 Optimization Plans  Plan Id  Close Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Close",
         "tags": [
           "optimization"
         ]

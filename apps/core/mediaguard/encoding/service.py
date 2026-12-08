@@ -847,6 +847,22 @@ async def sync_job(ctx: AppContext, job_id: int) -> dict[str, Any]:
     if est in ("queued", "running", "verifying", "failed", "skipped", "cancelled", "rejected"):
         _update(ctx, job_id, expected_revision=revision, touch=bool(progress), status=est, **fields)
         return get_job(ctx, job_id) or {}
+    if est == "committed" and not job.get("transaction_id"):
+        # B-N1: zonder transactie in core is de bibliotheek niet door MediaGuard vervangen;
+        # nooit als vervangen tellen (canary, AV1-lijsten), maar laten beoordelen. De
+        # eindtoestand geeft de baanplek wel vrij (MG-146).
+        reden = ("De encoder meldt deze job als vervangen, maar MediaGuard heeft geen "
+                 "vervanging uitgevoerd")
+        if _update(ctx, job_id, expected_revision=revision, status="conflict_review",
+                   **{**fields, "error": reden}):
+            audit(ctx.db, actor="svc:core", action="encoding.engine_afgesloten",
+                  target_type="encoding_job", target_id=job_id, instance_id=job["instance_id"],
+                  new_value={"encoder_status": est, "reden": reden})
+        return get_job(ctx, job_id) or {}
+    if est == "committed":
+        # MG-146: een eindtoestand van de engine; anders bleef de job een baanplek bezetten.
+        _update(ctx, job_id, expected_revision=revision, status=est, **fields)
+        return get_job(ctx, job_id) or {}
     if est != "awaiting_commit":
         _update(ctx, job_id, expected_revision=revision, **fields)
         return get_job(ctx, job_id) or {}

@@ -176,6 +176,32 @@ def test_export_en_terug_naar_1_4_0(exp):
         [('"ja"',)]
 
 
+def test_export_na_de_vervolgmigraties_van_deze_versie(exp):
+    """MG-144: na de eerste start van deze versie staan de vervolgmigraties na 200_basis in
+    core.schema_migrations (201_interleave_hercontrole); de export naar 1.3.8 slaagt en laat
+    die PG-eigen versies en core.interleave_checks weg."""
+    from mediaguard.db import PG_MIGRATIONS_DIR, PgDatabase
+
+    cl, config, werk = exp
+    maak_kern(config, "1.3.7")
+    zet_om(cl, config, werk)
+    appdb = PgDatabase(config / "core" / "mediaguard.db", dsn=cl.dsn("mg_core"))
+    try:
+        appdb.initialize()
+    finally:
+        appdb.close()
+    versies = {r[0] for r in _q(cl, "SELECT version FROM core.schema_migrations")}
+    pg_versies = {f.stem for f in PG_MIGRATIONS_DIR.glob("*.sql")}
+    assert "201_interleave_hercontrole" in pg_versies and pg_versies <= versies
+    assert pg_versies <= export.PG_EIGEN["core.schema_migrations"][1]  # elk een terugvertaling
+    exporteer(cl, config)
+    with _sqlite(config / "core" / "mediaguard.db") as e:
+        geexporteerd = {r[0] for r in e.execute("SELECT version FROM schema_migrations")}
+        assert not geexporteerd & pg_versies
+        assert not e.execute("SELECT name FROM sqlite_master WHERE name = 'interleave_checks'"
+                             ).fetchall()
+
+
 # -- kill en fouten: het token blijft export: null en de kern bruikbaar ----------------------------
 _KILL = """
 import os, signal, sys

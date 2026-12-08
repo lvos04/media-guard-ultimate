@@ -15,7 +15,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from mediaguard.arr.client import ArrError
+from mediaguard.arr.client import ArrError, real_path
 from mediaguard.audit import audit
 from mediaguard.auth import Principal, require_operator, require_viewer
 from mediaguard.context import AppContext, get_app_context
@@ -125,6 +125,8 @@ async def series_add(instance_id: str, body: AddSeries,
     if not quality or not root:
         raise HTTPException(422, "Kies een kwaliteitsprofiel en rootmap (of stel standaarden "
                                  "in bij de instantie)")
+    # MG-144: nooit een sjabloonpad (/data/media/tv) naast de echte map (/data/Media/TV)
+    root = real_path(await arr_call(client.root_folders()), str(root))
     language = body.language_profile_id or inst["default_language_profile_id"]
     if not language:
         profiles = await arr_call(client.language_profiles())
@@ -325,6 +327,8 @@ async def movie_add(instance_id: str, body: AddMovie,
     if not quality or not root:
         raise HTTPException(422, "Kies een kwaliteitsprofiel en rootmap (of stel standaarden "
                                  "in bij de instantie)")
+    # MG-144: nooit een sjabloonpad (/data/media/tv) naast de echte map (/data/Media/TV)
+    root = real_path(await arr_call(client.root_folders()), str(root))
     movie.update({
         "qualityProfileId": int(quality), "rootFolderPath": root, "monitored": body.monitored,
         "minimumAvailability": body.minimum_availability or

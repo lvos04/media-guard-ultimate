@@ -1,5 +1,102 @@
 # Changelog
 
+## 1.4.6
+
+- **Plannen houden geen plekken meer vast.** Een planitem op "naar AV1" volgt nu zijn encodejob:
+  bij geplaatst, afgekeurd, mislukt, overgeslagen, geannuleerd of verdwenen krijgt het zijn
+  eindstatus ("AV1 geplaatst", "AV1 afgekeurd", …) en komt de plek direct vrij. Dit gebeurt bij elke
+  batch en elke minuut op de achtergrond, dus ook voor al vastgelopen oude plannen (zoals plan #9)
+  direct na de update, zonder handwerk. Een encodejob die de encoder al had geplaatst bleef in
+  MediaGuard op "In wachtrij" staan en bezette een baanplek; een job die nooit bij de encoder aankwam
+  (langer dan 30 minuten "ingediend") wordt mislukt gemeld.
+- **Baanverdeling:** de in-vluchtplekken zijn per baan (CPU en GPU apart, `Instellingen › Systeem &
+  prestaties`); CPU-only 4K/DV-werk vult nooit de GPU-plekken. Zit een baan vol, dan kijkt het plan
+  tot 8 keer verder dan de eerste batch, zodat GPU-werk achter CPU-werk aan de beurt komt.
+- **Plan afsluiten** (`POST /api/v1/optimization/plans/{id}/close`, knop "Plan afsluiten" met
+  bevestiging, NL en EN): nog niet verstuurde items worden "afgesloten"; verstuurde zoekopdrachten,
+  lopende en afgeronde encodes en alle media blijven ongemoeid. De knop staat ook per lopend of
+  gepauzeerd plan in de plannentabel (dus ook voor een ouder plan).
+- **Encoder meldt "geplaatst" zonder vervanging door MediaGuard:** zo'n job gaat naar "Ter
+  beoordeling" en telt niet mee als vervangen (canary, AV1-lijsten); de baanplek komt wel vrij.
+- **Hervatten gepauzeerd: "De laatste beeldtijden konden niet worden gecontroleerd".** De controle
+  las de bron met een strenge stderr-eis: elke decodeermelding van de bron (anime- en BD-rips
+  geven er onschuldige, zoals ontbrekende POC's of ongeldige NAL-groottes) telde als fout, ook bij
+  exitcode 0 en bruikbare tijden. Bronmetingen eisen nu alleen exitcode 0 met
+  oplopende tijden; eigen uitvoer blijft streng. Gaat de beeldtijdcontrole toch mis, dan valt de
+  encoder eenmalig terug op één gewone encode zonder hervatpunten (met logregel); VMAF-,
+  keyframe- en interleavecontrole gelden daarna ongewijzigd en de GPU-baan blijft niet gepauzeerd.
+  Niet op echte Arc-hardware getoetst; de oorzaak is afgeleid uit de code en met echte ffmpeg
+  nagebootst, zie het bouwrapport.
+- **Interleave-hercontrole veel sneller:** de bibliotheekscan leest alleen het begin van het
+  bestand (32 MiB; zolang beeld en geluid dan meer dan 5 s uit elkaar lopen door tot het gat is
+  ingelopen, hooguit 256 MiB, dan afgekeurd met het open gat als ondergrens) in plaats van
+  alle pakketkoppen van een 4K-bestand. Volgorde: eerst eigen encodes (nieuwste eerst), dan de
+  overige AV1-bestanden van klein naar groot.
+- **Herstel tijdens de scan:** de knoppen "Herstel" en "Herstel alles" blijven aan terwijl de scan
+  loopt. De scan overschrijft een vers herstelde of gewijzigde rij nooit met verouderde gegevens.
+  Afwijkend staat gesorteerd op ernst (grootste voorsprong eerst, ook in de bulkvolgorde), met label
+  "Ernstig" (≥ 30 s) of "Licht" (5–30 s).
+- **Actuele paden bij de interleave-scan.** Ontbreekt een bestand op schijf (bijvoorbeeld
+  hernoemd, of verwijderd en opnieuw gedownload terwijl de synchronisatie faalde), dan vraagt de scan
+  eerst Sonarr/Radarr om het actuele pad: via het bekende bestand-id (hernoemd) en anders via de
+  aflevering of film (opnieuw gedownload = nieuw bestand-id). Het pad volgt de hoofdlettergevoelige
+  hoofdmappen van de instantie; bibliotheekcache en scanrij worden bijgewerkt en het actuele bestand
+  wordt direct gecontroleerd (is het geen AV1 meer, dan telt het als in orde). Bestaat het bestand
+  echt niet meer, dan blijft het "ontbrekend" met de reden "ook niet bij Sonarr/Radarr", of "instantie
+  niet bereikbaar"; de scan gaat altijd door. Hoofdmappen worden per scan eenmalig per instantie
+  opgehaald en een onbereikbare instantie wordt in die scan met rust gelaten.
+- **Na een mislukte bibliotheeksynchronisatie volgt automatisch één volledige.** Sinds 1.4.3
+  werkte de synchronisatie incrementeel en bleven gemiste hernoemingen of vervangingen staan.
+  Is er sinds de laatste volledige synchronisatie zonder fout van een instantie een run of job
+  mislukt, dan draait de volgende synchronisatie eenmalig volledig en daarna weer incrementeel. Dit
+  geldt ook direct na de update op een NAS met eerdere mislukte synchronisaties (bijvoorbeeld onder
+  1.4.2): de mislukte runs en jobs staan al in de database.
+- **Knop "Volledige synchronisatie" per instantie** (Instellingen › Instanties; EN "Full sync"):
+  plant een volledige synchronisatie voor die ene instantie in. `POST /api/v1/library/sync` kreeg
+  de optionele queryparameter `full` (standaard `true`, dus ongewijzigd voor bestaande aanroepers)
+  naast `instance_id`; alleen voor operators.
+
+## 1.4.5
+
+- **Bevat alle wijzigingen van 1.4.4**, dat nooit is gepubliceerd: de release-run van 1.4.4 faalde bij
+  het bouwen van de Custom App omdat de gepinde PostgreSQL-versie niet meer in de pakketbron stond.
+  De git-tag v1.4.4 blijft ongewijzigd staan; er is geen 1.4.4-image of -release.
+- **PostgreSQL-pin bijgewerkt** naar `18.7-0ubuntu0.26.04.1` (alles-in-één-image en upgradebewijs-kandidaat).
+
+## 1.4.4 (niet gepubliceerd; zie 1.4.5)
+
+- **AV1-hercontrole van de bibliotheek op interleaving.** Nieuwe achtergrondtaak (`interleave.scan`,
+  AV1-pagina › "Controleer AV1-bestanden" of `POST /api/v1/encoding/interleave/scan`) loopt alle
+  afgeronde encodes én alle AV1-bestanden uit Sonarr/Radarr langs (ontdubbeld op pad), één voor één
+  via de streamende interleavecontrole van de encoder. Uitkomst per bestand: in orde (≤ 5 s),
+  afwijkend (> 5 s, met grootste voorsprong en reden), onbeslist of ontbrekend; opgeslagen in de
+  nieuwe PostgreSQL-tabel `core.interleave_checks` (additieve migratie 201). Ongewijzigde bestanden
+  met een vaste uitkomst worden niet opnieuw gelezen. De noodstop pauzeert de controle; dubbel
+  starten geeft dezelfde taak terug.
+- **Verliesloos remuxherstel, per bestand en in bulk** (`POST …/interleave/{id}/repair`,
+  `POST …/interleave/repair-all` met optioneel `ids`). De encoder muxt het bestand in zijn
+  stagingmap opnieuw met `ffmpeg -copyts -c copy` (één invoer per geluidsspoor, Cues voorin;
+  empirisch vergeleken met mkvmerge, dat taalcodes omschreef en de duur inkortte) na een
+  schijfruimtecheck, en keurt pas goed bij: interleaving in orde, gelijke sporen, hoofdstukken,
+  duur en HDR-/DV-/kleurmetadata, een gelijke pakketvingerafdruk per spoor (data, dts, pts, duur)
+  en spoelbaarheid in orde. Had de bron zelf al te weinig keyframes, dan wordt dat eerlijk gemeld
+  en alleen vervangen als het resultaat niet slechter is. Daarna vervangt core het bestand
+  uitsluitend met een gewone vervangingstransactie (quarantaine, size/mtime-controle); bij elke
+  afkeuring blijft het bibliotheekbestand onaangeroerd en wordt de staging opgeruimd. Bulk draait
+  één bestand tegelijk op de achtergrond, stopt bij noodstop, ruimtetekort of containerstop en
+  volgt na een herstart een lopende transactie in plaats van opnieuw te vervangen.
+- **UI:** kaart "AV1-bestanden: geluid en beeld afgewisseld" op de AV1-pagina (`/av1#interleave`)
+  met controleknop en voortgang, per bestand pad, voorsprong, status en toelichting, knoppen
+  "Herstel" en "Herstel alles" (met bevestiging) en alle toestanden; aandachtspunt
+  `encoding.interleave_afwijkend` zodra er een afwijkend bestand is. NL en EN.
+- **Sonarr `manualimport` met `DirectoryNotFoundException` op `/data/media/tv/…`.** Stond het
+  sjabloonpad `/data/media/tv` nog als (ontoegankelijke) hoofdmap in Sonarr naast de echte
+  `/data/Media/TV`, dan nam MediaGuard het sjabloonpad als standaardmap; series die via MediaGuard
+  werden toegevoegd kregen zo een pad dat op Linux niet bestaat, en de diagnose vroeg
+  `manualimport` voor die map op. Nu kiezen standaardmap, inrichting, "serie/film toevoegen" en de
+  manualimport-diagnose altijd de echte, toegankelijke map met dezelfde letters
+  (`arr.client.real_path`).
+
 ## 1.4.3
 
 - **Kritiek herstel: AV1-resultaten van 1.4.2 hadden beeld en geluid niet afgewisseld** (GPU én CPU:

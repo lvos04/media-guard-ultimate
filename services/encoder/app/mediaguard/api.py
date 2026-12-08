@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from app import __version__
 from app.config import Settings
 from app.db import Database
-from app.mediaguard import service, trials
+from app.mediaguard import interleave, service, trials
 from app.mediaguard.auth import require_token
 from app.mediaguard.capabilities import PAUSE_PREFIX, CapabilityService, apply_lane_gates
 from app.mediaguard.holds import (
@@ -65,6 +65,13 @@ class CommitRequest(BaseModel):
     # Geen max_length: te lange tekst wordt door de service ingekort (geen 422
     # waardoor een commit/afwijzing van core blijft hangen).
     note: str | None = None
+
+
+class RemuxRequest(PathRequest):
+    """MG-144: verliesloze remux; size/mtime_ns van de controle (bestand ongewijzigd?)."""
+
+    size: int = Field(ge=0)
+    mtime_ns: int = Field(ge=0)
 
 
 class RejectRequest(BaseModel):
@@ -516,6 +523,29 @@ def create_mediaguard_router() -> APIRouter:
         try:  # leest het hele bestand: buiten de event loop
             return await asyncio.to_thread(
                 service.verify_staged, _db(request), _settings(request), job_id)
+        except service.BridgeError as exc:
+            raise _raise(exc) from exc
+
+    @router.post("/interleave/check")
+    async def interleave_check(body: PathRequest, request: Request) -> dict[str, Any]:
+        try:  # leest alle pakketkoppen: buiten de event loop
+            return await asyncio.to_thread(interleave.controleer, _settings(request), body.path)
+        except service.BridgeError as exc:
+            raise _raise(exc) from exc
+
+    @router.post("/interleave/remux")
+    async def interleave_remux(body: RemuxRequest, request: Request) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(interleave.remux, _settings(request), body.path,
+                                           body.size, body.mtime_ns)
+        except service.BridgeError as exc:
+            raise _raise(exc) from exc
+
+    @router.post("/interleave/discard")
+    async def interleave_discard(body: PathRequest, request: Request) -> dict[str, Any]:
+        try:
+            return {"removed": await asyncio.to_thread(
+                interleave.opruimen, _settings(request), body.path)}
         except service.BridgeError as exc:
             raise _raise(exc) from exc
 
