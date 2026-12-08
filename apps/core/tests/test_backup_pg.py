@@ -330,6 +330,30 @@ def _pg_ctl(cl: pgc.Cluster, wat: str) -> None:
     subprocess.run(argv, check=True, capture_output=True)  # noqa: S603
 
 
+def _vervolgmigraties(cl) -> None:  # type: ignore[no-untyped-def]
+    """De omzetting zet alleen het basisschema; de vervolgbestanden (201_, 101_) past de dienst
+    bij het starten toe, in productie als de eigen rol. Hier hetzelfde, zodat niets openstaat."""
+    import psycopg
+
+    from mediaguard.db import PG_MIGRATIONS_DIR
+
+    enc_dir = PG_MIGRATIONS_DIR.parent / "encode"
+    for rol, map_, tabel, kolommen in (
+            ("mg_core", PG_MIGRATIONS_DIR, "core.schema_migrations", "version, applied_at"),
+            ("mg_encode", enc_dir, "encode.schema_versie", "versie, naam, toegepast_op")):
+        with psycopg.connect(cl.dsn(rol)) as conn:
+            klaar = {str(r[0]) for r in conn.execute(
+                f"SELECT {kolommen.split(',')[0]} FROM {tabel}")}  # noqa: S608
+            for f in sorted(map_.glob("*.sql")):
+                sleutel = f.stem if rol == "mg_core" else str(int(f.name[:3]))
+                if sleutel in klaar:
+                    continue
+                conn.execute(f.read_text(encoding="utf-8"))
+                waarden = (f.stem, "t") if rol == "mg_core" else (int(sleutel), f.name, "t")
+                conn.execute(f"INSERT INTO {tabel}({kolommen}) VALUES "  # noqa: S608
+                             f"({', '.join(['%s'] * len(waarden))})", waarden)
+
+
 @pytest.fixture(scope="module")
 def live():
     pg_bin = _bin()
@@ -347,6 +371,7 @@ def live():
         maak_av1(config)
         (basis / "omzet").mkdir()
         zet_om(cl, config, basis / "omzet")
+        _vervolgmigraties(cl)
         assert status.beslis(config, cl).soort == "pg"
         yield cl
     finally:

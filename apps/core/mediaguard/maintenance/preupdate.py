@@ -2955,6 +2955,14 @@ def _herstel_db(config: Path, cluster: Any, werk: Path, backup: Path, migrations
         if res.returncode:
             raise SetError(f"pg_dump van de AV1-gegevens mislukt: {res.stderr.strip()[-300:]}")
         with status.verbind(cluster, herstel) as conn, conn.transaction():
+            # de omzetting zet alleen het basisschema; de live AV1-gegevens horen bij het
+            # volledige schema, dus eerst de encode-vervolgbestanden (101_, ...)
+            from mediaguard.db import PG_MIGRATIONS_DIR
+
+            klaar = {int(r[0]) for r in conn.execute("SELECT versie FROM encode.schema_versie")}
+            for f in sorted((PG_MIGRATIONS_DIR.parent / "encode").glob("*.sql")):
+                if int(f.name[:3]) not in klaar:
+                    conn.execute(f.read_text(encoding="utf-8"))
             tabellen = [r[0] for r in conn.execute(
                 "SELECT format('%I.%I', schemaname, tablename) FROM pg_tables "
                 "WHERE schemaname = 'encode'")]

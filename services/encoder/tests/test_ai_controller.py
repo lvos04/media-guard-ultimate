@@ -771,6 +771,7 @@ async def test_nieuwe_veiligheidsmeting_trekt_alleen_open_toestemming_in(
     assert audits[0] == 1
 
 
+@pytest.mark.alleen_sqlite  # bouwt een SQLite-bestand op migratie 27; PG start met 101 als vervolg
 def test_upgrade_bewaart_elke_veiligheidsmeting_en_herkent_terugkeer(tmp_path, monkeypatch):
     from mg_helpers import container_settings
 

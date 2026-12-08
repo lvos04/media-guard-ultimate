@@ -78,15 +78,31 @@ def lees_uitkomst(core: Path) -> dict | None:
 
 
 # -- stap 2: leeg 1.3.8-schema --------------------------------------------------------------------
-def leeg_schema(doel: Path, config: Path, encoder_migraties: Path) -> dict[str, Path]:
+def pg_volledig(cluster) -> dict[str, bool]:  # type: ignore[no-untyped-def]
+    """Per schema: heeft PostgreSQL de vervolgbestanden (201_, 101_) al? Dan hoort de lege
+    SQLite op het volle schema (158 t/m 160, 028/029), anders op dat van het basisschema."""
+    import psycopg
+
+    from mediaguard.pg.cluster import ADMIN, DATABASE
+
+    with psycopg.connect(cluster.dsn(ADMIN, DATABASE, connect_timeout=5)) as pg:
+        core = {r[0] for r in pg.execute("SELECT version FROM core.schema_migrations")}
+        enc = {int(r[0]) for r in pg.execute("SELECT versie FROM encode.schema_versie")}
+    return {"core": any(v > "200_basis" for v in core), "encode": any(v > 100 for v in enc)}
+
+
+def leeg_schema(doel: Path, config: Path, encoder_migraties: Path,
+                volledig: dict[str, bool] | None = None) -> dict[str, Path]:
+    volledig = volledig or {}
     paden = {schema_: doel / map_ / naam for schema_, (map_, naam) in BESTANDEN.items()}
     for schema_, pad in paden.items():
         pad.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        basis = not volledig.get(schema_, False)
         with contextlib.closing(sqlite3.connect(pad)) as conn:
             if schema_ == "core":
-                legacy_sqlite.migreer_kern(conn, config / "core")
+                legacy_sqlite.migreer_kern(conn, config / "core", basis_only=basis)
             else:
-                legacy_sqlite.migreer_encoder(conn, encoder_migraties)
+                legacy_sqlite.migreer_encoder(conn, encoder_migraties, basis_only=basis)
     return paden
 
 
@@ -330,8 +346,9 @@ def exporteer(config: Path, encoder_migraties: Path, cluster, *,  # type: ignore
               "door": status.OMGEZET_DOOR}
     staging = config.joinpath(*EXPORT_MAP, export["export_id"])
     try:
-        paden = leeg_schema(staging, config, encoder_migraties)
-        vers = leeg_schema(staging / "vers", config, encoder_migraties)
+        volledig = pg_volledig(cluster)
+        paden = leeg_schema(staging, config, encoder_migraties, volledig)
+        vers = leeg_schema(staging / "vers", config, encoder_migraties, volledig)
         k = omzetting.kaart()
         with psycopg.connect(cluster.dsn(ADMIN, DATABASE, connect_timeout=5)) as pg:
             pg.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ

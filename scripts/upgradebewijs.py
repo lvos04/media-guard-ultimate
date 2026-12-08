@@ -672,7 +672,8 @@ def meet_pg(config: Path) -> dict[str, Any]:
     env = {**os.environ, "MG_AIO_CONFIG": str(config)}
     cluster = Cluster.from_env(env)
     with tempfile.TemporaryDirectory(prefix="mg-meet-pg-") as tmp:
-        paden = export.leeg_schema(Path(tmp), config, Path(encoder_migrations(env)))
+        paden = export.leeg_schema(Path(tmp), config, Path(encoder_migrations(env)),
+                                   export.pg_volledig(cluster))
         k = omzetting.kaart()
         with psycopg.connect(cluster.dsn(ADMIN, DATABASE, connect_timeout=5)) as pg:
             pg.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
@@ -2005,7 +2006,7 @@ print(json.dumps(controleer_bestanden(Path("/mnt"), sys.argv[1])))
                       "from mediaguard.maintenance.preupdate import encoder_migrations\n"
                       "from mediaguard.pg.legacy_sqlite import migreer_encoder\n"
                       "with contextlib.closing(sqlite3.connect(sys.argv[1])) as db:\n"
-                      "    migreer_encoder(db, encoder_migrations(os.environ))\n",
+                      "    migreer_encoder(db, encoder_migrations(os.environ), basis_only=True)\n",
                       "/mnt/config/encode/app.db", als=str(APP_UID))
             self.vul_av1()
         if fixture.get("open_overdrachten"):

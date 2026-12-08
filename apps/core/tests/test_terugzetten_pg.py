@@ -26,7 +26,7 @@ import time
 from pathlib import Path
 
 import pytest
-from test_backup_pg import live, pg_ctx  # noqa: F401 - gedeelde fixtures
+from test_backup_pg import _vervolgmigraties, live, pg_ctx  # noqa: F401 - gedeelde fixtures
 from test_pg_omzetting import ENCODER_MIGRATIES
 
 from mediaguard import db as dbmod
@@ -52,6 +52,12 @@ def _zet(cl, key: str) -> None:  # type: ignore[no-untyped-def]
 def _heeft(cl, key: str, db: str | None = None) -> bool:  # type: ignore[no-untyped-def]
     return bool(_q(cl, "SELECT count(*) FROM core.system_state WHERE key = %s", key,
                    db=db)[0][0])
+
+
+@pytest.fixture(autouse=True)
+def _vervolg_toegepast(live):  # type: ignore[no-untyped-def]
+    """Een terugzetting geeft het basisschema terug; elke proef start met alles toegepast."""
+    _vervolgmigraties(live)
 
 
 def _databases(cl, patroon: str) -> list[str]:  # type: ignore[no-untyped-def]
@@ -365,6 +371,10 @@ def test_oude_db_terugzetten_via_de_omzetter(live, tmp_path):
     preupdate.stage_pg(config / "core", backup, actor="test")
     regels = preupdate.apply_staged_pg(config, live, tmp_path, ENCODER_MIGRATIES)
     assert "is teruggezet" in regels[0], regels
+    # de omzetting geeft het basisschema; de kern past 201_ bij het starten toe
+    with contextlib.closing(PgDatabase(config / "core" / "mediaguard.db",
+                                       dsn=live.dsn("mg_core"))) as appdb:
+        appdb.initialize()
     assert _kern_tellingen(live) == kern  # de kern is die van de back-up
     assert not _heeft(live, "na.de.db-backup")
     assert _encode(live) == encode_nu  # de AV1-gegevens zijn die van nu

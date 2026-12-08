@@ -120,7 +120,7 @@ def maak_av1(config: Path) -> None:
     accepteert, plus randwaarden (unicode, grote getallen, float, blob)."""
     (config / "encode").mkdir(parents=True, exist_ok=True)
     with contextlib.closing(sqlite3.connect(config / "encode" / "app.db")) as conn:
-        legacy_sqlite.migreer_encoder(conn, ENCODER_MIGRATIES)
+        legacy_sqlite.migreer_encoder(conn, ENCODER_MIGRATIES, basis_only=True)
         conn.isolation_level = None
         conn.execute("PRAGMA foreign_keys=ON")  # zoals de engine: alleen geldige verwijzingen
         waarden = {"INTEGER": [7, 2**62, -3], "TEXT": ["é☃ tekst", "x" * 3000, "b"],

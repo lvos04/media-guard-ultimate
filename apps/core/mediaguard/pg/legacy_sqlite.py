@@ -30,7 +30,8 @@ from mediaguard.db import (
 _ENC_VERSION = re.compile(r"^(\d+)_")
 
 
-def migreer_kern(conn: sqlite3.Connection, core_dir: Path) -> list[str]:
+def migreer_kern(conn: sqlite3.Connection, core_dir: Path, *,
+                 basis_only: bool = False) -> list[str]:
     """Pas de ontbrekende kernmigraties toe (elk in een eigen transactie)."""
     conn.isolation_level = None
     # zoals db.Database._connect: freeze_existing leest op kolomnaam en gebruikt deze functies
@@ -44,9 +45,9 @@ def migreer_kern(conn: sqlite3.Connection, core_dir: Path) -> list[str]:
     applied = schema.versions_in(conn, "schema_migrations", "version")
     if applied - {f.stem for f in files}:
         raise schema.SchemaTooNew()
-    # 158 t/m 160 zijn SQLite-only (PostgreSQL heeft er 201_hub_pool_en_job_revisie voor):
-    # de werkkopie blijft op het schema van 200_basis, de vervolgmigraties volgen na de omzetting.
-    pending = [f for f in files if f.stem not in applied and f.stem < "158_"]
+    # basis_only (omzetting SQLite → PG): 158 t/m 160 horen bij 201_hub_pool_en_job_revisie, de
+    # werkkopie blijft op het schema van 200_basis. De export (PG → SQLite) wil het volle schema.
+    pending = [f for f in files if f.stem not in applied and not (basis_only and f.stem >= "158_")]
     previous = max(applied, default="")
     first_protected = next((f for f in pending if f.stem >= "151_"), None)
     for file in pending:
@@ -88,7 +89,8 @@ def migreer_kern(conn: sqlite3.Connection, core_dir: Path) -> list[str]:
     return [f.stem for f in pending]
 
 
-def migreer_encoder(conn: sqlite3.Connection, migrations: Path) -> list[int]:
+def migreer_encoder(conn: sqlite3.Connection, migrations: Path, *,
+                    basis_only: bool = False) -> list[int]:
     """AV1-engine: ontbrekende scripts op de eigen versietabel, ook vanaf een lege database
     (de engine maakt een verse database zelf op dezelfde manier)."""
     conn.isolation_level = None
@@ -104,8 +106,8 @@ def migreer_encoder(conn: sqlite3.Connection, migrations: Path) -> list[int]:
     if have - scripts.keys():
         raise schema.SchemaTooNew()
     done = []
-    # 028 en 029 zijn SQLite-only (PostgreSQL heeft er 101_veiligheidsmeting_en_poging voor).
-    for version in sorted(v for v in scripts.keys() - have if v <= 27):
+    # basis_only: 028 en 029 horen bij 101_veiligheidsmeting_en_poging (zoals bij de kern).
+    for version in sorted(v for v in scripts.keys() - have if not (basis_only and v > 27)):
         path = scripts[version]
         conn.executescript(path.read_text(encoding="utf-8"))  # zoals preupdate.migrate_encoders
         conn.execute("INSERT INTO schema_versie(versie, naam, toegepast_op) VALUES (?,?,?)",

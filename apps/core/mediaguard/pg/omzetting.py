@@ -201,9 +201,9 @@ def werkkopie(config: Path, werk: Path, encoder_migraties: Path,
             if kopie.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
                 raise OmzetFout(f"de werkkopie van {bron.name} is beschadigd")
             if naam == "core":
-                legacy_sqlite.migreer_kern(kopie, config / "core")
+                legacy_sqlite.migreer_kern(kopie, config / "core", basis_only=True)
             else:
-                legacy_sqlite.migreer_encoder(kopie, encoder_migraties)
+                legacy_sqlite.migreer_encoder(kopie, encoder_migraties, basis_only=True)
     marker.write_text(json.dumps(ident), encoding="utf-8")
     return paden
 

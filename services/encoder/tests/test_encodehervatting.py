@@ -258,8 +258,8 @@ async def test_planner_verwerkt_volgende_taak_bij_onleesbaar_resultaat(tmp_path,
 
     def verificaties():
         meting = db.fetch_one("SELECT * FROM verificatie WHERE job_id=?", (job,))
-        historie = db.fetch_all("SELECT * FROM verificatie_poging WHERE job_id=? ORDER BY rowid",
-                                (job,))
+        historie = db.fetch_all("SELECT * FROM verificatie_poging WHERE job_id=? "
+                                "ORDER BY poging, hervat_sha256", (job,))
         return tuple(meting), [tuple(rij) for rij in historie]
 
     voor = verificaties()
