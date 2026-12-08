@@ -647,9 +647,12 @@ print(json.dumps({
 }))
 """
 _DB_LEZEN_PG = r"""
-import hashlib, json, os
+import hashlib, json, os, sys
 from mediaguard.pg import status
 from mediaguard.pg.cluster import Cluster
+def rijkenmerken(c, sql):
+    return [hashlib.sha256(json.dumps([bytes(v).hex() if isinstance(v, (bytes, memoryview)) else v
+                                       for v in r]).encode()).hexdigest() for r in c.execute(sql)]
 def h(c, sql):
     rijen = [[bytes(v).hex() if isinstance(v, (bytes, memoryview)) else v for v in r]
              for r in c.execute(sql)]
@@ -657,6 +660,21 @@ def h(c, sql):
 with status.verbind(Cluster.from_env(os.environ)) as c:
     extra = c.execute("SELECT to_regclass('core.mediaserver_servers')").fetchone()[0]
     print(json.dumps({
+        "voortgang": {
+            "jobs": rijkenmerken(c, "SELECT * FROM core.jobs" if sys.argv[1] == "volledig" else
+                                 "SELECT id,job_type,instance_id,target_type,target_id,created_at "
+                                 "FROM core.jobs"),
+            "job_logs": rijkenmerken(c, "SELECT id,job_id,ts,level,message FROM core.job_logs"),
+        },
+        "planner": {
+            "actieve_instanties": c.execute(
+                "SELECT COUNT(*) FROM core.instances WHERE archived=0").fetchone()[0],
+            "open_jobs": c.execute("SELECT COUNT(*) FROM core.jobs WHERE status NOT IN "
+                                   "('succeeded','failed','cancelled')").fetchone()[0],
+            "geplande_jobs": dict(c.execute(
+                "SELECT job_type,COUNT(*) FROM core.jobs WHERE created_by='system:scheduler' "
+                "GROUP BY job_type").fetchall()),
+        },
         "geheim_server_1": h(c, "SELECT name,ciphertext,updated_at,updated_by FROM core.secrets "
                                 "WHERE name='mediaserver.api_key'"),
         "geheimen": [r[0] for r in c.execute("SELECT name FROM core.secrets ORDER BY name")],
@@ -786,7 +804,7 @@ class MediaGuard:
         if self.pg:
             assert draait, "PostgreSQL leest alleen terwijl de kandidaat draait"
             uit = docker("exec", "--user", f"{APP_UID}:{APP_UID}", MG_NAAM,
-                         "/opt/venv/bin/python", "-c", _DB_LEZEN_PG)
+                         "/opt/venv/bin/python", "-c", _DB_LEZEN_PG, velden)
         elif draait:
             uit = docker("exec", "--user", f"{APP_UID}:{APP_UID}", MG_NAAM,
                          "/opt/venv/bin/python", "-c", _DB_LEZEN,

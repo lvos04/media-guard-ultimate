@@ -2006,7 +2006,7 @@ print(json.dumps(controleer_bestanden(Path("/mnt"), sys.argv[1])))
                       "from mediaguard.maintenance.preupdate import encoder_migrations\n"
                       "from mediaguard.pg.legacy_sqlite import migreer_encoder\n"
                       "with contextlib.closing(sqlite3.connect(sys.argv[1])) as db:\n"
-                      "    migreer_encoder(db, encoder_migrations(os.environ), basis_only=True)\n",
+                      "    migreer_encoder(db, encoder_migrations(os.environ))\n",
                       "/mnt/config/encode/app.db", als=str(APP_UID))
             self.vul_av1()
         if fixture.get("open_overdrachten"):
