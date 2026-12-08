@@ -6989,7 +6989,7 @@
   "info": {
     "description": "Rollen: viewer < operator < admin. API-sleutels (header X-Api-Key) hebben rol viewer of operator, nooit admin.",
     "title": "MediaGuard Ultimate API",
-    "version": "1.4.4"
+    "version": "1.4.5"
   },
   "openapi": "3.1.0",
   "paths": {

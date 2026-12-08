@@ -1,6 +1,13 @@
 # Changelog
 
-## 1.4.4
+## 1.4.5
+
+- **Bevat alle wijzigingen van 1.4.4**, dat nooit is gepubliceerd: de release-run van 1.4.4 faalde bij
+  het bouwen van de Custom App omdat de gepinde PostgreSQL-versie niet meer in de pakketbron stond.
+  De git-tag v1.4.4 blijft ongewijzigd staan; er is geen 1.4.4-image of -release.
+- **PostgreSQL-pin bijgewerkt** naar `18.7-0ubuntu0.26.04.1` (alles-in-één-image en upgradebewijs-kandidaat).
+
+## 1.4.4 (niet gepubliceerd; zie 1.4.5)
 
 - **AV1-hercontrole van de bibliotheek op interleaving.** Nieuwe achtergrondtaak (`interleave.scan`,
   AV1-pagina › "Controleer AV1-bestanden" of `POST /api/v1/encoding/interleave/scan`) loopt alle

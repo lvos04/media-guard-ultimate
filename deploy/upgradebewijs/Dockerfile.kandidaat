@@ -14,7 +14,7 @@ USER root
 # bereiken van apps/core/pyproject.toml (>=3.2,<4; puur Python, libpq5 komt uit het archief). Let op: de AIO
 # installeert ze uit pyproject.toml zonder pin, dus de release kan een andere versie binnen dat bereik krijgen.
 # Zonder PostgreSQL zou de kandidaat op SQLite blijven en niets bewijzen.
-ARG POSTGRESQL_VERSION=18.6-0ubuntu0.26.04.1
+ARG POSTGRESQL_VERSION=18.7-0ubuntu0.26.04.1
 RUN set -eu; \
     mkdir -p /etc/postgresql-common; \
     echo 'create_main_cluster = false' > /etc/postgresql-common/createcluster.conf; \

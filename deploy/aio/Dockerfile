@@ -24,7 +24,7 @@ USER root
 # PostgreSQL 18 uit het Ubuntu 26.04-archief (ADR-0026, ontwerp MG-140 §2.1), versie vastgezet.
 # Geen standaardcluster: de bewaker maakt het cluster zelf in /config/core/postgres/18.
 ARG APT_MIRROR=
-ARG POSTGRESQL_VERSION=18.6-0ubuntu0.26.04.1
+ARG POSTGRESQL_VERSION=18.7-0ubuntu0.26.04.1
 RUN --mount=type=secret,id=ca_bundle,required=false \
     set -eu; APTOPT=""; cp -a /etc/apt/sources.list.d /tmp/apt-sources; \
     if [ -n "${APT_MIRROR}" ]; then sed -i "s|http://archive.ubuntu.com/ubuntu|${APT_MIRROR}|g; s|http://security.ubuntu.com/ubuntu|${APT_MIRROR}|g" /etc/apt/sources.list.d/*.sources; fi; \
