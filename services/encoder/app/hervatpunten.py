@@ -27,6 +27,13 @@ class Hervatfout(RuntimeError):
     """Een aan de job gebonden tussenresultaat kon niet worden bevestigd."""
 
 
+class Segmentfout(Hervatfout):
+    """Meten of controleren van beeldtijden faalde; de hervatpunten zelf blijven geldig.
+
+    MG-146: de uitvoerder valt hierop eenmalig terug op één gewone encode zonder hervatpunten
+    in plaats van de job te laten mislukken en de GPU-baan stil te laten staan."""
+
+
 @dataclass(frozen=True)
 class Fragment:
     beelden: int
@@ -152,9 +159,9 @@ def _probe(path: Path, timeout: float = 300) -> dict[str, Any]:
             timeout=timeout,
         )
     except subprocess.TimeoutExpired as exc:
-        raise Hervatfout("De beeldmeting van het hervatpunt duurde te lang") from exc
+        raise Segmentfout("De beeldmeting van het hervatpunt duurde te lang") from exc
     if result.returncode or result.stderr.strip():
-        raise Hervatfout("De beeldstroom van het hervatpunt kon niet volledig worden gelezen")
+        raise Segmentfout("De beeldstroom van het hervatpunt kon niet volledig worden gelezen")
     return dict(json.loads(result.stdout))
 
 
@@ -165,7 +172,7 @@ def _meet(path: Path, *, timeout: float = 300) -> Fragment:
     frames = int(stream["nb_read_frames"])
     start, end = float(stream["start_time"]), float(probe["format"]["duration"])
     if stream["codec_name"] != "av1" or frames < 1 or not (0 <= start < end < math.inf):
-        raise Hervatfout("Het fragment bevat geen volledig decodeerbare AV1-beelden")
+        raise Segmentfout("Het fragment bevat geen volledig decodeerbare AV1-beelden")
     with path.open("rb") as handle:
         os.fsync(handle.fileno())
         digest = hashlib.file_digest(handle, "sha256").hexdigest()
@@ -181,7 +188,13 @@ def _leesbaar(stderr: str, onderbroken: bool) -> bool:
 
 
 def _beeldtijden(path: Path, interval: list[str], *, onderbroken: bool = False,
-                 bronklok: bool = False, timeout: float = 300) -> list[float]:
+                 bronklok: bool = False, bron: bool = False,
+                 timeout: float = 300) -> list[float]:
+    """Beeldtijden van het eerste videospoor.
+
+    ``bron``: de bron is van derden (anime-/BD-rips geven bij het decoderen vaak onschuldige
+    meldingen als 'co located POCs unavailable' of 'Invalid NAL unit size'). Daar telt alleen
+    een geslaagde exitcode met meetbare tijden; bij onze eigen uitvoer blijft stderr streng."""
     try:
         result = subprocess.run(
             ["ffprobe", "-v", "error", "-threads", "1", "-select_streams", "v:0", *interval,
@@ -191,9 +204,9 @@ def _beeldtijden(path: Path, interval: list[str], *, onderbroken: bool = False,
             capture_output=True, text=True, timeout=timeout,
         )
     except subprocess.TimeoutExpired as exc:
-        raise Hervatfout("De controle van de laatste beeldtijden duurde te lang") from exc
-    if result.returncode or not _leesbaar(result.stderr, onderbroken):
-        raise Hervatfout("De laatste beeldtijden konden niet worden gecontroleerd")
+        raise Segmentfout("De controle van de laatste beeldtijden duurde te lang") from exc
+    if result.returncode or not (bron or _leesbaar(result.stderr, onderbroken)):
+        raise Segmentfout("De laatste beeldtijden konden niet worden gecontroleerd")
     prefix = "frame|best_effort_timestamp_time="
     try:
         regels = result.stdout.splitlines()
@@ -212,7 +225,7 @@ def _beeldtijden(path: Path, interval: list[str], *, onderbroken: bool = False,
             raise ValueError
         return tijden
     except ValueError as exc:
-        raise Hervatfout("De laatste beeldstroom bevat geen meetbare beeldtijd") from exc
+        raise Segmentfout("De laatste beeldstroom bevat geen meetbare beeldtijd") from exc
 
 
 @dataclass
@@ -283,9 +296,9 @@ class Hervatpunt:
         # Lees vanaf het eerste beeld zodat ook bij variabele beeldsnelheid de
         # bronpositie vaststaat. Extra pakketten vangen de decoderherordening op.
         bron = _beeldtijden(invoer, ["-read_intervals", f"%+#{start + len(tijden) + 32}"],
-                            bronklok=True, timeout=max(300, 2 * self.duur))
+                            bronklok=True, bron=True, timeout=max(300, 2 * self.duur))
         if not tijden or start >= len(bron):
-            raise Hervatfout("Geen aaneengesloten AV1-beelden op de verwachte bronpositie")
+            raise Segmentfout("Geen aaneengesloten AV1-beelden op de verwachte bronpositie")
         if not i:
             # De beeldtijd kan bij het coderen op een halve beeldperiode afronden.
             marge = (bron[1] - bron[0]) / 2 if len(bron) > 1 else 0.0
@@ -646,12 +659,12 @@ async def encode(
     if not await run([*mux[:-1], str(samengevoegd)]):
         return False
     timeout = max(300, 2 * duration)
-    bron = await asyncio.to_thread(_beeldtijden, invoer, [], timeout=timeout)
+    bron = await asyncio.to_thread(_beeldtijden, invoer, [], bron=True, timeout=timeout)
     resultaat = await asyncio.to_thread(_beeldtijden, samengevoegd, [], timeout=timeout)
     if not bron or len(resultaat) != len(bron) or any(
         abs((b - bron[0]) - (r - resultaat[0])) > 0.002
         for b, r in zip(bron, resultaat, strict=True)
     ):
-        raise Hervatfout("De beeldtijden van het samengevoegde resultaat wijken af van de bron")
+        raise Segmentfout("De beeldtijden van het samengevoegde resultaat wijken af van de bron")
     samengevoegd.replace(deel)
     return True

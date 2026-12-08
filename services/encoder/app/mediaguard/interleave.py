@@ -56,7 +56,7 @@ def controleer(settings: Settings, raw: str) -> dict[str, Any]:
                     "max_offset_s": None}
         raise
     voor = _stat(path)
-    uitslag = verificatie.controleer_interleaving(path, None, CONTROLE_TIMEOUT_S)
+    uitslag = verificatie.controleer_interleaving(path, None, CONTROLE_TIMEOUT_S, kop=True)
     status = STATUS[uitslag.status]
     toelichting = uitslag.toelichting
     if _stat(path) != voor:
