@@ -115,19 +115,34 @@ def _rij(ctx: AppContext, rid: int) -> dict[str, Any] | None:
     return rows[0] if rows else None
 
 
-def _zet(ctx: AppContext, rid: int, where: str = "", ruw: str = "", **velden: Any) -> int:
+def _zet(ctx: AppContext, rid: int, where: str = "", ruw: str = "", *,
+         where_args: tuple[Any, ...] = (), **velden: Any) -> int:
     kolommen = ",".join([f"{k}=?" for k in velden] + ([ruw] if ruw else []))
     return ctx.db.execute(f"UPDATE interleave_checks SET {kolommen},bijgewerkt_op=? "  # noqa: S608
-                          f"WHERE id=?{where}", (*velden.values(), utcnow(), rid))
+                          f"WHERE id=?{where}", (*velden.values(), utcnow(), rid, *where_args))
 
 
 # ── hercontrole ────────────────────────────────────────────────────────────────
+def scanvolgorde(ctx: AppContext) -> list[dict[str, Any]]:
+    """MG-146: eerst de eigen encodes (sinds 1.3.5 allemaal met hervatpunten, nieuwste eerst:
+    daar zat de fout), daarna de overige AV1-bestanden uit de bibliotheek, kleinste eerst
+    zodat series niet achter 4K-remuxen verdwijnen. Bestanden met een vaste uitkomst
+    volgen achteraan: nieuw werk gaat voor."""
+    return ctx.db.fetch_dicts(
+        "SELECT c.id FROM interleave_checks c LEFT JOIN lib_files f ON f.path=c.pad "
+        "AND f.instance_id=c.instance_id ORDER BY "
+        "CASE WHEN c.status IN ('ok','afwijkend') AND c.gescand_op IS NOT NULL THEN 1 ELSE 0 END, "
+        "CASE WHEN c.encoding_job_id IS NOT NULL THEN 0 ELSE 1 END, "
+        "CASE WHEN c.encoding_job_id IS NOT NULL THEN -c.encoding_job_id ELSE "
+        "COALESCE(f.size, 0) END, c.id")
+
+
 @jobs.job_handler(JOB_SCAN)
 async def _scan_job(jc: JobContext) -> dict[str, Any]:
     ctx = jc.app
     await asyncio.to_thread(bijwerken_kandidaten, ctx)
     _ruim_wees(ctx)
-    rijen = ctx.db.fetch_dicts("SELECT id FROM interleave_checks ORDER BY id")
+    rijen = scanvolgorde(ctx)
     client = get_encoder_client(ctx)
     gelezen = overgeslagen = 0
     for i, r in enumerate(rijen):
@@ -158,8 +173,12 @@ async def _scan_job(jc: JobContext) -> dict[str, Any]:
         nieuw = uitslag.get("status") if uitslag.get("status") in (
             "ok", "afwijkend", "onbeslist", "ontbrekend") else "onbeslist"
         # een gewijzigd bestand is een ander bestand: een oude hersteluitkomst geldt niet meer
-        _zet(ctx, rij["id"], " AND (herstel_status IS NULL OR herstel_status NOT IN "
-             "('wachtend','bezig'))", _WIS_KLAAR_TXN, status=nieuw,
+        # Race-vrij (MG-146): herstel loopt tijdens de scan. Schrijf alleen als de rij sinds
+        # het lezen niet is aangeraakt (herstel, wijziging): een verse uitkomst wordt nooit
+        # met verouderde scandata overschreven; de volgende scan beoordeelt hem opnieuw.
+        _zet(ctx, rij["id"], " AND bijgewerkt_op=? AND (herstel_status IS NULL OR "
+             "herstel_status NOT IN ('wachtend','bezig'))", _WIS_KLAAR_TXN,
+             where_args=(rij["bijgewerkt_op"],), status=nieuw,
              max_offset_s=uitslag.get("max_offset_s"),
              toelichting=str(uitslag.get("toelichting") or "")[:1000],
              bestandsgrootte=uitslag.get("size", st.size if st else None),
@@ -313,7 +332,8 @@ async def _repair_job(jc: JobContext) -> dict[str, Any]:
             # een onderbroken 'bezig' (herstart) eerst afmaken
             rows = ctx.db.fetch_dicts(
                 "SELECT * FROM interleave_checks WHERE herstel_status IN ('bezig','wachtend') "
-                "ORDER BY CASE WHEN herstel_status='bezig' THEN 0 ELSE 1 END, id LIMIT 1")
+                "ORDER BY CASE WHEN herstel_status='bezig' THEN 0 ELSE 1 END, "
+                "max_offset_s DESC NULLS LAST, id LIMIT 1")
             if not rows:
                 break
             rij = rows[0]
@@ -376,6 +396,17 @@ def _job_view(ctx: AppContext, job_type: str) -> dict[str, Any] | None:
     return job
 
 
+#: Vanaf zoveel seconden voorsprong is het bestand echt kapot voor een transcoder (1.4.2: 100-1400 s).
+ERNSTIG_S = 30.0
+
+
+def ernst(offset: Any) -> str | None:
+    """'ernstig' (>= 30 s: speelt niet goed af), 'licht' (5-30 s: speelt meestal gewoon)."""
+    if offset is None:
+        return None
+    return "ernstig" if float(offset) >= ERNSTIG_S else "licht"
+
+
 def overzicht(ctx: AppContext) -> dict[str, Any]:
     _ruim_wees(ctx)
     items = ctx.db.fetch_dicts(
@@ -384,6 +415,8 @@ def overzicht(ctx: AppContext) -> dict[str, Any]:
         "interleave_checks WHERE status IN ('afwijkend','onbeslist','ontbrekend') "
         "OR herstel_status IS NOT NULL ORDER BY CASE WHEN status='afwijkend' THEN 0 ELSE 1 END, "
         "max_offset_s DESC NULLS LAST, id LIMIT 1000")
+    for item in items:
+        item["ernst"] = ernst(item["max_offset_s"]) if item["status"] == "afwijkend" else None
     totaal = ctx.db.fetch_one("SELECT COUNT(*) AS n, COUNT(gescand_op) AS gescand "
                               "FROM interleave_checks")
     return {"telling": _telling(ctx), "totaal": int(totaal["n"]) if totaal else 0,
