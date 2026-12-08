@@ -75,3 +75,52 @@ def test_plan_afsluiten_stopt_alleen_geplande_items(client, ctx):
                             (plan,))[0] == "cancelled"
     assert client.post(f"/api/v1/optimization/plans/{plan}/close").status_code == 409
     assert client.post("/api/v1/optimization/plans/99999/close").status_code == 404
+
+
+def test_engine_committed_zonder_core_transactie_telt_niet_als_vervangen(ctx, monkeypatch):
+    """B2: net als _volg_engine: conflict_review, geen 'committed' (canary, AV1-lijsten)."""
+    import asyncio
+
+    from mediaguard.encoding import service
+
+    class Engine:
+        async def get_job(self, _eid):
+            return {"status": "committed", "progress": 100}
+
+    monkeypatch.setattr(service, "get_encoder_client", lambda _ctx: Engine())
+    jid = _job(ctx, "queued")
+    vooraf = ctx.db.fetch_one("SELECT COUNT(*) FROM encoding_jobs WHERE status='committed'")[0]
+    res = asyncio.run(service.sync_job(ctx, jid))
+    assert res["status"] == "conflict_review" and not res.get("transaction_id")
+    assert "geen vervanging" in res["error"]
+    assert ctx.db.fetch_one(
+        "SELECT COUNT(*) FROM encoding_jobs WHERE status='committed'")[0] == vooraf
+    assert ctx.db.fetch_one(
+        "SELECT COUNT(*) FROM audit_events WHERE action='encoding.engine_afgesloten' "
+        "AND target_id=?", (str(jid),))[0] == 1
+
+
+async def test_afgesloten_item_blijft_afgesloten_tijdens_een_lopende_batch(ctx, monkeypatch):
+    """K1: het slot-UPDATE van run_batch overschrijft geen intussen 'closed' item."""
+    from mediaguard.db import dumps
+    from mediaguard.optimization import runner
+
+    plan = _plan(ctx)
+    item = ctx.db.execute_insert(
+        "INSERT INTO optimization_items(plan_id,priority,instance_id,media_kind,provider_id,"
+        "title,path,size,action,bucket,reason_nl,est_bytes,est_saving_bytes,context_json,status)"
+        " VALUES (?,5,'sonarr-anime','episode_file','1','t','/m/a.mkv',10,'av1','av1','r',0,0,?,"
+        "'planned')", (plan, dumps({"series_id": 1})))
+    ctx.config.set("global", "", "resources.encodes_gpu", 1, "t")
+    monkeypatch.setattr(runner, "in_window", lambda _ctx: True)
+    monkeypatch.setattr(runner, "limits_state", lambda _ctx: {
+        "searches_last_hour": 0, "bytes_today": 0, "active_encodes": 0,
+        "active_downloads": 0, "staging_free_bytes": 10**15})
+
+    async def submit_en_sluit(_ctx, **kw):
+        _ctx.db.execute("UPDATE optimization_items SET status='closed' WHERE id=?", (item,))
+        return {"id": 9, "status": "queued", "lane": "gpu"}
+
+    monkeypatch.setattr(runner.enc, "submit", submit_en_sluit)
+    await runner.run_batch(ctx, plan)
+    assert _status(ctx, item) == "closed"

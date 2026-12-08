@@ -37,7 +37,7 @@ export function LibraryOptimize({ params }: { params: URLSearchParams }) {
   useCoreEvents("optimization", () => { void plan.reload(); void plans.reload(); });
   const { run, pending } = useAction();
   const [confirm, setConfirm] = useState(false);
-  const [confirmClose, setConfirmClose] = useState(false);
+  const [confirmClose, setConfirmClose] = useState<number | null>(null);
   const filters = {
     instance_ids: params.get("instance") ? [params.get("instance") as string] : [],
     media_types: params.get("type") ? [params.get("type") as string] : [],
@@ -57,7 +57,7 @@ export function LibraryOptimize({ params }: { params: URLSearchParams }) {
         footer={p ? <><span>{t("migration.planMeta", { id: p.id, status: disp?.status_nl ?? planStatus(p.status, locale), at: dateTime(p.created_at) })}</span><span className="row">
           {p.status === "running" ? <Button size="sm" pending={pending === "pause"} onClick={() => void run("pause", "post", `/optimization/plans/${p.id}/pause`, {}, t("toast.saved")).then(() => plan.reload())}>{t("action.pause")}</Button> : null}
           {p.status === "paused" ? <Button size="sm" pending={pending === "resume"} onClick={() => void run("resume", "post", `/optimization/plans/${p.id}/resume`, {}, t("toast.saved")).then(() => plan.reload())}>{t("action.resume")}</Button> : null}
-          {p.status === "running" || p.status === "paused" ? <Button size="sm" variant="danger" disabled={!can("operator")} data-testid="plan-close" onClick={() => setConfirmClose(true)}>{t("plan.close")}</Button> : null}
+          {p.status === "running" || p.status === "paused" ? <Button size="sm" variant="danger" disabled={!can("operator")} data-testid="plan-close" onClick={() => setConfirmClose(p.id)}>{t("plan.close")}</Button> : null}
           <Button size="sm" variant="primary" icon={Zap} disabled={!can("operator") || !(disp?.can_start ?? p.status === "dry_run") || actionable === 0} onClick={() => setConfirm(true)}>{t("migration.startOptimize")}</Button>
         </span></> : undefined}>
         <ResourceView resource={plan} endpoint="GET /api/v1/optimization/plan" empty={null}>
@@ -92,15 +92,16 @@ export function LibraryOptimize({ params }: { params: URLSearchParams }) {
               <thead><tr><th>#</th><th>{t("library.col.status")}</th><th className="num">{t("dialog.impactCount")}</th><th>{t("jobs.created")}</th><th /></tr></thead>
               <tbody>{rows.map((r) => (
                 <tr key={r.id}><td className="cell-primary num">#{r.id}</td><td data-label={t("library.col.status")}><StatusChip tone={r.status === "running" ? "accent" : r.status === "completed" ? "success" : "neutral"}>{planStatus(r.status, locale)}</StatusChip></td><td data-label={t("dialog.impactCount")} className="num">{num(r.item_count)}</td><td data-label={t("jobs.created")}>{dateTime(r.created_at)}</td>
-                  <td><a className="link-more" href={`/api/v1/optimization/plans/${r.id}/export`}>{t("migration.export")}</a></td></tr>
+                  <td><a className="link-more" href={`/api/v1/optimization/plans/${r.id}/export`}>{t("migration.export")}</a>
+                    {r.status === "running" || r.status === "paused" ? <Button size="sm" variant="danger" disabled={!can("operator")} data-testid={`plan-close-${r.id}`} onClick={() => setConfirmClose(r.id)}>{t("plan.close")}</Button> : null}</td></tr>
               ))}</tbody>
             </table>
           )}
         </ResourceView>
       </Card>
-      <DangerDialog open={confirmClose} onClose={() => setConfirmClose(false)} pending={pending === "close"} title={t("plan.closeTitle", { id: p?.id ?? 0 })} description={t("plan.closeBody")}
+      <DangerDialog open={confirmClose !== null} onClose={() => setConfirmClose(null)} pending={pending === "close"} title={t("plan.closeTitle", { id: confirmClose ?? 0 })} description={t("plan.closeBody")}
         confirmLabel={t("plan.close")}
-        onConfirm={() => { if (p) void run("close", "post", `/optimization/plans/${p.id}/close`, {}, t("plan.closed")).then(() => { setConfirmClose(false); void plan.reload(); void plans.reload(); }); }} />
+        onConfirm={() => { if (confirmClose !== null) void run("close", "post", `/optimization/plans/${confirmClose}/close`, {}, t("plan.closed")).then(() => { setConfirmClose(null); void plan.reload(); void plans.reload(); }); }} />
       <DangerDialog open={confirm} onClose={() => setConfirm(false)} icon={Zap} pending={pending === "run"} title={t("migration.optimizeConfirmTitle", { count: num(actionable) })} description={t("migration.optimizeConfirmBody")}
         impact={[{ label: t("plan.av1Count"), value: num(p?.summary.AV1 ?? 0) }, { label: t("plan.saves"), value: p ? `± ${bytes(Math.abs(p.forecast.estimated_savings_bytes ?? 0))}` : "—" }, { label: t("migration.peakCache"), value: p ? bytes(p.forecast.staging_total_needed_bytes) : "—" }]}
         facts={[{ label: t("dialog.rollback"), value: t("migration.optimizeRollback") }]}

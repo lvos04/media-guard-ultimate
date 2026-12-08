@@ -135,7 +135,7 @@ async def sync_instance(ctx: AppContext, instance_id: str, *,
     try:
         if inst.app == "sonarr":
             counts = await _sync_sonarr(ctx, instance_id, marker, full=full)
-            if full and not counts.get("failed_items"):
+            if full:  # ook bij partial: een falende serie maakt niet elke sync volledig
                 ctx.state_set(f"library_full_sync:{instance_id}", {"at": utcnow()})
         else:
             counts = await _sync_radarr(ctx, instance_id, marker)  # altijd volledig

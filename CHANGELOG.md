@@ -14,7 +14,10 @@
   tot 8 keer verder dan de eerste batch, zodat GPU-werk achter CPU-werk aan de beurt komt.
 - **Plan afsluiten** (`POST /api/v1/optimization/plans/{id}/close`, knop "Plan afsluiten" met
   bevestiging, NL en EN): nog niet verstuurde items worden "afgesloten"; verstuurde zoekopdrachten,
-  lopende en afgeronde encodes en alle media blijven ongemoeid.
+  lopende en afgeronde encodes en alle media blijven ongemoeid. De knop staat ook per lopend of
+  gepauzeerd plan in de plannentabel (dus ook voor een ouder plan).
+- **Encoder meldt "geplaatst" zonder vervanging door MediaGuard:** zo'n job gaat naar "Ter
+  beoordeling" en telt niet mee als vervangen (canary, AV1-lijsten); de baanplek komt wel vrij.
 - **Hervatten gepauzeerd: "De laatste beeldtijden konden niet worden gecontroleerd".** De controle
   las de bron met een strenge stderr-eis: elke decodeermelding van de bron (anime- en BD-rips
   geven er onschuldige, zoals ontbrekende POC's of ongeldige NAL-groottes) telde als fout, ook bij
@@ -25,7 +28,8 @@
   Niet op echte Arc-hardware getoetst; de oorzaak is afgeleid uit de code en met echte ffmpeg
   nagebootst, zie het bouwrapport.
 - **Interleave-hercontrole veel sneller:** de bibliotheekscan leest alleen het begin van het
-  bestand (32 MiB; bij een afwijking door tot het beeld is ingelopen, hooguit 256 MiB) in plaats van
+  bestand (32 MiB; zolang beeld en geluid dan meer dan 5 s uit elkaar lopen door tot het gat is
+  ingelopen, hooguit 256 MiB, dan afgekeurd met het open gat als ondergrens) in plaats van
   alle pakketkoppen van een 4K-bestand. Volgorde: eerst eigen encodes (nieuwste eerst), dan de
   overige AV1-bestanden van klein naar groot.
 - **Herstel tijdens de scan:** de knoppen "Herstel" en "Herstel alles" blijven aan terwijl de scan

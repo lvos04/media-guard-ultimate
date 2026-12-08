@@ -194,7 +194,7 @@ def _beeldtijden(path: Path, interval: list[str], *, onderbroken: bool = False,
 
     ``bron``: de bron is van derden (anime-/BD-rips geven bij het decoderen vaak onschuldige
     meldingen als 'co located POCs unavailable' of 'Invalid NAL unit size'). Daar telt alleen
-    een geslaagde exitcode met meetbare tijden; bij onze eigen uitvoer blijft stderr streng."""
+    exitcode 0 met meetbare tijden; bij onze eigen uitvoer blijft stderr streng."""
     try:
         result = subprocess.run(
             ["ffprobe", "-v", "error", "-threads", "1", "-select_streams", "v:0", *interval,

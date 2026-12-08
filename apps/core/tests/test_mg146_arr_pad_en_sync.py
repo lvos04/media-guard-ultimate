@@ -229,3 +229,22 @@ async def test_radarr_film_opnieuw_gedownload_wordt_via_film_gevonden(client, ct
     assert (rij["status"], rij["provider_id"]) == ("ok", "99")
     assert str(heel) not in _per_pad(ctx) and str(nieuw) in nep.gecontroleerd
     assert gezien == ["rootfolder", "moviefile/78", "moviefile"]
+
+
+async def test_partial_volledige_sync_zet_de_marker_ook(ctx, monkeypatch):  # noqa: F811
+    """I2: een serie die blijft falen (partial) maakt niet elke incrementele sync volledig."""
+    _instanties(ctx)
+    ctx.state_set("library_full_sync:sonarr-series", {"at": _uur(-30)})
+
+    async def nep_sonarr(ctx_, iid, marker, *, full=True):  # type: ignore[no-untyped-def]
+        return {"failed_items": ["serie 1"]}
+
+    async def nep_meta(ctx_, iid):  # type: ignore[no-untyped-def]
+        return {}
+
+    monkeypatch.setattr(libsync, "_sync_sonarr", nep_sonarr)
+    monkeypatch.setattr("mediaguard.instances.service.refresh_metadata", nep_meta)
+    await libsync.sync_instance(ctx, "sonarr-series", refresh_wanted=False, full=True)
+    assert ctx.db.fetch_one("SELECT status FROM library_sync_runs ORDER BY id DESC")[0] == "partial"
+    assert libsync._full_due(ctx, "sonarr-series") is False
+    assert libsync._full_gemist(ctx, "sonarr-series") is False

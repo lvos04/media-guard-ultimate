@@ -81,3 +81,48 @@ def test_kopscan_leest_niet_het_hele_bestand(bestanden, monkeypatch):
     verificatie.controleer_interleaving(bestanden["goed"], None, 60, kop=True)
     assert gelezen and max(p for p in gelezen if p is not None) < 40 << 20 < (
         bestanden["goed"].stat().st_size)
+
+
+def _ac3_bron(tmp: Path, lengte: int) -> tuple[Path, Path]:
+    beeld, geluid = tmp / "b.mkv", tmp / "a.ac3"
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                    f"testsrc2=size=320x180:rate=24:duration={lengte}", "-c:v", "mpeg4",
+                    "-b:v", "300k", "-g", "24", str(beeld)], check=True, timeout=600)
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                    f"sine=d={lengte}", "-c:a", "ac3", "-b:a", "640k", str(geluid)],
+                   check=True, timeout=300)
+    return beeld, geluid
+
+
+def _kapot_mux(tmp: Path, lengte: int) -> Path:
+    """1.4.2-mux: geluid met bijlage eerst helemaal gelezen, dan pas beeld (AC3 640k)."""
+    beeld, geluid = _ac3_bron(tmp, lengte)
+    font = tmp / "f.ttf"
+    font.write_text("x")
+    met = tmp / "a2.mka"
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(geluid), "-attach",
+                    str(font), "-metadata:s:t", "mimetype=application/x-truetype-font",
+                    "-c", "copy", str(met)], check=True, timeout=120)
+    uit = tmp / "kapot.mkv"
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(beeld), "-i", str(met),
+                    "-map", "0:v", "-map", "1:a", "-map", "1:t", "-c", "copy", str(uit)],
+                   check=True, timeout=300)
+    return uit
+
+
+def test_ac3_met_beeldpakket_vooraan_wordt_door_kop_en_volledig_afgekeurd(tmp_path):
+    """B1: 600 s AC3 640k = ~48 MB geluid na het eerste beeldpakket (> 32 MiB)."""
+    uit = _kapot_mux(tmp_path, 600)
+    assert uit.stat().st_size > 40 << 20
+    for kop in (True, False):
+        uitslag = verificatie.controleer_interleaving(uit, None, 120, kop=kop)
+        assert uitslag.status == verificatie.AFGEKEURD, (kop, uitslag)
+        assert uitslag.max_voorsprong > 30, (kop, uitslag)
+
+
+def test_gat_van_zes_seconden_wordt_door_kop_en_volledig_afgekeurd(tmp_path):
+    uit = _kapot_mux(tmp_path, 17)  # de muxer buffert ~10 s: gat ~7 s
+    for kop in (True, False):
+        uitslag = verificatie.controleer_interleaving(uit, None, 120, kop=kop)
+        assert uitslag.status == verificatie.AFGEKEURD, (kop, uitslag)
+        assert 5 < uitslag.max_voorsprong < 9, (kop, uitslag)

@@ -442,7 +442,8 @@ async def run_batch(ctx: AppContext, plan_id: int) -> dict[str, Any]:
             status = "kept_info"
             result["reason"] = "Bestand blijft staan; MediaGuard vervangt alleen bij sterk bewijs"
         ctx.db.execute(
-            "UPDATE optimization_items SET status=?, result_json=?, started_at=? WHERE id=?",
+            "UPDATE optimization_items SET status=?, result_json=?, started_at=? WHERE id=? "
+            "AND status='planned'",  # een intussen afgesloten item blijft afgesloten
             (status, dumps(result), utcnow(), item["id"]))
         processed += 1
     remaining = ctx.db.fetch_one(
