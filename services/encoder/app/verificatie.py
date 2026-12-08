@@ -371,8 +371,9 @@ def controleer_interleaving(path: Path, duration: float | None = None,
     hoogste = {True: -math.inf, False: -math.inf}  # hoogste beeld-/geluidstijd tot nu toe
     slechtste, reden, vorige_pos = 0.0, "", -1
     afgekapt = False
-    stroom = _pakketten_op_schijf(path, max(timeout, duration or 0))
+    stroom = None
     try:
+        stroom = _pakketten_op_schijf(path, max(timeout, duration or 0))
         for pos, beeld, t in stroom:
             if pos is not None:
                 if pos < vorige_pos:
@@ -398,7 +399,8 @@ def controleer_interleaving(path: Path, duration: float | None = None,
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         return Interleavecontrole(ONBESLIST, f"pakketvolgorde niet leesbaar ({exc})")
     finally:
-        stroom.close()  # stopt ffprobe meteen bij een vroege stop
+        if hasattr(stroom, "close"):
+            stroom.close()  # stopt ffprobe meteen bij een vroege stop
     if kop:
         reden = (reden + "; ondergrens: gemeten aan het begin van het bestand") if (
             afgekapt and reden) else reden

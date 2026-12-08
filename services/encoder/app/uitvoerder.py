@@ -2038,6 +2038,8 @@ async def run_job(
                         raise _step_failed(database, job_id, "encoderproces faalde")
                     return gelukt
                 except hervatpunten.Segmentfout as exc:
+                    if hervatpunten.heeft_oud_deel(cache_dir, None):
+                        raise  # een oud (1.2.2) deelbestand blijft bewaard: pauzeren
                     # MG-146: een mislukte beeldtijdcontrole mag de GPU-baan niet blijvend
                     # pauzeren. Eenmalig één gewone encode zonder hervatpunten; alle
                     # verificaties (VMAF, keyframes, interleave) volgen daarna ongewijzigd.
