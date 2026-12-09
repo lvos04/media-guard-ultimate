@@ -93,7 +93,7 @@ export function Card({ title, icon: Icon, sub, actions, children, className, bod
   /** Aantal items, zichtbaar in de kop ook als de lijst is ingeklapt. */
   count?: number;
 }) {
-  const { t } = useI18n();
+  const { t, num } = useI18n();
   const autoId = useId();
   const headingId = id ?? `card-${autoId}`;
   const panelId = `${headingId}-panel`;
@@ -114,10 +114,11 @@ export function Card({ title, icon: Icon, sub, actions, children, className, bod
             <h2 className="card-title flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-lg font-semibold leading-snug" id={headingId}>
               {Icon ? <Icon className="ico size-5 shrink-0 text-muted-foreground" aria-hidden="true" /> : null}{title}
               {sub ? <span className="card-sub text-sm font-normal text-muted-foreground">{sub}</span> : null}
-              {count !== undefined ? <span className="card-count text-sm font-normal text-muted-foreground" data-testid="card-count">({count})</span> : null}
+              {count !== undefined ? <span className="card-count text-sm font-normal text-muted-foreground" data-testid="card-count">({num(count)})</span> : null}
             </h2>
           ) : <span />}
-          {actions || toggle ? <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">{actions}{toggle}</div> : null}
+          {/* ingeklapt: geen acties of filters op een lijst die niet in beeld is */}
+          {actions || toggle ? <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">{toggle && collapsed ? null : actions}{toggle}</div> : null}
         </div>
       ) : null}
       {/* foutgrens per paneel: een kapot onderdeel toont een melding met 'Opnieuw proberen' */}

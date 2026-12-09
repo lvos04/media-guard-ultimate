@@ -14,7 +14,7 @@ import { DownloadHealth } from "@/components/mg/download-health";
 import { DownloadRecovery } from "@/components/mg/download-recovery";
 import { KpiCard } from "@/components/mg/domain";
 import { JobsHistory } from "@/components/mg/jobs-history";
-import { Button, Card, InlineState, PageHeader, Progress, StatusChip, Tabs, type Tone } from "@/components/mg/primitives";
+import { Button, Card, CollapseAllButtons, InlineState, PageHeader, Progress, StatusChip, Tabs, type Tone } from "@/components/mg/primitives";
 import { ErrorState, StateView } from "@/components/mg/states";
 import { useToast } from "@/components/mg/toast";
 import { useAction } from "@/lib/api/actions";
@@ -98,7 +98,7 @@ function parseTimeLeft(value: string | null): number | null {
 }
 
 function Section({ k, title, icon, count, children }: { k: string; title: string; icon: LucideIcon; count?: number; children: ReactNode }) {
-  return <Card title={title} icon={icon} sub={count ? String(count) : undefined} flush collapsible={`activiteit.${k}`}>{children}</Card>;
+  return <Card title={title} icon={icon} count={count} flush collapsible={`activiteit.${k}`}>{children}</Card>;
 }
 
 function Empty({ children }: { children: ReactNode }) {
@@ -278,7 +278,7 @@ function ActivityTabs() {
   if (moved) return <StateView kind="loading" />;
   return (
     <div className="stack" data-testid="activity-root">
-      <PageHeader title={t("activity.title")} sub={t("activity.sub")} />
+      <PageHeader title={t("activity.title")} sub={t("activity.sub")} actions={<CollapseAllButtons />} />
       <Tabs variant="chips" label={t("activity.title")} value={tab} onSelect={go} items={[
         { value: "nu", label: t("activity.tab.now") }, { value: "problemen", label: t("activity.tab.problems") }, { value: "downloads", label: t("dl.tab") }, { value: "gebeurd", label: t("happened.tab") }, { value: "geschiedenis", label: t("activity.tab.history") },
       ]} />
@@ -470,7 +470,7 @@ function ProblemsView() {
       <AttentionList items={waiting} onChange={() => void attention.reload()} />
       <DismissedNote count={attention.data?.dismissed} onChange={() => void attention.reload()} />
       {errorGroups.data?.groups?.length ? (
-        <Section k="activity.problems.errors" title={t("activity.problems.errors", { count: errorGroups.data.total })} icon={OctagonX} count={errorGroups.data.total}>
+        <Section k="activity.problems.errors" title={t("activity.problems.errors")} icon={OctagonX} count={errorGroups.data.total}>
           <div className="stack-sm" data-testid="problems-errors">{errorGroups.data.groups.map((g) => (
             // de link staat naast de summary, niet erin (axe nested-interactive)
             <div key={g.key} className="problem-group">

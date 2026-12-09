@@ -39,9 +39,11 @@ export function setAllCollapsed(on: boolean): void {
 }
 
 const subscribe = (cb: () => void) => {
+  // ander tabblad schreef (of wiste alles: key null): cache legen zodat de snapshot opnieuw uit localStorage leest
+  const onStorage = (e: StorageEvent) => { if (e.key === KEY || e.key === null) { cache = null; cb(); } };
   window.addEventListener(EVENT, cb);
-  window.addEventListener("storage", cb);
-  return () => { window.removeEventListener(EVENT, cb); window.removeEventListener("storage", cb); };
+  window.addEventListener("storage", onStorage);
+  return () => { window.removeEventListener(EVENT, cb); window.removeEventListener("storage", onStorage); };
 };
 
 /** [ingeklapt, wijzig]; standaard uitgeklapt. De sectie meldt zich aan voor "Alles inklappen". */

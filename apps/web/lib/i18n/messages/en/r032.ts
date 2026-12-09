@@ -46,7 +46,7 @@ export const en: Record<keyof typeof nl, string> = {
   "twins.removed": "{path} was removed",
   "quarantine.use": "Use quarantine",
   "quarantine.useDone": "Originals are kept again",
-  "activity.problems.errors": "Errors ({count})",
+  "activity.problems.errors": "Errors",
   "activity.dl.import": "Import",
   "activity.dl.imported": "Import confirmed",
   "activity.dl.importPending": "Import still running; MediaGuard checks shortly whether it worked",
