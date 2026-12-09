@@ -94,7 +94,7 @@ export function InterleaveRepair() {
 
   return (
     <section id="interleave" style={{ marginBottom: 16 }} aria-label={t("interleave.title")} data-testid="interleave-repair">
-      <Card title={<>{t("interleave.title")}{deviating ? <> <span className="chip">{num(deviating)}</span></> : null}</>} icon={AudioLines} flush
+      <Card title={<>{t("interleave.title")}{deviating ? <> <span className="chip">{num(deviating)}</span></> : null}</>} icon={AudioLines} flush collapsible="av1.interleave"
         tone={deviating > 0 ? "warning" : undefined}
         actions={operator ? (
           <span style={{ display: "inline-flex", gap: 6, flexWrap: "wrap" }}>

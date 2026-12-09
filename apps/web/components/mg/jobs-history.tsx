@@ -80,7 +80,7 @@ function Jobs({ basePath }: { basePath: string }) {
       {tab === "jobs" ? (
         <div className="grid">
           <div className={openId ? "span-7" : "span-12"}>
-            <Card title={t("jobs.tab.jobs")} icon={Activity} flush actions={<>
+            <Card title={t("jobs.tab.jobs")} icon={Activity} flush collapsible="jobs.history" actions={<>
               <select className="select" style={{ width: "auto" }} aria-label={t("library.col.status")} value={status} onChange={(e) => { setLimit(PAGE); set("status", e.target.value === "problems" ? "" : e.target.value); }} data-testid="history-status">
                 <option value="problems">{t("history.problems7d")}</option>
                 <option value="all">{t("jobs.allStatuses")}</option>
@@ -179,7 +179,7 @@ function EventsFeed() {
   useEffect(() => setLiveRows([]), [recent.data]);
   const all = [...liveRows.map((e, i) => ({ id: e.id ?? -i, topic: e.topic, instance_id: e.instance_id ?? null, payload: e.payload, ts: e.ts ?? new Date().toISOString() })), ...(recent.data ?? [])];
   return (
-    <Card title={t("jobs.tab.events")} icon={Radio} sub={t(`live.${live}`)} flush>
+    <Card title={t("jobs.tab.events")} icon={Radio} sub={t(`live.${live}`)} flush collapsible="jobs.events" count={all.length}>
       <ResourceView resource={recent} endpoint="GET /api/v1/events/recent" isEmpty={() => all.length === 0} empty={<StateView kind="empty" compact />}>
         {() => (
           <div className="table-wrap" style={{ maxHeight: 640 }}>
