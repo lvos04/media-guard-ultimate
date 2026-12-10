@@ -30,19 +30,19 @@ sys.modules["kopie_herkomst"] = kh  # dataclasses zoeken hun module op
 _spec.loader.exec_module(kh)
 
 #: bron-commits in lvos04/ai-server-manager (branch ccr-c133d7a0-kuz1cv); de twee sets hebben
-#: elk een eigen pin. Contract 1.4 met het poolleesrecht voor MediaGuard:
-CONTRACT_BRON_COMMIT = "02f65746d30a29e192bc27343a33b32b9152aabd"
+#: elk een eigen pin. Contract 1.4 met het poolleesrecht voor MediaGuard en het blok model_app:
+CONTRACT_BRON_COMMIT = "59e30bf8adae4b8fb97fca3d98ae234c9efb7a0d"
 #: Peil 1.1.1 (ongewijzigd sinds de review van contract 1.3):
 PEIL_BRON_COMMIT = "0a7143bc0a94ed5317a9655fa785e73a1fb07ba1"
 CONTRACT_SHA256 = {
     "docs/platform-v2/PLATFORM_CONTRACTEN.md": (
-        "1976152f65827308789aeb921b0d496927d5afba4858d35de5e25e9c6da7211b"
+        "bdf7c0db1427988625d4f89861c96d92918142ce022102139a6945adb8f96c38"
     ),
     "docs/platform-v2/CONTRACT_1.3_CONFORMITEIT.md": (
         "b5ebba073a8fe8beb715d58e6760feae38e33ad445956d107e64840133dd7924"
     ),
     "docs/platform-v2/CONTRACT_1.4_CONFORMITEIT.md": (
-        "d5fcd7cb477e96bb892f1f429ece9d3e8872cc0dc4dd926d02cf3879ae929112"
+        "416fc2f6312eaa34c5e5d06d9ea2a0ff22ac92cb47759d4d5a35c3f20377bd22"
     ),
 }
 PEIL_VERSIE = "1.1.1"

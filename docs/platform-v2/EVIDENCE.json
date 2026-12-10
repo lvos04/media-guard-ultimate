@@ -275,9 +275,9 @@
   "validatie": "Unit-getest",
   "bewijs": "docs/platform-v2/HERKOMST.json, apps/core/tests/test_kopie_herkomst.py::test_contract_14_is_byte_gelijk_aan_de_gepinde_bron en scripts/kopie-herkomst.py.",
   "blokkade": "",
-  "opmerking": "Contract 1.4 en de conformiteitslijst zijn bytegelijk aan Hub-commit 02f65746d30a29e192bc27343a33b32b9152aabd. De afzonderlijke SHA-256-waarden zijn gecontroleerd.",
+  "opmerking": "Contract 1.4 (met het blok model_app) en de conformiteitslijsten zijn bytegelijk aan Hub-commit 59e30bf8adae4b8fb97fca3d98ae234c9efb7a0d (Gate P5, G-35). De afzonderlijke SHA-256-waarden zijn gecontroleerd.",
   "repo": "media-guard-ultimate",
-  "bijgewerkt": "2026-11-27"
+  "bijgewerkt": "2026-12-10"
  },
  {
   "id": "C1.4-MGU-01",
