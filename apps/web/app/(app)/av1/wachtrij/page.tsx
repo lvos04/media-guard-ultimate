@@ -9,7 +9,7 @@ import { JobDrawer, JobStatusChip } from "@/components/av1/job-drawer";
 import { errorText, fileName, folderOf, useEncoder } from "@/components/av1/use-encoder";
 import { phaseOf, phaseLabel } from "@/components/av1/workers";
 import { DangerDialog } from "@/components/mg/domain";
-import { Button, Card, InlineState, Progress, Segmented, StatusChip } from "@/components/mg/primitives";
+import { Button, Card, CollapseAllButtons, InlineState, Progress, Segmented, StatusChip } from "@/components/mg/primitives";
 import { StateView } from "@/components/mg/states";
 import { useToast } from "@/components/mg/toast";
 import { mutation } from "@/lib/api";
@@ -187,6 +187,7 @@ function QueuePage() {
           <option value="">{t("av1.queue.allEncoders")}</option><option value="av1_qsv">av1_qsv</option><option value="libsvtav1">libsvtav1</option>
         </select>
         <span className="t-3" style={{ fontSize: 14 }}>{t("av1.queue.count", { count: num(total) })}</span>
+        <CollapseAllButtons />
       </div>
 
       {report ? (
@@ -208,7 +209,7 @@ function QueuePage() {
       ) : null}
 
       {status === "mislukt" && errors.data?.groepen.length ? (
-        <Card title={t("av1.queue.errorGroups")} sub={t("av1.queue.errorGroupsSub")} flush>
+        <Card title={t("av1.queue.errorGroups")} sub={t("av1.queue.errorGroupsSub")} flush collapsible="av1.errorGroups" count={errors.data.groepen.length}>
           <div className="list">
             {errors.data.groepen.map((g) => (
               <div className="list-row" key={`${g.foutsoort}:${g.fout}`}>
@@ -221,7 +222,7 @@ function QueuePage() {
         </Card>
       ) : null}
 
-      <Card title={t("av1.queue.title")} flush
+      <Card title={t("av1.queue.title")} flush collapsible="av1.queue" count={total}
         actions={supersededCount ? <Button size="sm" variant="ghost" onClick={() => setShowSuperseded((v) => !v)}>{showSuperseded ? t("av1.queue.hideSuperseded") : t("av1.queue.showSuperseded")}</Button> : undefined}>
         {supersededCount && !showSuperseded ? <div className="card-body t-3" style={{ fontSize: 14, paddingBottom: 0 }} data-testid="superseded-note">{t("av1.queue.superseded", { count: num(supersededCount) })}</div> : null}
         {chosen.length && can("operator") ? (

@@ -212,4 +212,8 @@ export const nl = {
 
   "offline.pageTitle": "MediaGuard-core niet bereikbaar",
   "offline.pageBody": "De webinterface draait, maar de core-API op de server reageert niet. Controleer in TrueNAS of de app ‘mediaguard-core’ draait.",
+  "collapse.collapse": "Inklappen",
+  "collapse.expand": "Uitklappen",
+  "collapse.all": "Alles inklappen",
+  "collapse.none": "Alles uitklappen",
 };

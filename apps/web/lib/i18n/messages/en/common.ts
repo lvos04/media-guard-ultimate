@@ -201,4 +201,8 @@ export const en: Record<keyof typeof nl, string> = {
   "keyboard.rows": "Next / previous row",
   "offline.pageTitle": "MediaGuard core unreachable",
   "offline.pageBody": "The web interface is running, but the core API on the server is not responding. Check in TrueNAS that the ‘mediaguard-core’ app is running.",
+  "collapse.collapse": "Collapse",
+  "collapse.expand": "Expand",
+  "collapse.all": "Collapse all",
+  "collapse.none": "Expand all",
 };

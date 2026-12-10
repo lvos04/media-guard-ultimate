@@ -25,7 +25,7 @@ export function QuarantineOrphans({ className = "span-6" }: { className?: string
   const leftCount = r?.left ?? left.length;
   const leftBytes = r?.left_bytes ?? left.reduce((s, o) => s + (o.size ?? o.bytes ?? 0), 0);
   return (
-    <Card id="quarantaine-wezen" className={className} title={t("orphans.title")} icon={FolderX} sub={r?.checked_at ? t("orphans.checkedAt", { when: dateTime(r.checked_at) }) : undefined}>
+    <Card id="quarantaine-wezen" className={className} title={t("orphans.title")} icon={FolderX} collapsible="quarantaine.wezen" count={leftCount} sub={r?.checked_at ? t("orphans.checkedAt", { when: dateTime(r.checked_at) }) : undefined}>
       <div data-testid="quarantine-orphans" className="stack-sm">
         {res.loading && !r ? <StateView kind="loading" compact />
           : res.error && !r ? <InlineState tone="warning">{res.error.message}</InlineState>

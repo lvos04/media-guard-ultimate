@@ -254,7 +254,7 @@ export default function QuarantinePage() {
       ) : null}
 
       <div className="stack">
-        <Card title={t("quarantine.items")} icon={ArchiveRestore} flush actions={selected.size ? <>
+        <Card title={t("quarantine.items")} icon={ArchiveRestore} flush collapsible="quarantaine.items" count={items.data?.length} actions={selected.size ? <>
           <span className="t-2" style={{ fontSize: 14 }}>{t("table.selected", { count: selected.size })}</span>
           <Button size="sm" icon={RotateCcw} disabled={!can("operator")} onClick={() => setRestore((items.data ?? []).filter((i) => selected.has(i.id) && i.status === "restorable"))}>{t("quarantine.restore")}</Button>
           <Button size="sm" variant="danger" icon={Trash2} disabled={!can("admin")} onClick={() => void startBulkDelete()} data-testid="bulk-delete">{t("quarantine.deleteSelected")}</Button>

@@ -6,7 +6,7 @@
 // toegankelijke namen veranderen niet.
 import * as DialogPrimitive from "@radix-ui/react-dialog";
 import {
-  Check, ChevronRight, CircleCheck, CircleHelp, CirclePause, ClockAlert, Copy, Info, Link2, Link2Off, Loader, LoaderCircle, Lock, OctagonX,
+  Check, ChevronDown, ChevronRight, ChevronUp, CircleCheck, CircleHelp, CirclePause, ClockAlert, Copy, Info, Link2, Link2Off, Loader, LoaderCircle, Lock, OctagonX,
   TriangleAlert,
   type LucideIcon,
 } from "lucide-react";
@@ -19,6 +19,7 @@ import {
 import { ErrorBoundary } from "@/components/mg/error-boundary";
 import { badgeVariants } from "@/components/ui/badge";
 import { buttonVariants, type ButtonVariantProps } from "@/components/ui/button";
+import { setAllCollapsed, useCollapsed } from "@/lib/collapsed";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
@@ -84,12 +85,24 @@ export function Dot({ tone }: { tone: "healthy" | "success" | "warning" | "dange
 }
 
 /** Card (C-02): 1 px rand in plaats van schaduw; de titel is een h2 die de sectie benoemt; foutgrens per paneel. */
-export function Card({ title, icon: Icon, sub, actions, children, className, bodyClass, footer, flush, id, tone }: {
+export function Card({ title, icon: Icon, sub, actions, children, className, bodyClass, footer, flush, id, tone, collapsible, count }: {
   title?: ReactNode; icon?: LucideIcon; sub?: ReactNode; actions?: ReactNode; children?: ReactNode; className?: string;
   bodyClass?: string; footer?: ReactNode; flush?: boolean; id?: string; tone?: "danger" | "warning";
+  /** Sleutel waaronder de inklapstand per browser wordt onthouden; zonder sleutel geen knop. Standaard uitgeklapt. */
+  collapsible?: string;
+  /** Aantal items, zichtbaar in de kop ook als de lijst is ingeklapt. */
+  count?: number;
 }) {
+  const { t, num } = useI18n();
   const autoId = useId();
   const headingId = id ?? `card-${autoId}`;
+  const panelId = `${headingId}-panel`;
+  const [collapsed, setCollapsed] = useCollapsed(collapsible);
+  const toggle = collapsible && title ? (
+    <Button size="sm" variant="ghost" icon={collapsed ? ChevronDown : ChevronUp} aria-expanded={!collapsed} aria-controls={panelId} onClick={() => setCollapsed(!collapsed)}>
+      {collapsed ? t("collapse.expand") : t("collapse.collapse")}
+    </Button>
+  ) : null;
   return (
     <section
       className={cn("card @container min-w-0 rounded-lg border bg-card text-card-foreground shadow-none",
@@ -101,15 +114,30 @@ export function Card({ title, icon: Icon, sub, actions, children, className, bod
             <h2 className="card-title flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-lg font-semibold leading-snug" id={headingId}>
               {Icon ? <Icon className="ico size-5 shrink-0 text-muted-foreground" aria-hidden="true" /> : null}{title}
               {sub ? <span className="card-sub text-sm font-normal text-muted-foreground">{sub}</span> : null}
+              {count !== undefined ? <span className="card-count text-sm font-normal text-muted-foreground" data-testid="card-count">({num(count)})</span> : null}
             </h2>
           ) : <span />}
-          {actions ? <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">{actions}</div> : null}
+          {/* ingeklapt: geen acties of filters op een lijst die niet in beeld is */}
+          {actions || toggle ? <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">{toggle && collapsed ? null : actions}{toggle}</div> : null}
         </div>
       ) : null}
       {/* foutgrens per paneel: een kapot onderdeel toont een melding met 'Opnieuw proberen' */}
-      <ErrorBoundary>{flush ? children : <div className={cn("card-body px-4 pt-1 pb-4", bodyClass)}>{children}</div>}</ErrorBoundary>
-      {footer ? <div className="card-footer flex flex-wrap items-center justify-between gap-2 border-t border-border px-4 py-3 text-sm text-muted-foreground">{footer}</div> : null}
+      <div id={toggle ? panelId : undefined} hidden={toggle ? collapsed : undefined}>
+        <ErrorBoundary>{flush ? children : <div className={cn("card-body px-4 pt-1 pb-4", bodyClass)}>{children}</div>}</ErrorBoundary>
+      </div>
+      {footer && !(toggle && collapsed) ? <div className="card-footer flex flex-wrap items-center justify-between gap-2 border-t border-border px-4 py-3 text-sm text-muted-foreground">{footer}</div> : null}
     </section>
+  );
+}
+
+/** Knoppen "Alles inklappen" / "Alles uitklappen" voor alle inklapbare kaarten die nu op de pagina staan. */
+export function CollapseAllButtons() {
+  const { t } = useI18n();
+  return (
+    <span className="inline-flex flex-wrap gap-2">
+      <Button size="sm" variant="ghost" icon={ChevronUp} onClick={() => setAllCollapsed(true)}>{t("collapse.all")}</Button>
+      <Button size="sm" variant="ghost" icon={ChevronDown} onClick={() => setAllCollapsed(false)}>{t("collapse.none")}</Button>
+    </span>
   );
 }
 

@@ -45,7 +45,7 @@ export const nl = {
   "twins.removed": "{path} is weggehaald",
   "quarantine.use": "Quarantaine gebruiken",
   "quarantine.useDone": "Originelen worden weer bewaard",
-  "activity.problems.errors": "Fouten ({count})",
+  "activity.problems.errors": "Fouten",
   "activity.dl.import": "Importeren",
   "activity.dl.imported": "Import bevestigd",
   "activity.dl.importPending": "Import loopt nog; MediaGuard kijkt straks of hij lukte",

@@ -14,7 +14,7 @@ import { DownloadHealth } from "@/components/mg/download-health";
 import { DownloadRecovery } from "@/components/mg/download-recovery";
 import { KpiCard } from "@/components/mg/domain";
 import { JobsHistory } from "@/components/mg/jobs-history";
-import { Button, Card, InlineState, PageHeader, Progress, StatusChip, Tabs, type Tone } from "@/components/mg/primitives";
+import { Button, Card, CollapseAllButtons, InlineState, PageHeader, Progress, StatusChip, Tabs, type Tone } from "@/components/mg/primitives";
 import { ErrorState, StateView } from "@/components/mg/states";
 import { useToast } from "@/components/mg/toast";
 import { useAction } from "@/lib/api/actions";
@@ -97,8 +97,8 @@ function parseTimeLeft(value: string | null): number | null {
   return (Number(m[1] ?? 0) * 86400) + Number(m[2]) * 3600 + Number(m[3]) * 60 + Number(m[4]);
 }
 
-function Section({ title, icon, count, children }: { title: string; icon: LucideIcon; count?: number; children: ReactNode }) {
-  return <Card title={title} icon={icon} sub={count ? String(count) : undefined} flush>{children}</Card>;
+function Section({ k, title, icon, count, children }: { k: string; title: string; icon: LucideIcon; count?: number; children: ReactNode }) {
+  return <Card title={title} icon={icon} count={count} flush collapsible={`activiteit.${k}`}>{children}</Card>;
 }
 
 function Empty({ children }: { children: ReactNode }) {
@@ -218,7 +218,7 @@ function LiveDownloads() {
   const res = useResource<Activity>("/activity", undefined, visible ? REFRESH_MS : undefined);
   const a = res.data;
   return (
-    <Section title={t("dl37.live")} icon={ArrowDownToLine} count={a?.downloads.length ?? 0}>
+    <Section k="dl37.live" title={t("dl37.live")} icon={ArrowDownToLine} count={a?.downloads.length ?? 0}>
       {!a ? (res.error ? <ErrorState error={res.error} compact onRetry={() => void res.reload()} /> : <StateView kind="loading" compact />) : (
         <>
           <ClientStatus clients={clientStates(a)} />
@@ -278,7 +278,7 @@ function ActivityTabs() {
   if (moved) return <StateView kind="loading" />;
   return (
     <div className="stack" data-testid="activity-root">
-      <PageHeader title={t("activity.title")} sub={t("activity.sub")} />
+      <PageHeader title={t("activity.title")} sub={t("activity.sub")} actions={<CollapseAllButtons />} />
       <Tabs variant="chips" label={t("activity.title")} value={tab} onSelect={go} items={[
         { value: "nu", label: t("activity.tab.now") }, { value: "problemen", label: t("activity.tab.problems") }, { value: "downloads", label: t("dl.tab") }, { value: "gebeurd", label: t("happened.tab") }, { value: "geschiedenis", label: t("activity.tab.history") },
       ]} />
@@ -333,14 +333,14 @@ function NowView() {
         <KpiCard icon={ListChecks} label={t("activity.kpi.problems")} value={num(s.problems)} meta={t("activity.kpi.problemsMeta")} tone={s.problems ? "warning" : undefined} href="/activiteit?tab=problemen" />
       </section>
 
-      <Section title={t("activity.sec.downloads")} icon={ArrowDownToLine} count={a.downloads.length}>
+      <Section k="activity.sec.downloads" title={t("activity.sec.downloads")} icon={ArrowDownToLine} count={a.downloads.length}>
         <ClientStatus clients={clientStates(a)} />
         <div className="list" data-testid="activity-downloads">
           {a.downloads.length ? a.downloads.map((d) => <DownloadRow key={`${d.instance_id}:${d.id}`} d={d} />) : <Empty>{t("activity.empty.downloads")}</Empty>}
         </div>
       </Section>
 
-      <Section title={t("activity.sec.commands")} icon={Search} count={a.commands.length}>
+      <Section k="activity.sec.commands" title={t("activity.sec.commands")} icon={Search} count={a.commands.length}>
         <div className="list" data-testid="activity-commands">
           {a.commands.length ? a.commands.map((c) => (
             <Row key={`${c.instance_id}:${c.id}`} icon={c.search ? Search : RefreshCw} tone={c.status === "started" ? "accent" : undefined}
@@ -366,7 +366,7 @@ function NowView() {
         </div>
       </Section>
 
-      <Section title={t("activity.sec.av1")} icon={Clapperboard} count={a.encoding.jobs.length}>
+      <Section k="activity.sec.av1" title={t("activity.sec.av1")} icon={Clapperboard} count={a.encoding.jobs.length}>
         <div className="list" data-testid="activity-av1">
           <Row href="/av1" icon={Sparkles} tone={ap.enabled && !ap.blocked ? "success" : undefined} title={t("activity.av1.autopilot")}
             sub={!ap.enabled ? t("activity.av1.autopilotOff") : ap.blocked ? t("activity.av1.autopilotWaiting", { reason: ap.blocked }) : t("activity.av1.autopilotOn2", { running: num(a.encoding.jobs.filter((j) => j.status === "running" && !j.paused_estop).length), queued: num(ap.queue_depth ?? 0) })} />
@@ -382,7 +382,7 @@ function NowView() {
         </div>
       </Section>
 
-      <Section title={t("activity.sec.tasks")} icon={ListTodo} count={a.jobs.length}>
+      <Section k="activity.sec.tasks" title={t("activity.sec.tasks")} icon={ListTodo} count={a.jobs.length}>
         <div className="list" data-testid="activity-tasks">
           {a.jobs.length ? a.jobs.map((j) => (
             <Row key={j.id} href={j.link} icon={ListTodo} tone={j.status === "retry_scheduled" ? "warning" : j.status === "running" ? "accent" : undefined}
@@ -395,7 +395,7 @@ function NowView() {
         </div>
       </Section>
 
-      <Section title={t("activity.sec.recent")} icon={History} count={recent.length}>
+      <Section k="activity.sec.recent" title={t("activity.sec.recent")} icon={History} count={recent.length}>
         <div className="list" data-testid="activity-recent">
           {recent.length ? recent.map((r, i) => {
             const k = RECENT[r.kind] ?? RECENT.event;
@@ -470,7 +470,7 @@ function ProblemsView() {
       <AttentionList items={waiting} onChange={() => void attention.reload()} />
       <DismissedNote count={attention.data?.dismissed} onChange={() => void attention.reload()} />
       {errorGroups.data?.groups?.length ? (
-        <Section title={t("activity.problems.errors", { count: errorGroups.data.total })} icon={OctagonX} count={errorGroups.data.total}>
+        <Section k="activity.problems.errors" title={t("activity.problems.errors")} icon={OctagonX} count={errorGroups.data.total}>
           <div className="stack-sm" data-testid="problems-errors">{errorGroups.data.groups.map((g) => (
             // de link staat naast de summary, niet erin (axe nested-interactive)
             <div key={g.key} className="problem-group">
@@ -485,14 +485,14 @@ function ProblemsView() {
           ))}</div>
         </Section>
       ) : extra.length ? (
-        <Section title={t("activity.problems.av1")} icon={Clapperboard} count={extra.reduce((s, e) => s + e.n, 0)}>
+        <Section k="activity.problems.av1" title={t("activity.problems.av1")} icon={Clapperboard} count={extra.reduce((s, e) => s + e.n, 0)}>
           <div className="list" data-testid="problems-av1">{extra.map((e) => (
             <Row key={e.key} href={e.href} icon={OctagonX} tone="danger" title={t(e.label, { count: e.n })} sub={t(e.sub)} wrapSub aside={<span className="btn btn--sm btn--primary">{t("todo.look")}</span>} />
           ))}</div>
         </Section>
       ) : null}
       {down.length ? (
-        <Section title={t("activity.problems.instances")} icon={CircleAlert} count={down.length}>
+        <Section k="activity.problems.instances" title={t("activity.problems.instances")} icon={CircleAlert} count={down.length}>
           <div className="list">{down.map((i) => (
             <Row key={i.id} href="/instellingen/instanties" icon={CircleAlert} tone={i.status === "offline" ? "danger" : "warning"} title={i.name}
               sub={i.last_error ?? t(`status.${i.status}` as MessageKey)} wrapSub aside={<StatusChip tone={i.status === "offline" ? "danger" : "warning"}>{t(`status.${i.status}` as MessageKey)}</StatusChip>} />
@@ -500,12 +500,12 @@ function ProblemsView() {
         </Section>
       ) : null}
       {stuck.length ? (
-        <Section title={t("activity.problems.downloads")} icon={Download} count={stuck.length}>
+        <Section k="activity.problems.downloads" title={t("activity.problems.downloads")} icon={Download} count={stuck.length}>
           <div className="list">{stuck.map((d) => <DownloadRow key={`${d.instance_id}:${d.id}`} d={d} />)}</div>
         </Section>
       ) : null}
       {jobs.length ? (
-        <Section title={t("activity.problems.tasks", { days: RECENT_DAYS })} icon={ListTodo} count={jobs.length}>
+        <Section k="activity.problems.tasks" title={t("activity.problems.tasks", { days: RECENT_DAYS })} icon={ListTodo} count={jobs.length}>
           <div className="list">{jobs.slice(0, 30).map((j) => (
             <Row key={j.id} href={`/activiteit?tab=geschiedenis&job=${j.id}`} icon={ListTodo} tone="danger" title={taskLabel(t, j.job_type)}
               sub={[j.error, relative(String((j as { finished_at?: string | null }).finished_at ?? j.created_at))].filter(Boolean).join(" · ")} wrapSub
