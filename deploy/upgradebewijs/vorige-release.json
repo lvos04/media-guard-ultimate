@@ -1,10 +1,10 @@
 {
   "toelichting": "De direct vorige uitgebrachte MediaGuard-release voor het upgradebewijs (HARDE EIS, contract 1.3 §2.3 regel 7b, C1.3-MGU-03). scripts/upgradebewijs.py start precies deze image (op digest) op de fixture tests/fixtures/aio/core-<versie>.{sql,json}. Bij elke nieuwe release: na publicatie hier de nieuwe versie en digest zetten en de fixture op de releasecommit maken (scripts/make-aio-fixture.py).",
-  "versie": "1.4.6",
-  "image": "ghcr.io/lvos04/mediaguard-core:1.4.6-aio",
-  "digest": "sha256:85dec10930dc4886812649470f12b4f2441fe07962e048237ae2b0a8252ba283",
-  "fixture": "tests/fixtures/aio/core-1.4.6",
-  "herkomst": "Release v1.4.6 van lvos04/media-guard-ultimate, GitHub-run 48017450563. De SHA-256 van het anoniem opgehaalde GHCR-manifest komt op 2026-12-08 overeen met digests.json en aio.spdx.json (versie 1.4.6). Het SQLite-schema is gelijk aan 1.3.8 (geen nieuwe SQLite-migraties); de fixture is de dump van core-1.4.3 met appversie 1.4.6, die 1.4.6 bij de eerste start omzet naar PostgreSQL.",
+  "versie": "1.4.7",
+  "image": "ghcr.io/lvos04/mediaguard-core:1.4.7-aio",
+  "digest": "sha256:fddfc1a78439e4305b7422eb1169377bf726e844f698b8ef8e6ba40260d56d32",
+  "fixture": "tests/fixtures/aio/core-1.4.7",
+  "herkomst": "Release v1.4.7 van lvos04/media-guard-ultimate, GitHub-run 48614179629. De SHA-256 van het anoniem opgehaalde GHCR-manifest komt op 2026-12-10 overeen met digests.json en aio.spdx.json (versie 1.4.7). Het SQLite-schema is gelijk aan 1.3.8 (geen nieuwe SQLite-migraties); de fixture is de dump van core-1.4.3 met appversie 1.4.7, die 1.4.7 bij de eerste start omzet naar PostgreSQL.",
   "poorten_toelichting": "MediaGuard 1.4.0 (PostgreSQL, MG-140 ONTWERP-PG §5.3): release.yml draait de poort voor elke versie hieronder (1.2.2: oudste ondersteunde lijn, alleen terugweg (a); 1.3.6: zonder wacht op het omzettingstoken, conflict; 1.3.8: met wacht, terugweg (b)). Digests anoniem gelezen uit GHCR (MG-140 S8) en lokaal gelijk aan de opgehaalde images; de fixture is tests/fixtures/aio/core-<versie>.",
   "poorten": [
     {
