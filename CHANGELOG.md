@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.4.7
+
+- **Inklapbare lijsten voor een overzichtelijke web-UI, in Peil-stijl.** Lange lijsten staan in een
+  kaart met de knop "Inklappen"/"Uitklappen" (met `aria-expanded` en `aria-controls`) en het aantal
+  items in de kop, ook als de lijst is ingeklapt. Toegepast op de AV1-wachtrij, foutgroepen,
+  interleave, de secties van Activiteit, Quarantaine, wezen en Taken/Gebeurtenissen; AV1-wachtrij en
+  Activiteit hebben ook "Alles inklappen"/"Alles uitklappen". Een ingeklapte kaart verbergt ook haar
+  acties en filters. Standaard is alles uitgeklapt; de stand blijft per browser bewaard
+  (`localStorage`, alleen een UI-voorkeur) en volgt een ander tabblad. NL en EN.
+- Geen wijzigingen aan core, encoder, database of API; alle herstelwerk uit 1.4.6 blijft ongewijzigd.
+
 ## 1.4.6
 
 - **Plannen houden geen plekken meer vast.** Een planitem op "naar AV1" volgt nu zijn encodejob:
