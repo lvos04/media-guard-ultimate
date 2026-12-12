@@ -110,11 +110,28 @@ def sqlite_identiteit_gelijk(a: object, b: object) -> bool:
     return True
 
 
+def sqlite_zonder_dev(ident: object) -> object:
+    """De identiteit zoals :func:`sqlite_identiteit_gelijk` haar vergelijkt (zonder ``st_dev``)."""
+    if not isinstance(ident, dict):
+        return ident
+    return {k: list(v[-3:]) if isinstance(v, list | tuple) else v for k, v in ident.items()}
+
+
+def wacht_sleutel(wacht: dict) -> str:
+    """Wat één getoond conflict of probleem bepaalt: soort, keuzes, ``database_id`` en de
+    SQLite-identiteit zonder ``st_dev``; niet het tijdstip of de (wisselende) reden."""
+    return json.dumps([wacht.get("soort"), list(wacht.get("keuzes") or ()),
+                       wacht.get("database_id"), sqlite_zonder_dev(wacht.get("sqlite"))],
+                      sort_keys=True, default=str)
+
+
 def keuze_hint(keuzes: tuple[str, ...] | list[str]) -> str:
-    """Waar en hoe de gebruiker kiest: webpagina of het exacte commando in de container."""
+    """Waar en hoe de gebruiker kiest: webpagina of het exacte commando in de container.
+    Bij 'cluster-weggooien' alleen is de database onleesbaar: dan alleen de herstelcode."""
     commandos = " of ".join(f"{CLI} kies {k} --bevestig" for k in keuzes)
-    return ("Kies op de MediaGuard-webpagina (beheerder-aanmelding vereist) of via de "
-            f"container-shell: {commandos}")
+    aanmelden = ("herstelcode uit het containerlog" if tuple(keuzes) == ("cluster-weggooien",)
+                 else "beheerder-aanmelding of herstelcode uit het containerlog")
+    return f"Kies op de MediaGuard-webpagina ({aanmelden}) of via de container-shell: {commandos}"
 
 
 def bestanden(config: Path) -> tuple[Path, Path]:
@@ -380,11 +397,17 @@ def lees_wacht(config: Path) -> dict | None:
 
 
 def schrijf_wacht(config: Path, besluit: Besluit, ident: dict) -> None:
-    """De getoonde toestand (conflict of probleem); de CLI accepteert alleen keuzes hiervoor."""
-    _atomisch(config / "core" / WACHT_BESTAND, json.dumps({
-        "soort": besluit.soort, "reden": besluit.reden, "keuzes": list(besluit.keuzes),
-        "database_id": besluit.database_id, "sqlite": ident, "op": nu()},
-        ensure_ascii=False).encode())
+    """De getoonde toestand (conflict of probleem); de CLI accepteert alleen keuzes hiervoor.
+    Zolang het hetzelfde conflict is (:func:`wacht_sleutel`) blijft ``op`` staan, en een
+    ongewijzigde toestand wordt niet herschreven (de bewaker controleert elke 30 s)."""
+    nieuw = {"soort": besluit.soort, "reden": besluit.reden, "keuzes": list(besluit.keuzes),
+             "database_id": besluit.database_id, "sqlite": ident, "op": nu()}
+    bestaande = lees_wacht(config)
+    if bestaande is not None and wacht_sleutel(bestaande) == wacht_sleutel(nieuw):
+        nieuw["op"] = bestaande.get("op", nieuw["op"])
+        if bestaande == nieuw:
+            return
+    _atomisch(config / "core" / WACHT_BESTAND, json.dumps(nieuw, ensure_ascii=False).encode())
 
 
 def wis_wacht(config: Path) -> None:
@@ -648,10 +671,10 @@ def _kies(config: Path, keuze: str) -> int:
         print("Geweigerd: de SQLite-bestanden zijn veranderd sinds de bewaker dit toonde; wacht "
               "tot de statuspagina de nieuwe toestand toont en kies dan opnieuw.", file=sys.stderr)
         return 2
+    uid, gid = _eigenaar(config)  # vóór het schrijven: een ongeldige PUID legt niets vast
     path = config / "core" / KEUZE_BESTAND
     _atomisch(path, json.dumps({"keuze": keuze, "bevestigd": True, "op": nu(),
                                 "database_id": wacht.get("database_id"), "sqlite": ident}).encode())
-    uid, gid = _eigenaar(config)
     if os.geteuid() == 0:  # docker exec als root: de bewaker moet het kunnen lezen
         os.chown(path, uid, gid)
     if os.stat(path).st_uid != uid:

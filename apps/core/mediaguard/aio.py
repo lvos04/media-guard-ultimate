@@ -1423,11 +1423,19 @@ KEUZE_UITLEG = {
 INGRIJPEND = ("sqlite", "cluster-weggooien")  # vragen om de keuzenaam over te typen
 MAX_BODY = 4096
 MAX_FOUTEN, FOUT_VENSTER = 5, 60.0
+BEHEERDER_CACHE = 5.0  # seconden; een stroom GETs opent geen stroom PostgreSQL-verbindingen
+# Herstelkeuzes alleen rechtstreeks vanaf het LAN: achter cloudflared/een proxy is het TCP-adres
+# van iedereen hetzelfde (de rem) en is de pagina vanaf internet bereikbaar.
+PROXYKOPPEN = ("CF-Connecting-IP", "X-Forwarded-For", "Forwarded", "X-Real-IP")
+ALLEEN_LAN = ("Herstelkeuzes kunnen om veiligheidsredenen alleen rechtstreeks vanaf het lokale "
+              "netwerk (LAN) worden bevestigd, niet via een tunnel of proxy.")
+# Vaste geldige scrypt-hash: een onbekende naam kost even lang als een bekende (lekt geen namen).
+_NEPHASH = "scrypt$FK+ZlfI790bhuZCwFf+3IQ==$AkENVcE63GcjhZuy+px4XL5owdzIGgkil8CUy1MKUHg="
 VEILIGHEIDSKOPPEN = {
     "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; "
                                "form-action 'self'; frame-ancestors 'none'",
     "X-Frame-Options": "DENY", "X-Content-Type-Options": "nosniff",
-    "Referrer-Policy": "no-referrer", "Cache-Control": "no-store",
+    "Referrer-Policy": "same-origin", "Cache-Control": "no-store",
 }
 _STIJL = (
     "<style>body{background:#0e1116;color:#e6e8eb}a{color:#7cc4ff}"
@@ -1460,7 +1468,8 @@ def _pg_beheerders(env: dict[str, str]) -> tuple[Callable[[str, str], bool],
                                                   Callable[[], bool]]:
     """(wachtwoordcontrole, is-er-een-beheerder) tegen ``core.users``, via een kortstondige
     alleen-lezen verbinding (3 s). Elke fout telt als 'niet bereikbaar': nooit een wachtwoord
-    of hash in een melding."""
+    of hash in een melding. Een beheerder met tweestapsverificatie (``core.user_totp``) telt
+    niet mee: de wachtwoordroute zou die omzeilen; hij gebruikt de herstelcode uit het log."""
     def verbind():  # type: ignore[no-untyped-def]
         import psycopg
 
@@ -1470,11 +1479,19 @@ def _pg_beheerders(env: dict[str, str]) -> tuple[Callable[[str, str], bool],
                                autocommit=True, options="-c default_transaction_read_only=on "
                                "-c statement_timeout=3000")
 
+    def zonder_2fa(conn) -> str:  # type: ignore[no-untyped-def]
+        # enabled is bigint (0/1); elke waarde ≠ 0 telt als aan, zoals bij de gewone aanmelding
+        if conn.execute("SELECT to_regclass('core.user_totp')").fetchone()[0] is None:
+            return ""
+        return (" AND NOT EXISTS (SELECT 1 FROM core.user_totp t WHERE t.user_id = "
+                "core.users.id AND t.enabled <> 0)")
+
     def heeft_beheerder() -> bool:
         try:
             with verbind() as conn:
-                return bool(conn.execute("SELECT EXISTS (SELECT 1 FROM core.users WHERE "
-                                         "role = 'admin' AND disabled = 0)").fetchone()[0])
+                return bool(conn.execute(
+                    "SELECT EXISTS (SELECT 1 FROM core.users WHERE role = 'admin' AND "  # noqa: S608 - vaste delen
+                    f"disabled = 0{zonder_2fa(conn)})").fetchone()[0])
         except Exception:  # noqa: BLE001 - onleesbaar: herstelcode
             return False
 
@@ -1483,20 +1500,27 @@ def _pg_beheerders(env: dict[str, str]) -> tuple[Callable[[str, str], bool],
 
         try:
             with verbind() as conn:
-                row = conn.execute("SELECT password_hash FROM core.users WHERE username = %s "
-                                   "AND role = 'admin' AND disabled = 0", (naam,)).fetchone()
+                row = conn.execute(
+                    "SELECT password_hash FROM core.users WHERE username = %s AND "  # noqa: S608 - vaste delen
+                    f"role = 'admin' AND disabled = 0{zonder_2fa(conn)}", (naam,)).fetchone()
         except Exception:  # noqa: BLE001
             return False
-        return row is not None and verify_password(wachtwoord, row[0])
+        try:
+            # onbekend (of met 2FA): toch scrypt, tegen een vaste hash
+            juist = verify_password(wachtwoord, row[0] if row is not None else _NEPHASH)
+        except ValueError:  # ook binascii.Error: een kapotte hash is geen geldige aanmelding
+            return False
+        return row is not None and juist
 
     return controleer, heeft_beheerder
 
 
 class _ProblemServer:  # netwerk; getest in test_mg149_pg_reboot_ui en de image-test
     """Probleempagina (altijd HTTP 503). Met ``config`` en een getoond conflict/probleem met
-    keuzes ook een formulier ``POST /pg-keuze``: beheerder-aanmelding (of, zonder leesbare
-    beheerder, een eenmalige herstelcode uit het log), CSRF-token per conflict, Origin/Sec-Fetch-
-    controle, maximaal 4 KiB, 5 fouten per minuut per IP."""
+    keuzes ook een formulier ``POST /pg-keuze``: beheerder-aanmelding zonder 2FA (anders, of
+    zonder leesbare beheerder, een eenmalige herstelcode uit het log), CSRF-token per conflict,
+    Origin/Sec-Fetch-controle, alleen rechtstreeks vanaf het LAN (geen tunnel of proxy),
+    maximaal 4 KiB, 5 fouten per minuut per IP."""
 
     def __init__(self, port: int, *, config: Path | None = None,
                  auth_verifier: Callable[[str, str], bool] | None = None,
@@ -1507,8 +1531,10 @@ class _ProblemServer:  # netwerk; getest in test_mg149_pg_reboot_ui en de image-
         self.body = problem_page([])
         self.config, self.wakeup = config, wakeup
         self.auth_verifier, self.has_admin_fn = auth_verifier, has_admin_fn
-        self._lock = threading.Lock()
-        self._sleutel: tuple | None = None
+        self._lock = threading.Lock()  # gedeelde toestand; nooit tijdens PostgreSQL of scrypt
+        self._post_lock = threading.Lock()  # één keuze tegelijk: gelijktijdige gokken tellen mee
+        self._beheerder_cache: tuple[float, bool] | None = None
+        self._sleutel: str | None = None
         self._csrf = ""
         self._code: str | None = None
         self._fouten: dict[str, deque[float]] = {}
@@ -1586,20 +1612,38 @@ class _ProblemServer:  # netwerk; getest in test_mg149_pg_reboot_ui en de image-
         return wacht
 
     def _actueel(self, wacht: dict) -> None:
-        """CSRF-token en herstelcode horen bij één conflict; een ander conflict: nieuwe."""
+        """CSRF-token en herstelcode horen bij één conflict (:func:`status.wacht_sleutel`:
+        zonder tijdstip, reden en ``st_dev``); een ander conflict: nieuwe."""
         import secrets
-        sleutel = (wacht.get("op"), wacht.get("database_id"),
-                   json.dumps(wacht.get("sqlite"), sort_keys=True))
+
+        from mediaguard.pg import status
+        sleutel = status.wacht_sleutel(wacht)
         if sleutel != self._sleutel:
             self._sleutel, self._csrf, self._code = sleutel, secrets.token_urlsafe(24), None
 
     def _beheerder(self) -> bool:
-        if self.has_admin_fn is None:
-            return False
+        """Is er een beheerder voor de wachtwoordroute? Kort gecachet; aanroepen buiten
+        ``_lock`` (de controle opent een PostgreSQL-verbinding)."""
+        nu = time.monotonic()
+        if (cache := self._beheerder_cache) is not None and nu - cache[0] < BEHEERDER_CACHE:
+            return cache[1]
         try:
-            return bool(self.has_admin_fn())
+            uitkomst = self.has_admin_fn is not None and bool(self.has_admin_fn())
         except Exception:  # noqa: BLE001 - onleesbaar: herstelcode
-            return False
+            uitkomst = False
+        self._beheerder_cache = (nu, uitkomst)
+        return uitkomst
+
+    def bereid_voor(self) -> None:
+        """Na elke bewakerronde: toont de bewaker keuzes en is er geen beheerder voor de
+        wachtwoordroute, dan staat de herstelcode meteen (één keer per conflict) in het log,
+        nog vóór iemand de pagina opent."""
+        if self._wacht_met_keuzes() is None or self._beheerder():
+            return
+        with self._lock:
+            if (wacht := self._wacht_met_keuzes()) is not None:
+                self._actueel(wacht)
+                self._herstelcode()
 
     def _herstelcode(self) -> str:
         import secrets
@@ -1633,11 +1677,13 @@ class _ProblemServer:  # netwerk; getest in test_mg149_pg_reboot_ui en de image-
         if gekozen in status.KEUZES:
             extra += (f"<p class=ok role=status>Keuze '{esc(gekozen)}' vastgelegd — MediaGuard "
                       "verwerkt dit direct en start door; deze pagina ververst vanzelf.</p>")
+        # buiten het slot (PostgreSQL), en alleen als er iets te kiezen is
+        beheerder = not gekozen and self._wacht_met_keuzes() is not None and self._beheerder()
         with self._lock:
             wacht = self._wacht_met_keuzes()
             if wacht is not None and not gekozen:
                 self._actueel(wacht)
-                extra += self._formulier(wacht, esc)
+                extra += self._formulier(wacht, esc, beheerder)
         page = self.body.replace(b"</body>", (_STIJL + extra).encode() + b"</body>", 1)
         if gekozen in status.KEUZES:  # verversen naar /, niet steeds dezelfde bevestiging
             page = page.replace(b"content=15>", b"content='5;url=/'>", 1)
@@ -1645,7 +1691,7 @@ class _ProblemServer:  # netwerk; getest in test_mg149_pg_reboot_ui en de image-
             page = page.replace(b"<meta http-equiv=refresh content=15>", b"", 1)
         return page
 
-    def _formulier(self, wacht: dict, esc: Callable[[object], str]) -> str:
+    def _formulier(self, wacht: dict, esc: Callable[[object], str], beheerder: bool) -> str:
         keuzes = [k for k in wacht["keuzes"] if k in KEUZE_UITLEG]
         kaarten = "".join(
             f"<label class=k><input type=radio name=keuze value=\"{esc(k)}\" required> "
@@ -1656,7 +1702,7 @@ class _ProblemServer:  # netwerk; getest in test_mg149_pg_reboot_ui en de image-
             kaarten += ("<label>Bevestiging voor " + " of ".join(
                 f"'{esc(k)}'" for k in keuzes if k in INGRIJPEND) + ": typ de keuzenaam "
                 "letterlijk over<input type=text name=bevestig_naam autocomplete=off></label>")
-        if self._beheerder():
+        if beheerder:
             aanmelden = ("<label>Gebruikersnaam (MediaGuard-beheerder)<input type=text "
                          "name=gebruikersnaam autocomplete=username required></label>"
                          "<label>Wachtwoord<input type=password name=wachtwoord "
@@ -1677,13 +1723,21 @@ class _ProblemServer:  # netwerk; getest in test_mg149_pg_reboot_ui en de image-
 
         from mediaguard.pg import status
 
+        if any(koppen.get(naam) is not None for naam in PROXYKOPPEN):
+            return 403, ALLEEN_LAN, ""  # geen fout voor de rem: het TCP-adres is de proxy
         host = koppen.get("Host", "")
-        if (koppen.get("Sec-Fetch-Site") or "same-origin") not in ("same-origin", "none"):
+        fetch = koppen.get("Sec-Fetch-Site")
+        if (fetch or "same-origin") not in ("same-origin", "none"):
             return 403, "Geweigerd: het verzoek komt niet van deze pagina.", ""
-        # Origin 'null' (o.a. door Referrer-Policy: no-referrer) telt als afwezig: dan Referer;
-        # zonder beide beschermen het CSRF-token en de aanmelding.
+        # Met Referrer-Policy: same-origin stuurt een browser bij dit formulier een echte Origin.
+        # 'null' (sandbox, data:-URL) alleen als de browser zelf same-origin meldt; dan Referer.
         bron = koppen.get("Origin")
-        bron = koppen.get("Referer") if bron in (None, "", "null") else bron
+        if bron == "null":
+            if fetch != "same-origin":
+                return 403, "Geweigerd: het verzoek komt niet van deze pagina.", ""
+            bron = koppen.get("Referer")
+        elif not bron:
+            bron = koppen.get("Referer")
         if bron:
             delen = urlsplit(bron)
             if delen.scheme not in ("http", "https") or not host or delen.netloc != host:
@@ -1696,43 +1750,56 @@ class _ProblemServer:  # netwerk; getest in test_mg149_pg_reboot_ui en de image-
                                                      max_num_fields=10).items()}
         except (UnicodeDecodeError, ValueError):
             return 400, "Ongeldig verzoek.", ""
-        with self._lock:
-            if self._te_vaak(ip, time.monotonic()):
-                return 429, "Te veel mislukte pogingen; probeer het over een minuut opnieuw.", ""
-            wacht = self._wacht_met_keuzes()
-            if wacht is None:
-                return 409, "Er is op dit moment niets te kiezen.", ""
-            vorige = self._sleutel
-            self._actueel(wacht)
-            if vorige != self._sleutel or not hmac.compare_digest(
-                    velden.get("csrf_token", "").encode(), self._csrf.encode()):
-                self._fout(ip)
-                return 403, "De pagina is verouderd of ongeldig; laad haar opnieuw.", ""
-            keuze = velden.get("keuze", "")
-            if keuze not in wacht["keuzes"]:
-                return 400, "Kies een van de getoonde mogelijkheden.", ""
-            if keuze in INGRIJPEND and velden.get("bevestig_naam", "").strip() != keuze:
-                return 400, (f"Typ ter bevestiging letterlijk '{keuze}' over; er is niets "
-                             "vastgelegd."), ""
-            if self._beheerder():
-                ok = self.auth_verifier is not None and bool(self.auth_verifier(
-                    velden.get("gebruikersnaam", ""), velden.get("wachtwoord", "")))
-            else:
-                invoer = re.sub(r"[\s-]", "", velden.get("herstelcode", "")).upper()
-                ok = self._code is not None and hmac.compare_digest(invoer.encode(),
-                                                                    self._code.encode())
-            if not ok:
-                self._fout(ip)
-                return 401, "Onjuiste aanmelding of herstelcode; er is niets vastgelegd.", ""
-            try:
-                code = status._kies(self.config, keuze)
-            except OSError:
-                code = 1
-            self._sleutel = None  # CSRF-token en herstelcode zijn verbruikt
-            self._code = None
-            if code != 0:
-                return 409, ("De keuze kon niet worden vastgelegd (de toestand is veranderd of "
-                             "/config is niet schrijfbaar); laad de pagina opnieuw."), ""
+        with self._post_lock:
+            beheerder = self._beheerder()  # buiten _lock: PostgreSQL
+            with self._lock:
+                if self._te_vaak(ip, time.monotonic()):
+                    return 429, ("Te veel mislukte pogingen; probeer het over een minuut "
+                                 "opnieuw."), ""
+                wacht = self._wacht_met_keuzes()
+                if wacht is None:
+                    return 409, "Er is op dit moment niets te kiezen.", ""
+                vorige = self._sleutel
+                self._actueel(wacht)
+                if vorige != self._sleutel or not hmac.compare_digest(
+                        velden.get("csrf_token", "").encode(), self._csrf.encode()):
+                    self._fout(ip)
+                    return 403, "De pagina is verouderd of ongeldig; laad haar opnieuw.", ""
+                keuze = velden.get("keuze", "")
+                if keuze not in wacht["keuzes"]:
+                    return 400, "Kies een van de getoonde mogelijkheden.", ""
+                if keuze in INGRIJPEND and velden.get("bevestig_naam", "").strip() != keuze:
+                    return 400, (f"Typ ter bevestiging letterlijk '{keuze}' over; er is niets "
+                                 "vastgelegd."), ""
+                sleutel = self._sleutel
+                if not beheerder:
+                    invoer = re.sub(r"[\s-]", "", velden.get("herstelcode", "")).upper()
+                    ok = self._code is not None and hmac.compare_digest(invoer.encode(),
+                                                                        self._code.encode())
+            if beheerder:  # PostgreSQL en scrypt buiten _lock (de pagina blijft bereikbaar)
+                try:
+                    ok = self.auth_verifier is not None and bool(self.auth_verifier(
+                        velden.get("gebruikersnaam", ""), velden.get("wachtwoord", "")))
+                except Exception:  # noqa: BLE001 - nooit een afgebroken verbinding
+                    ok = False
+            with self._lock:
+                if not ok:
+                    self._fout(ip)
+                    return 401, "Onjuiste aanmelding of herstelcode; er is niets vastgelegd.", ""
+                if self._sleutel != sleutel:  # intussen een ander conflict getoond
+                    return 403, "De pagina is verouderd of ongeldig; laad haar opnieuw.", ""
+                try:
+                    code = status._kies(self.config, keuze)
+                except OSError:
+                    code = 1
+                except ValueError:  # bv. een ongeldige PUID/PGID: niets vastgelegd
+                    return 500, ("De keuze kon niet worden vastgelegd: PUID/PGID van de app is "
+                                 "ongeldig. Controleer de instellingen van de app."), ""
+                self._sleutel = None  # CSRF-token en herstelcode zijn verbruikt
+                self._code = None
+                if code != 0:
+                    return 409, ("De keuze kon niet worden vastgelegd (de toestand is veranderd "
+                                 "of /config is niet schrijfbaar); laad de pagina opnieuw."), ""
         print(f"[mediaguard] keuze '{keuze}' vastgelegd via de webpagina", flush=True)
         if self.wakeup is not None:
             self.wakeup.set()
@@ -1885,6 +1952,7 @@ def _run_services(env: dict[str, str], config: Path, stop: threading.Event,
                 fallback = probleemserver()
         if fallback is not None:
             fallback.body = problem_page([problem])
+            fallback.bereid_voor()  # herstelcode meteen in het log (MG-149 M2)
 
     # Op PostgreSQL (token) blijkt een te nieuw schema pas na de start van PostgreSQL; tot dan
     # schrijft de vroege supervisor niets in /config (herstelmodus raakt /config niet aan).

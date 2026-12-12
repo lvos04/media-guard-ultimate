@@ -817,7 +817,8 @@ def test_te_nieuw_sqlite_schema_start_geen_postgresql_en_biedt_geen_weggooien(
     monkeypatch.setattr(aio, "postgres_tot_gezond", tot_gezond)
     monkeypatch.setattr(aio, "_run_after_postgres", na)
     monkeypatch.setattr(aio, "problem_page", lambda regels: getoond.extend(regels) or b"")
-    monkeypatch.setattr(aio, "_ProblemServer", lambda _port, **_k: SimpleNamespace(close=Mock()))
+    monkeypatch.setattr(aio, "_ProblemServer",
+                        lambda _port, **_k: SimpleNamespace(close=Mock(), bereid_voor=Mock()))
     monkeypatch.setattr(aio.subprocess, "run", Mock(return_value=SimpleNamespace(returncode=0)))
 
     code = aio._run_services(env, config, aio.threading.Event(), tmp_path / "web.json", None,

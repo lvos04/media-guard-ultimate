@@ -12,12 +12,17 @@
   een conflict. Het tokenformaat blijft gelijk; een keuze van vóór de herstart blijft geldig.
 - **Kiezen op de probleempagina.** Bij een conflict of probleem met keuzes toont de probleempagina
   per keuze wat er bewaard blijft en waar kopieën heen gaan, met een formulier. Aanmelden gaat met
-  een actieve MediaGuard-beheerder uit `core.users`; alleen als PostgreSQL onleesbaar is of nog
-  geen beheerder heeft, met een eenmalige herstelcode die één keer per conflict in het containerlog
-  staat. `sqlite` en `cluster-weggooien` vragen om de keuzenaam over te typen. Beveiligd met een
-  CSRF-token per conflict, Origin/Referer- en Sec-Fetch-Site-controle, maximaal 4 KiB per verzoek,
-  hooguit 5 mislukte pogingen per minuut per adres en strikte beveiligingskoppen. De pagina blijft
-  HTTP 503 geven. Na een keuze beslist de bewaker direct, zonder de pauze van 30 s af te wachten.
+  een actieve MediaGuard-beheerder uit `core.users` zonder tweestapsverificatie (2FA wordt nooit
+  omzeild). Heeft elke beheerder 2FA aan, is PostgreSQL onleesbaar of is er nog geen beheerder, dan
+  met een eenmalige herstelcode: die staat één keer per conflict in het containerlog zodra de
+  bewaker de keuzes toont, en blijft geldig zolang het conflict hetzelfde is. Bevestigen kan alleen
+  rechtstreeks vanaf het lokale netwerk: een verzoek via de Cloudflare-tunnel of een proxy
+  (`CF-Connecting-IP`, `X-Forwarded-For`, `Forwarded`, `X-Real-IP`) krijgt HTTP 403. `sqlite` en
+  `cluster-weggooien` vragen om de keuzenaam over te typen. Beveiligd met een CSRF-token per
+  conflict (zelfde soort, keuzes, database en SQLite-bestanden), Origin/Referer- en
+  Sec-Fetch-Site-controle (`Referrer-Policy: same-origin`), maximaal 4 KiB per verzoek, hooguit 5
+  mislukte pogingen per minuut per adres en strikte beveiligingskoppen. De pagina blijft HTTP 503
+  geven. Na een keuze beslist de bewaker direct, zonder de pauze van 30 s af te wachten.
 - **Melding met het exacte commando.** Elke melding met keuzes noemt de webpagina en het commando
   in de container-shell, bijvoorbeeld
   `/opt/venv/bin/python -m mediaguard.pg.status kies pg --bevestig`.

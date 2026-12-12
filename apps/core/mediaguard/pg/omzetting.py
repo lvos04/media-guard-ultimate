@@ -188,7 +188,8 @@ def werkkopie(config: Path, werk: Path, encoder_migraties: Path,
     paden = {"core": doel / "core.db", "encode": doel / "encode.db"}
     marker = doel / "klaar.json"
     with contextlib.suppress(OSError, ValueError):
-        if json.loads(marker.read_text(encoding="utf-8")) == ident:
+        if status.sqlite_identiteit_gelijk(json.loads(marker.read_text(encoding="utf-8")),
+                                           ident):  # ook na een herstart (ander st_dev)
             return paden
     shutil.rmtree(doel, ignore_errors=True)
     doel.mkdir(parents=True, mode=0o700)
