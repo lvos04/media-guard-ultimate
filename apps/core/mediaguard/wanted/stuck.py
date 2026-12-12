@@ -26,9 +26,11 @@ downloads die zo vaststaan; die houden geen downloadplek bezet (optimalisatie).
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import subprocess
 from datetime import UTC, datetime, timedelta
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
 from mediaguard import emergency
@@ -158,17 +160,27 @@ def expired_dead_ids(ctx: AppContext, items: list[dict[str, Any]]) -> set[str]:
             and expired_dead(i, hours, seen.get(did))}
 
 
-def permanently_refused(ctx: AppContext, download_id: str) -> bool:
+def refused_download_ids(ctx: AppContext) -> set[str]:
+    """Alle download-ID's (hoofdletters) die ``permanently_refused`` zijn, in twee queries:
+    één keer per ronde ophalen en de set doorgeven (geen 30 dagen ``hook_decisions`` per
+    item)."""
+    rows = ctx.db.fetch_all(
+        "SELECT download_id FROM stuck_import_actions WHERE download_id IS NOT NULL AND action "
+        "IN ('removed_blocklisted','replaced_no_seeders','failed')")
+    # hele bewaartermijn van hook_decisions: de opruimer kijkt pas na unimported_days
+    return {str(r["download_id"]).upper() for r in rows if r["download_id"]} | \
+        set(permanent_rejects(ctx, hours=REFUSED_LOOKBACK_HOURS))
+
+
+def permanently_refused(ctx: AppContext, download_id: str,
+                        refused: set[str] | None = None) -> bool:
     """Afgehandeld als vastgelopen (weg + blocklist) of blijvend geweigerd: nooit meer te
-    importeren, de opruimer mag hem na ``downloads.unimported_days`` weggooien."""
+    importeren, de opruimer mag hem na ``downloads.unimported_days`` weggooien. Geef bij een
+    lus ``refused`` (``refused_download_ids``) mee."""
     did = str(download_id or "").upper()
     if not did:
         return False
-    row = ctx.db.fetch_one(
-        "SELECT 1 AS x FROM stuck_import_actions WHERE upper(download_id)=? AND action IN "
-        "('removed_blocklisted','replaced_no_seeders','failed') LIMIT 1", (did,))
-    # hele bewaartermijn van hook_decisions: de opruimer kijkt pas na unimported_days
-    return row is not None or did in permanent_rejects(ctx, hours=REFUSED_LOOKBACK_HOURS)
+    return did in (refused if refused is not None else refused_download_ids(ctx))
 
 
 def _messages(q: dict[str, Any]) -> str:
@@ -309,21 +321,35 @@ async def find_target(ctx: AppContext, client: Any, instance_id: str,
                       if e.relation == "supports" and e.independent), default=0)
     if result.status not in ("verified", "probable") or confidence < threshold:
         return no(f"zekerheid {confidence} onder de drempel {threshold}: {result.reason_nl}")
-    # zelfde importcontrole als Sonarr bij de import vraagt; de grab zelf is hier het verkeerde
-    # gegeven en telt daarom niet mee (geen download-ID)
+    # zelfde importcontrole als Sonarr bij de import vraagt, met de echte download-ID en het
+    # audiobeleid; de grab zelf is hier het verkeerde gegeven en telt niet als bewijs (retarget)
     check = _pre_import(ctx, instance_id, {
         "series": {"id": sid, "tvdb_id": series.get("tvdbId"), "title": series.get("title"),
                    "series_type": series.get("seriesType")},
         "episodes": [{"id": eid, "season_number": ep.get("seasonNumber"),
                       "episode_number": ep.get("episodeNumber"),
                       "absolute_episode_number": ep.get("absoluteEpisodeNumber")}],
-        "path": v.get("path"), "release_title": title or name})
+        "path": v.get("path"), "release_title": title or name, "download_id": did,
+        "media_info": v.get("mediaInfo") or await _probe(str(v.get("path") or ""))},
+        retarget=True)
     if check.get("decision") != "accept":
         return no(f"MediaGuard-importcontrole: {check.get('message')}")
     return {"ok": True, "confidence": confidence, "episode": expected[0].label(),
             "files": [{**_file_payload(v, did), "seriesId": sid, "episodeIds": [eid]}],
             "reason_nl": f"{name} hoort bij {expected[0].label()} ({', '.join(sources)}, "
                          f"zekerheid {confidence})"}
+
+
+async def _probe(path: str) -> dict[str, Any]:
+    """ffprobe-uitvoer van het bestand als MediaGuard het pad zelf ziet, anders {}."""
+    from mediaguard.recovery.release_check import _ffprobe
+
+    if not path or not Path(path).is_file():
+        return {}
+    try:
+        return await asyncio.to_thread(_ffprobe, Path(path))
+    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
+        return {}
 
 
 async def _manual_import(client: Any, did: str, files: list[dict[str, Any]]) -> bool:
@@ -405,6 +431,11 @@ async def _dead_torrents(ctx: AppContext) -> dict[str, dict[str, Any]]:
 
 def _seen_row(ctx: AppContext, instance_id: str, q: dict[str, Any], did: str,
               reason: str, now: str) -> dict[str, Any] | None:
+    # open rij van de andere soort (dode torrent ↔ vastgelopen import): de klok begint opnieuw
+    ctx.db.execute(
+        "UPDATE stuck_import_actions SET first_seen_at=? WHERE instance_id=? AND download_id=? "
+        "AND action IS NULL AND (CASE WHEN COALESCE(reason,'') LIKE ? THEN 1 ELSE 0 END)<>?",
+        (now, instance_id, did, f"{NO_SEEDERS}%", int(reason.startswith(NO_SEEDERS))))
     ctx.db.execute(
         "INSERT INTO stuck_import_actions(instance_id,queue_id,download_id,title,reason,"
         "first_seen_at) VALUES (?,?,?,?,?,?) ON CONFLICT(instance_id,download_id) DO "

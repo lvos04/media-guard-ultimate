@@ -79,7 +79,7 @@ export function LibraryOptimize({ params }: { params: URLSearchParams }) {
                 </InlineState>
               ) : null}
               {Object.keys(disp?.progress_nl ?? data.progress).length ? <p className="t-2" style={{ fontSize: 14 }}>{t("migration.progress")}: {Object.entries(disp?.progress_nl ?? data.progress).map(([k, v]) => `${disp?.progress_nl ? k : codeLabel(k, locale)} ${num(v)}`).join(" · ")}</p> : null}
-              {data.limits ? <PlanLanes limits={data.limits} live={data.status === "running" || data.status === "paused"} /> : null}
+              {data.limits ? <PlanLanes limits={data.limits} live={data.status === "running" || data.status === "paused"} paused={data.status === "paused"} /> : null}
             </div>
           )}
         </ResourceView>
@@ -121,9 +121,10 @@ export function LibraryOptimize({ params }: { params: URLSearchParams }) {
 }
 
 /** Actieve downloadgrens, AV1-encoderbanen en per baan waarom die wacht (AV1 wacht nooit op downloads). */
-function PlanLanes({ limits: l, live }: { limits: NonNullable<OptimizationPlan["limits"]>; live: boolean }) {
+function PlanLanes({ limits: l, live, paused }: { limits: NonNullable<OptimizationPlan["limits"]>; live: boolean; paused: boolean }) {
   const { t, num } = useI18n();
-  const waiting = l.waiting_downloads || l.waiting_av1 || l.waiting_reason;
+  // gepauzeerd: geen oude wachtredenen en geen "AV1 loopt door" (er loopt niets)
+  const waiting = !paused && (l.waiting_downloads || l.waiting_av1 || l.waiting_reason);
   if (!live && !waiting) return null;
   const lanes = [
     l.encodes_gpu_cap !== undefined ? `GPU ${num(l.encodes_gpu_busy ?? 0)} / ${num(l.encodes_gpu_cap)}` : null,

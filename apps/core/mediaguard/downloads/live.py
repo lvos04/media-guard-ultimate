@@ -174,20 +174,36 @@ def dead_torrent(item: dict[str, Any]) -> bool:
                                                or item.get("status") == "stalled")
 
 
-def dead_since(item: dict[str, Any], first_seen: datetime | None = None) -> datetime | None:
-    """Vanaf wanneer de torrent er staat: ``added_on`` van qBittorrent, anders het eerste
-    moment dat MediaGuard hem zag (``stuck_import_actions.first_seen_at``)."""
+def dead_since(item: dict[str, Any], first_seen: datetime | None = None,
+               now: datetime | None = None) -> datetime | None:
+    """Vanaf wanneer de torrent er staat: ``added_on`` van qBittorrent (als die geldig is,
+    dus niet in de toekomst), anders het eerste moment dat MediaGuard hem dood zag
+    (``stuck_import_actions.first_seen_at``)."""
     added = item.get("added_on")
     if isinstance(added, int | float) and added > 0:
-        return datetime.fromtimestamp(added, UTC)
+        at = datetime.fromtimestamp(added, UTC)
+        if at <= (now or datetime.now(UTC)):
+            return at
     return first_seen
 
 
-def expired_dead(item: dict[str, Any], hours: float, first_seen: datetime | None = None,
+def expired_dead(item: dict[str, Any], hours: float, first_seen: datetime | None,
                  now: datetime | None = None) -> bool:
-    """Dode 0%-torrent die al langer dan ``hours`` (``imports.stuck_after_hours``) staat."""
-    since = dead_since(item, first_seen) if dead_torrent(item) else None
-    return since is not None and (now or datetime.now(UTC)) - since >= timedelta(hours=hours)
+    """Bevestigd dode 0%-torrent (H1). Alle drie nodig:
+
+    1. nu dood (``dead_torrent``);
+    2. MediaGuard zag hem zelf over minstens twee controles dood: ``first_seen`` komt uit de
+       eigen trackingrij, die gewist wordt zodra de torrent niet meer dood is, en ligt minstens
+       ``min(hours, 1)`` uur terug. Een herstart, wachtrij of tracker-hik leidt zo nooit bij de
+       eerste waarneming tot verwijderen;
+    3. in totaal minstens ``hours`` (``imports.stuck_after_hours``) oud (``dead_since``)."""
+    if first_seen is None or not dead_torrent(item):
+        return False
+    now = now or datetime.now(UTC)
+    if now - first_seen < timedelta(hours=min(float(hours), 1.0)):
+        return False
+    since = dead_since(item, first_seen, now)
+    return since is not None and now - since >= timedelta(hours=hours)
 
 
 async def client_downloads(ctx: AppContext) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:

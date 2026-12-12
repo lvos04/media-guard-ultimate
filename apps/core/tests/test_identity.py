@@ -6,7 +6,14 @@ import httpx
 import pytest
 
 from mediaguard.identity import adapters, service
-from mediaguard.identity.engine import EpisodeRef, Observation, refs_match, resolve
+from mediaguard.identity.engine import (
+    EpisodeRef,
+    Evidence,
+    Observation,
+    decide,
+    refs_match,
+    resolve,
+)
 from mediaguard.identity.parser import parse_release
 
 
@@ -104,7 +111,13 @@ def test_conflicting_strong_evidence_is_uncertain():
     obs = Observation(path=FILE, hash_episodes=[EpisodeRef(1, 3)],
                       grabbed_episodes=[EpisodeRef(2, 3)])
     r = resolve(EXPECTED_S02E03, obs)
-    assert r.status == "uncertain" and not r.actionable
+    # MG-148 H2: een bekende hash (95) wint van de downloadhistorie (85): nooit 'uncertain'
+    # (dat wordt standaard geïmporteerd), wel handmatige review in plaats van zelf vervangen
+    assert r.status == "mismatch" and not r.actionable
+    # twee sterke bronnen onder het veto-gewicht blijven elkaar tegenspreken: uncertain
+    r = decide(EXPECTED_S02E03, [Evidence("download_history", "supports", "g"),
+                                 Evidence("anime_mapping", "contradicts", "m", weight=85)])
+    assert r.status == "uncertain"
 
 
 def test_verified_and_probable():

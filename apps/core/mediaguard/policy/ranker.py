@@ -100,6 +100,7 @@ def evaluate_candidate(
     cand: Candidate, cfg: dict[str, Any], *, expected: list[EpisodeRef] | None = None,
     formats: list[CustomFormat] | None = None, false_claim_titles: set[str] | None = None,
     is_anime: bool = False, series_title: str | None = None,
+    known_titles: dict[tuple[int, int], str] | None = None,
 ) -> Ranked:
     parsed = parse_release(cand.title)
     order = list(cfg.get("ranking_order") or [])
@@ -114,8 +115,10 @@ def evaluate_candidate(
                 if parsed.season is not None and parsed.episodes else
                 [EpisodeRef(absolute=a) for a in parsed.absolute_episodes])
         match = refs_match(expected, refs) if refs else None
-        if all(title_number_match(e, cand.title, series_title) for e in expected):
-            identity_key = 2  # titel én nummer: andere seizoensnummering is geen afwijking
+        if all(title_number_match(e, cand.title, series_title, known_titles) for e in expected):
+            # exact titelsegment én strikt passend nummer: andere seizoensordening is geen
+            # afwijking (zelfde regel als identity.engine)
+            identity_key = 2
             labels["identity"] = "afleveringstitel en nummer kloppen"
         elif match is True:
             identity_key = 2

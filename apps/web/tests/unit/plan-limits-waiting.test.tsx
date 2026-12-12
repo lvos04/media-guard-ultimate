@@ -66,6 +66,15 @@ describe("plan: grenzen en wachtredenen per baan", () => {
     await act(() => root.unmount());
   });
 
+  it("toont bij een gepauzeerd plan geen oude wachtredenen en geen 'AV1 loopt door'", async () => {
+    const { text, root } = await render("paused", { ...lanes, waiting_downloads: "Limiet van 50 bereikt", waiting_av1: null, waiting_reason: "oud" });
+    expect(text("plan-lanes-downloads")).toContain("6 / 50");
+    expect(text("plan-lanes-wait")).toBeNull();
+    expect(text("plan-av1-continues")).toBeNull();
+    expect(text("plan-wait-downloads")).toBeNull();
+    await act(() => root.unmount());
+  });
+
   it("verbergt het blok bij een proefplan zonder wachtreden, en werkt zonder de nieuwe velden", async () => {
     const dry = await render("dry_run", lanes);
     expect(dry.text("plan-lanes")).toBeNull();

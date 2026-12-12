@@ -334,6 +334,7 @@ async def _search(ctx: AppContext, item: dict[str, Any], context: dict[str, Any]
     return f"EpisodeSearch {episode_ids}"
 
 
+LANE_WAIT = "max gelijktijdige encodes bereikt"
 WAITING_NL = {
     "max actieve downloads bereikt": "er lopen al zoveel downloads als ingesteld; het plan "
                                      "gaat vanzelf verder zodra er een klaar is",
@@ -606,7 +607,7 @@ async def run_batch(ctx: AppContext, plan_id: int, track: str = "all") -> dict[s
                 deferred.append("bibliotheek nog vergrendeld")
                 continue
             if not budget.has_room() or budget.refusals() >= lanes.MAX_LANE_FULL_PER_ROUND:
-                deferred.append("max gelijktijdige encodes bereikt")
+                deferred.append(LANE_WAIT)
                 continue
             if state["staging_free_bytes"] < reserve + int(item["size"] or 0):
                 deferred.append("onvoldoende stagingruimte (incl. reserve)")
@@ -637,7 +638,7 @@ async def run_batch(ctx: AppContext, plan_id: int, track: str = "all") -> dict[s
 
                     _remember_skip(ctx, item["path"] or "", exc.code, exc.message)
                     budget.refused(exc.lane)
-                    deferred.append("max gelijktijdige encodes bereikt")
+                    deferred.append(LANE_WAIT)
                     continue
                 status, result["error"] = "blocked", f"{exc.code}: {exc.message}"
         elif action == "verify":
@@ -656,6 +657,8 @@ async def run_batch(ctx: AppContext, plan_id: int, track: str = "all") -> dict[s
         processed += 1
     plan_left = _left(ctx, plan_id, "all")
     left = plan_left if track == "all" else _left(ctx, plan_id, track)
+    if track == "av1" and left and not rows:  # alles net 'baan vol' (LANE_FULL): wachten
+        deferred.append(LANE_WAIT)
     waiting = sorted(set(deferred))[0] if deferred and not processed else None
     _remember_waiting(ctx, plan_id, track, waiting if left else None)
     if processed:
@@ -733,8 +736,13 @@ def watchdog(ctx: AppContext, plan_id: int, remaining: int,
 
 
 def watchdog_tick(ctx: AppContext) -> int:
-    """Voor de continue lus: ook een plan waarvan de job niet meer draait, wordt bewaakt."""
+    """Voor de continue lus: ook een plan waarvan de job niet meer draait, wordt bewaakt, en
+    een lopend plan met AV1-werk zonder AV1-job (gestorven, of plan van vóór de splitsing)
+    krijgt die job terug (M2)."""
+    from mediaguard.optimization.api import ensure_av1_job
+
     sent = 0
     for row in ctx.db.fetch_all("SELECT id FROM optimization_plans WHERE status='running'"):
+        ensure_av1_job(ctx, int(row["id"]), "svc:optimize")
         sent += watchdog(ctx, int(row["id"]), _left(ctx, int(row["id"]), "all"))
     return sent

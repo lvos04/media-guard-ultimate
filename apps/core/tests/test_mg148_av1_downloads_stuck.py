@@ -629,9 +629,17 @@ def _torrent(did: str, *, hours: float, seeds: int = 0, progress: float = 0.0,
 def test_b_dode_torrent_herkenning():
     from mediaguard.downloads import live
 
+    now = datetime.now(UTC)
     assert live.dead_torrent(_torrent(DEAD, hours=7))
-    assert live.expired_dead(_torrent(DEAD, hours=7), 6)
-    assert not live.expired_dead(_torrent(DEAD, hours=5), 6)
+    # H1: nooit op de eerste waarneming, ook niet met een oude added_on
+    assert not live.expired_dead(_torrent(DEAD, hours=7), 6, None)
+    assert not live.expired_dead(_torrent(DEAD, hours=7), 6, now)
+    assert not live.expired_dead(_torrent(DEAD, hours=7), 6, now - timedelta(minutes=59))
+    assert live.expired_dead(_torrent(DEAD, hours=7), 6, now - timedelta(hours=1))
+    assert not live.expired_dead(_torrent(DEAD, hours=5), 6, now - timedelta(hours=1))
+    # added_on in de toekomst (klok van de client): telt niet, eigen waarneming beslist
+    assert not live.expired_dead(_torrent(DEAD, hours=-3), 6, now - timedelta(hours=2))
+    assert live.expired_dead(_torrent(DEAD, hours=-3), 6, now - timedelta(hours=6, minutes=1))
     assert not live.dead_torrent(_torrent(DEAD, hours=7, seeds=2))
     assert not live.dead_torrent(_torrent(DEAD, hours=7, progress=12.5))
     assert not live.dead_torrent(_torrent(DEAD, hours=7, complete=1))
@@ -644,8 +652,11 @@ def test_b_dode_torrent_herkenning():
                                   "state": "downloading"})
     # zonder added_on: vanaf het eerste moment gezien
     old = {**_torrent(DEAD, hours=7), "added_on": None}
-    assert not live.expired_dead(old, 6)
-    assert live.expired_dead(old, 6, datetime.now(UTC) - timedelta(hours=6, minutes=1))
+    assert not live.expired_dead(old, 6, None)
+    assert not live.expired_dead(old, 6, now - timedelta(hours=5))
+    assert live.expired_dead(old, 6, now - timedelta(hours=6, minutes=1))
+    # niet meer dood (seeds terug): nooit verlopen, hoe oud de rij ook is
+    assert not live.expired_dead(_torrent(DEAD, hours=7, seeds=1), 6, now - timedelta(hours=9))
 
 
 def test_b_qbit_levert_zwermvelden(b1ctx):  # noqa: F811
@@ -703,6 +714,7 @@ async def test_b_dode_torrent_telt_niet_en_wordt_vervangen_met_usenet_voorrang(
         "checked": 1, "fixed": 0, "retargeted": 0}
     assert stuck.blocked_download_ids(ctx) == set()  # geen blokkade vóór de wachttijd
     fake = _dead_setup(ctx, monkeypatch, hours=7)  # al 7 uur op 0% zonder seeders
+    _age_stuck(ctx, 1)  # MediaGuard zag hem al een uur geleden dood (vorige controle)
     assert await runner.live_active_downloads(ctx) == 1  # bezet geen plek meer
     res = await stuck.check_instance(ctx, "sonarr-series")
     assert res["replaced_no_seeders"] == 1
@@ -768,6 +780,9 @@ async def test_b_dode_torrent_alleen_in_qbittorrent_veilig_weg(b1ctx, monkeypatc
         return Qbit()
 
     monkeypatch.setattr(stuck, "_qbit_for", qbit_for)
+    first = await stuck.check_instance(ctx, "sonarr-series")
+    assert "replaced_no_seeders" not in first and removed == []  # eerste waarneming
+    _age_stuck(ctx, 1.5)
     res = await stuck.check_instance(ctx, "sonarr-series")
     assert res["replaced_no_seeders"] == 1 and removed == [DEAD]
     assert not fake.calls_to("DELETE", "/api/v3/queue")
@@ -776,6 +791,74 @@ async def test_b_dode_torrent_alleen_in_qbittorrent_veilig_weg(b1ctx, monkeypatc
     # een andere instantie zonder eigen grab laat hem staan
     wire(ctx, "sonarr-anime", FakeArr("sonarr"))
     assert "replaced_no_seeders" not in await stuck.check_instance(ctx, "sonarr-anime")
+
+
+async def test_b_h1_oude_added_on_eerste_waarneming_nooit_weg(b1ctx, monkeypatch):  # noqa: F811
+    """N4 H1: torrent met added_on 7 uur geleden (wachtrij, herstart, tracker-hik) wordt bij
+    de eerste waarneming niet weggehaald of geblokkeerd en telt nog als lopend. Pas na een
+    tweede waarneming (≥ 1 uur later, nog steeds 0 seeds/0 complete/0%) wel vervangen."""
+    from mediaguard.downloads.failures import refused_titles
+
+    ctx = b1ctx
+    fake = _dead_setup(ctx, monkeypatch, hours=7)
+    assert await runner.live_active_downloads(ctx) == 2  # nog niet bevestigd dood: telt mee
+    res = await stuck.check_instance(ctx, "sonarr-series")
+    assert "replaced_no_seeders" not in res and res["checked"] == 1
+    assert not fake.calls_to("DELETE", "/api/v3/queue/41")
+    assert STARGIRL not in refused_titles(ctx, "sonarr-series")
+    assert not [c for c in fake.commands.values() if c["name"] == "EpisodeSearch"]
+    assert await runner.live_active_downloads(ctx) == 2
+    # 40 minuten later: nog te kort waargenomen
+    _age_stuck(ctx, 40 / 60)
+    assert "replaced_no_seeders" not in await stuck.check_instance(ctx, "sonarr-series")
+    assert await runner.live_active_downloads(ctx) == 2
+    # tussendoor seeds terug: de trackingrij gaat weg, een latere hik begint weer op 0
+    fake = _dead_setup(ctx, monkeypatch, hours=7)
+    from mediaguard.downloads import live
+
+    async def alive(_ctx):
+        return [_torrent(DEAD, hours=7, seeds=3, state="downloading")], []
+
+    monkeypatch.setattr(live, "client_downloads", alive)
+    await stuck.check_instance(ctx, "sonarr-series")
+    assert ctx.db.fetch_one("SELECT COUNT(*) AS n FROM stuck_import_actions")["n"] == 0
+    fake = _dead_setup(ctx, monkeypatch, hours=7)
+    assert "replaced_no_seeders" not in await stuck.check_instance(ctx, "sonarr-series")
+    assert not fake.calls_to("DELETE", "/api/v3/queue/41")
+    # tweede waarneming ruim een uur later, nog steeds dood: nu wel vervangen
+    _age_stuck(ctx, 1.2)
+    assert await runner.live_active_downloads(ctx) == 1
+    res = await stuck.check_instance(ctx, "sonarr-series")
+    assert res["replaced_no_seeders"] == 1
+    assert len(fake.calls_to("DELETE", "/api/v3/queue/41")) == 1
+    assert STARGIRL in refused_titles(ctx, "sonarr-series")
+
+
+async def test_m5_arr_weg_client_bereikbaar_zonder_items_telt_nul(b1ctx, monkeypatch):  # noqa: F811
+    """Sonarr/Radarr onbereikbaar, downloadclient wel (0 items): 0 lopende downloads, geen
+    terugval op de verouderde grab-administratie."""
+    from types import SimpleNamespace
+
+    ctx = b1ctx
+    fake = _live_setup(ctx, monkeypatch)
+    fake.fail_paths["/api/v3/queue"] = 500
+    cfg = SimpleNamespace(download_clients=[SimpleNamespace(enabled=True, name="qb")])
+    monkeypatch.setattr("mediaguard.provisioning.store.load", lambda _ctx: cfg)
+    plan = _plan(ctx, planner.CONTINUOUS_ACTOR)
+    _stale_admin(ctx, plan)
+    assert runner.active_downloads(ctx, hours=6) == 10  # de terugval zou 10 zeggen
+    assert await runner.running_downloads(ctx) == []
+    assert await runner.live_active_downloads(ctx) == 0
+    assert runner.live_count(ctx) == 0
+    # client geeft een fout: dan pas de terugval
+    from mediaguard.downloads import live
+
+    async def broken(_ctx):
+        return [], [{"client": "qb", "error": "weg"}]
+
+    monkeypatch.setattr(live, "client_downloads", broken)
+    assert await runner.running_downloads(ctx) is None
+    assert await runner.live_active_downloads(ctx) == 10
 
 
 async def test_b_geblokkeerde_import_2_uur_andere_vastloper_6_uur(b1ctx):  # noqa: F811
@@ -871,3 +954,194 @@ def test_c_engine_en_ranker_titel_nummer(b1ctx):  # noqa: F811
     bad = hooks.pre_grab(ctx, "sonarr-series", {**body, "release": {"title": WRATH + "-GRP"}})
     assert ok["reason_code"] != "IDENTITY_MISMATCH" and ok["decision"] == "accept", ok
     assert bad["decision"] == "reject" and bad["reason_code"] == "IDENTITY_MISMATCH"
+
+
+# -- N4-herstel H2: strikt titelsegment, strikte nummerregel, veto van gebruiker en hash ---
+HALLOWEEN_II = "Show.S02E05.Halloween.II.1080p.WEB-DL.H264-GRP"
+
+
+def _halloween(ctx, *, absolute: bool = False) -> dict:
+    """Serie 70: S01E05 'Halloween' en S02E05 'Halloween II'; de download is gegrabd voor
+    S02E05, Sonarr wil hem als S01E05 importeren."""
+    rows = [(7105, 1, 5, 5, "Halloween"), (7205, 2, 5, 30, "Halloween II"),
+            (7107, 1, 7, 7, "Sweet Revenge"), (7407, 4, 7, 52, "Sweet Revenge Returns")]
+    for pid, season, ep, abs_, title in rows:
+        ctx.db.execute(
+            "INSERT INTO lib_episodes(instance_id,provider_id,series_provider_id,season_number,"
+            "episode_number,absolute_episode_number,title,synced_at) VALUES "
+            "('sonarr-series',?,70,?,?,?,?,?)",
+            (pid, season, ep, abs_ if absolute else None, title, utcnow()))
+    ctx.db.execute(
+        "INSERT INTO release_provenance(instance_id,event_type,download_id,series_id,"
+        "episodes_json,release_title,idempotency_key,received_at) VALUES "
+        "('sonarr-series','Grab','HAL1',70,?,?,'g-hal',?)",
+        (dumps([{"id": 7205, "season_number": 2, "episode_number": 5}]), HALLOWEEN_II,
+         utcnow()))
+    return {"series": {"id": 70, "tvdb_id": 7070, "title": "Show", "series_type": "standard"},
+            "episodes": [{"id": 7105, "season_number": 1, "episode_number": 5}],
+            "download_id": "HAL1"}
+
+
+def test_h2_titelbotsingen_tussen_seizoenen_geen_titeltreffer():
+    from mediaguard.identity.engine import EpisodeRef, title_number_match, title_segment
+
+    assert title_segment("Show.S02E05.Halloween.II.1080p") == ["halloween", "ii"]
+    assert not title_number_match(EpisodeRef(1, 5, title="Halloween"),
+                                  "Show.S02E05.Halloween.II.1080p")
+    assert not title_number_match(EpisodeRef(2, 7, title="Revenge"),
+                                  "Show.S04E07.Sweet.Revenge.1080p")
+    assert title_segment("Show.S01E05.1080p.Remastered.WEB-DL") == []
+    assert not title_number_match(EpisodeRef(1, 5, title="Remastered"),
+                                  "Show.S01E05.1080p.Remastered.WEB-DL")
+    # ook als de serie absolute nummers heeft: een andere seizoensordening telt alleen bij
+    # een titel van minstens 2 woorden, en niet als de genoemde aflevering die titel draagt
+    assert not title_number_match(EpisodeRef(1, 5, 5, title="Halloween"),
+                                  "Show.S02E05.Halloween.1080p")
+    assert not title_number_match(
+        EpisodeRef(1, 7, 7, title="Sweet Revenge"), "Show.S04E07.Sweet.Revenge.1080p",
+        known_titles={(4, 7): "Sweet Revenge Returns"})
+    # Bleach TYBW blijft een exacte treffer, ook in Sonarr- en fansub-naamgeving
+    want = EpisodeRef(17, 37, absolute=403, title="SHADOWS GONE")
+    for name in ("BLEACH.Thousand.Year.Blood.War.S01E37.SHADOWS.GONE.1080p.WEB-DL.mkv",
+                 "Bleach - S17E37 - SHADOWS GONE WEBDL-1080p.mkv",
+                 "[Grp] Bleach - 403 - Shadows Gone (1080p) [ABCD1234].mkv"):
+        assert title_segment(name) == ["shadows", "gone"], name
+        assert title_number_match(want, name, "Bleach"), name
+    assert not title_number_match(want, "BLEACH.S01E37.SHADOWS.GONE.AGAIN.1080p", "Bleach")
+
+
+@pytest.mark.parametrize("absolute", [False, True])
+@pytest.mark.parametrize("name", [HALLOWEEN_II, "Show.S02E05.Halloween.1080p.WEB-DL-GRP"])
+def test_h2_downloadhistorie_naar_andere_echte_aflevering_blijft_mismatch(
+        b1ctx, name, absolute):  # noqa: F811
+    from mediaguard.hooks import service as hooks
+    from mediaguard.identity import service as identity
+
+    ctx = b1ctx
+    body = _halloween(ctx, absolute=absolute)
+    res = hooks._pre_import(ctx, "sonarr-series", {
+        **body, "path": f"/downloads/complete/tv/{name}/{name}.mkv", "release_title": name})
+    assert res["decision"] == "reject" and res["reason_code"] == "IDENTITY_MISMATCH", res
+    latest = identity.latest(ctx, "sonarr-series", "episode_file", "7105")
+    assert latest["status"] == "mismatch"
+    assert "episode_title_number" not in {e["source"] for e in latest["evidence"]}
+    # pre-grab (ranker): zelfde striktheid
+    grab = hooks.pre_grab(ctx, "sonarr-series", {**body, "release": {"title": HALLOWEEN_II}})
+    assert grab["decision"] == "reject" and grab["reason_code"] == "IDENTITY_MISMATCH"
+
+
+def test_h2_gebruikersafwijzing_en_hashconflict_winnen_van_titeltreffer(b1ctx):  # noqa: F811
+    from mediaguard.hooks import service as hooks
+    from mediaguard.identity.engine import EpisodeRef, Observation, resolve
+
+    want = [EpisodeRef(17, 37, absolute=403, title="SHADOWS GONE")]
+    path = f"/downloads/{TYBW}.mkv"
+    base = resolve(want, Observation(path=path, series_title="Bleach"))
+    assert "episode_title_number" in {e.source for e in base.evidence
+                                      if e.relation == "supports"}
+    rejected = resolve(want, Observation(path=path, series_title="Bleach", user_rejected=True))
+    assert rejected.status == "mismatch" and not rejected.actionable
+    hashed = resolve(want, Observation(path=path, series_title="Bleach",
+                                       hash_episodes=[EpisodeRef(2, 17)]))
+    assert hashed.status == "mismatch"
+    assert hashed.actual == [EpisodeRef(2, 17)]
+    # met grab-historie erbij (sterk ondersteunend, 85): nog steeds mismatch, nooit uncertain
+    both = resolve(want, Observation(path=path, series_title="Bleach",
+                                     grabbed_episodes=list(want),
+                                     hash_episodes=[EpisodeRef(2, 17)]))
+    assert both.status == "mismatch" and not both.actionable
+    # in de hook (uitstel bij twijfel staat standaard uit): de afwijzing van de gebruiker
+    # leidt nooit tot importeren
+    ctx = b1ctx
+    body = _tybw(ctx, {"season_number": 17, "episode_number": 37})
+    ctx.config.set("global", "", "hooks.preimport_defer_on_uncertain", False, "t")
+    ctx.db.execute(
+        "INSERT INTO identity_results(instance_id,kind,provider_id,status,confidence,"
+        "actionable,expected_json,actual_json,evidence_json,reason_nl,source,created_at) "
+        "VALUES ('sonarr-series','episode_file','5137','mismatch',1,0,'[]','[]','[]','x',"
+        "'user',?)", (utcnow(),))
+    res = hooks._pre_import(ctx, "sonarr-series", {
+        **body, "path": f"/downloads/complete/tv/{TYBW}/{TYBW}.mkv", "release_title": TYBW})
+    assert res["decision"] != "accept", res
+
+
+def test_h2_tybw_met_foute_historie_naar_andere_echte_aflevering_blijft_geaccepteerd(
+        b1ctx):  # noqa: F811
+    from mediaguard.hooks import service as hooks
+
+    ctx = b1ctx
+    body = _tybw(ctx, {"season_number": 2, "episode_number": 17})
+    ctx.config.set("global", "", "hooks.preimport_defer_on_uncertain", False, "t")
+    # S02E17 bestaat echt in de bibliotheek, met een heel andere titel
+    ctx.db.execute(
+        "INSERT INTO lib_episodes(instance_id,provider_id,series_provider_id,season_number,"
+        "episode_number,absolute_episode_number,title,synced_at) VALUES "
+        "('sonarr-series',5217,50,2,17,37,'Rukia Returns',?)", (utcnow(),))
+    name = "BLEACH.Thousand.Year.Blood.War.S01E37.SHADOWS.GONE.1080p.WEB-DL.mkv"
+    res = hooks._pre_import(ctx, "sonarr-series", {
+        **body, "path": f"/downloads/complete/tv/{name}", "release_title": name[:-4]})
+    assert res["decision"] == "accept", res
+
+
+# -- N4-herstel M1: retarget-import toetst het audiobeleid met media_info en download-ID --
+@pytest.mark.parametrize("media_info,ok", [
+    ({"audioLanguages": "jpn", "subtitles": "eng"}, False),
+    ({"audioLanguages": "dut/jpn"}, True),
+    (None, False),  # niet te bepalen en verplicht: niet blind importeren
+])
+async def test_m1_retarget_toetst_audiobeleid(b1ctx, media_info, ok):  # noqa: F811
+    ctx = b1ctx
+    fake = _bleach(ctx)
+    ctx.config.set("instance", "sonarr-anime", "audio.nl_audio_mode", "required", "t")
+    # zelfde beleid als de gewone pre-import (afdwingen staat standaard uit)
+    ctx.config.set("global", "", "hooks.preimport_enforce_audio", True, "t")
+    if media_info is not None:
+        fake.manual_import[0]["mediaInfo"] = media_info
+    await stuck.check_instance(ctx, "sonarr-anime")
+    _age_stuck(ctx, 2.1)
+    res = await stuck.check_instance(ctx, "sonarr-anime")
+    imports = [c for c in fake.commands.values() if c["name"] == "ManualImport"]
+    check = ctx.db.fetch_one(
+        "SELECT download_id, decision, reason_code FROM hook_decisions WHERE "
+        "hook='pre_import' AND instance_id='sonarr-anime' ORDER BY id DESC LIMIT 1")
+    assert check["download_id"] == DID  # de echte download-ID gaat mee
+    if ok:
+        assert res["retargeted"] == 1 and len(imports) == 1
+        assert check["decision"] == "accept"
+    else:
+        assert res["retargeted"] == 0 and res["fixed"] == 1 and not imports
+        assert (check["decision"], check["reason_code"]) == ("reject", "AUDIO_REQUIREMENT")
+        row = ctx.db.fetch_one("SELECT action FROM stuck_import_actions")
+        assert row["action"] == "removed_blocklisted"
+        [note] = _notifications(ctx, "stuck-import|%")
+        assert "Nederlandse audio" in str(note)
+
+
+# -- N4-herstel M2: AV1-baan met alleen volle encoderbanen wacht zonder poging -------------
+async def test_m2_av1_alleen_volle_banen_geeft_waiting_en_watchdog_herstelt_job(ctx):
+    from mediaguard.encoding.autopilot import _remember_skip
+
+    plan = _plan(ctx, planner.CONTINUOUS_ACTOR)
+    _item(ctx, plan, "av1", "/m/vol.mkv")
+    _remember_skip(ctx, "/m/vol.mkv", "LANE_FULL", "baan vol")
+    job = opt_api._enqueue_track(ctx, plan, "av1", "t")
+    jc = jobs.JobContext(job, "optimize.run_av1", {"plan_id": plan, "track": "av1"}, None,
+                         None, ctx)
+    with pytest.raises(jobs.Waiting) as exc:
+        await opt_api._run_av1(jc)
+    assert exc.value.delay_seconds == 60 and "alle AV1-banen zijn bezet" in str(exc.value)
+    # de job is (bv. na 6 dagen RetryLater in een oude versie) gestorven: de watchdog van de
+    # continue lus plant hem opnieuw in, zolang het plan loopt en AV1-werk heeft
+    ctx.db.execute("UPDATE jobs SET status='failed' WHERE id=?", (job,))
+    runner.watchdog_tick(ctx)
+    again = ctx.db.fetch_dicts("SELECT id FROM jobs WHERE job_type='optimize.run_av1' AND "
+                               "status='queued'")
+    assert len(again) == 1 and again[0]["id"] != job
+    runner.watchdog_tick(ctx)  # geen tweede
+    assert ctx.db.fetch_one("SELECT COUNT(*) AS n FROM jobs WHERE job_type='optimize.run_av1' "
+                            "AND status='queued'")["n"] == 1
+    # gepauzeerd plan: niets opnieuw inplannen
+    ctx.db.execute("UPDATE jobs SET status='cancelled'")
+    ctx.db.execute("UPDATE optimization_plans SET status='paused' WHERE id=?", (plan,))
+    runner.watchdog_tick(ctx)
+    assert ctx.db.fetch_one("SELECT COUNT(*) AS n FROM jobs WHERE status='queued'")["n"] == 0

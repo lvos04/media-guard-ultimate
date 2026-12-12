@@ -32,16 +32,32 @@
   zet MediaGuard de release op de blocklist, haalt hem weg (uit Sonarr/Radarr, of rechtstreeks uit
   qBittorrent als alleen de client hem nog kent, zonder bestanden te wissen), geeft 48 uur
   voorrang aan Usenet voor dat item (torrents zonder seeders worden dan geweigerd) en zoekt één
-  keer opnieuw, met één melding. De leeftijd komt uit qBittorrent zelf, dus een torrent die al
-  uren vastzit wordt meteen herkend.
-- **Identiteitscontrole kent afleveringstitels.** Bevat de bestands- of releasenaam de
-  onderscheidende afleveringstitel én een passend nummer (zelfde absolute nummer, scene-nummer of
-  afleveringsnummer), dan telt dat als sterk bewijs (85). Een ander seizoensnummer of een grab
-  voor een anders genummerde aflevering geeft dan geen "verkeerde aflevering" meer, bijvoorbeeld
-  `BLEACH.Thousand.Year.Blood.War.S01E37.SHADOWS.GONE` voor S17E37 (#403). Noemt de naam een
-  andere titel, dan blijft de weigering streng. Titels en nummering komen zo nodig uit de
+  keer opnieuw, met één melding. Nooit bij de eerste waarneming: MediaGuard moet de torrent zelf
+  over minstens twee controles, minstens een uur (of de wachttijd als die korter is) achter
+  elkaar dood hebben gezien, en de totale leeftijd (uit qBittorrent, anders de eerste waarneming)
+  moet de wachttijd halen. Komen er tussendoor bronnen terug, dan begint de klok opnieuw. Een
+  torrent die al uren vastzit wordt zo binnen ongeveer een uur na de update vervangen; een
+  herstart, wachtrij of tijdelijk weggevallen tracker leidt nooit tot verwijderen.
+- **Identiteitscontrole kent afleveringstitels.** Is het titelsegment van de bestands- of
+  releasenaam (na `SxxEyy`/`1x02`/`- 403`, vóór kwaliteits- en brontags) exact gelijk aan de
+  onderscheidende afleveringstitel en klopt het nummer strikt (zelfde seizoen en aflevering,
+  scene- of absolute nummer, of bij anime-nummering met een titel van minstens twee woorden
+  hetzelfde afleveringsnummer in een andere seizoensordening), dan telt dat als sterk bewijs (85).
+  Een grab voor een anders genummerde aflevering geeft dan geen "verkeerde aflevering" meer,
+  bijvoorbeeld `BLEACH.Thousand.Year.Blood.War.S01E37.SHADOWS.GONE` voor S17E37 (#403). Noemt de
+  naam een andere of langere titel ("Halloween II" tegenover "Halloween"), of wijst de
+  downloadhistorie naar een andere aflevering met die titel, dan blijft de weigering streng. Een
+  handmatige afwijzing of een bekende hash van een andere aflevering wint altijd: dat wordt nooit
+  "onzeker" (en dus nooit zomaar geïmporteerd). Titels en nummering komen zo nodig uit de
   bibliotheek-cache; ook de controle vóór het downloaden gebruikt dit. Oude twijfelgevallen worden
   automatisch opnieuw beoordeeld.
+- **Her-koppelde import toetst ook het audiobeleid.** Bij het alsnog importeren op de juiste
+  aflevering geeft MediaGuard de echte download-ID en de mediainfo (van Sonarr, of via ffprobe als
+  MediaGuard het bestand ziet) mee aan de importcontrole. Is Nederlandse audio verplicht en
+  afgedwongen en ontbreekt die of is die niet te bepalen, dan wordt er niet her-koppeld.
+- **De AV1-baan sterft niet meer uit.** Zitten alle encoderbanen vol, dan wacht de AV1-job (telt
+  niet als poging) en kijkt hij elke minuut opnieuw. Ontbreekt de AV1-job van een lopend plan
+  toch, dan plant MediaGuard hem vanzelf opnieuw in.
 - **Melding bij een stilstaand plan** ("Melding bij stilstaand optimalisatieplan na (uur)",
   standaard 2 uur): één melding met de oorzaak als een plan niets verwerkt terwijl de
   AV1-wachtrij leeg is.

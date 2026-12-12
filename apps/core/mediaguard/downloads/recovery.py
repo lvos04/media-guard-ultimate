@@ -65,15 +65,23 @@ def status_of(ctx: AppContext, key: str) -> str | None:
     return entry.get("status") if entry else None
 
 
-def janitor_may_remove(ctx: AppContext, key: str) -> bool:
+def refused_ids(ctx: AppContext) -> set[str]:
+    """Blijvend geweigerde download-ID's, één keer per ronde (``wanted.stuck``)."""
+    from mediaguard.wanted.stuck import refused_download_ids
+
+    return refused_download_ids(ctx)
+
+
+def janitor_may_remove(ctx: AppContext, key: str, refused: set[str] | None = None) -> bool:
     """De opruimer mag een voltooid-maar-niet-geïmporteerd item pas weggooien als dit
     vangnet het heeft geprobeerd, of als het blijvend geweigerd is (MG-148: vastgelopen
-    import afgehandeld, of ``IDENTITY_MISMATCH``): dat telt als niet te herstellen."""
+    import afgehandeld, of ``IDENTITY_MISMATCH``): dat telt als niet te herstellen.
+    ``refused``: de set van ``refused_ids`` (bij een lus één keer ophalen)."""
     from mediaguard.wanted.stuck import permanently_refused
 
     if not bool(ctx.config.value("downloads.recovery_enabled")):
         return True
-    return status_of(ctx, key) in FINAL or permanently_refused(ctx, key)
+    return status_of(ctx, key) in FINAL or permanently_refused(ctx, key, refused)
 
 
 def register_settings() -> None:
@@ -253,6 +261,7 @@ async def run_once(ctx: AppContext) -> dict[str, Any]:
         for c in ctx.services.pop("_janitor_open", []) or []:
             await c.__aexit__(None, None, None)
     by_id, by_title, imported, queued = await _grabs(ctx)
+    refused = refused_ids(ctx)  # één keer per ronde, niet per item
     state = _state(ctx)
     items: dict[str, Any] = dict(state.get("items") or {})
     now = datetime.now(UTC)
@@ -279,7 +288,8 @@ async def run_once(ctx: AppContext) -> dict[str, Any]:
         if it.active or it.failed or key in queued or it.completed_at is None or \
                 now - it.completed_at < SETTLE or entry.get("status") in FINAL:
             continue
-        if permanently_refused(ctx, key):  # nooit een geweigerde download alsnog importeren
+        # nooit een geweigerde download alsnog importeren
+        if permanently_refused(ctx, key, refused):
             entry.update(status="not_recoverable", name=it.name, client=it.client,
                          category=it.category, at=utcnow(),
                          reason_nl="Blijvend geweigerd bij de import (verkeerde aflevering of "

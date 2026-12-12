@@ -446,10 +446,13 @@ def pre_grab(ctx: AppContext, instance_id: str, body: dict[str, Any]) -> dict[st
                      custom_formats=list(release.get("custom_formats") or []),
                      release_group=release.get("release_group"),
                      indexer=release.get("indexer"), guid=release.get("guid"))
+    series = body.get("series") or {}
+    known = identity.episode_titles(ctx, instance_id, series.get("id"),
+                                    identity.name_refs(title)) if expected else None
     ranked = evaluate_candidate(cand, cfg, expected=expected or None,
                                 false_claim_titles=false_claims,
                                 is_anime=chain.get("media_type") in ("anime", "anime_movie"),
-                                series_title=(body.get("series") or {}).get("title"))
+                                series_title=series.get("title"), known_titles=known)
     details = {"profile_id": eff["profile_id"], "labels": ranked.labels,
                "audio": ranked.audio["tier"]}
     if published is not None:  # voor de datumcontrole bij de import (pre_import)
@@ -488,7 +491,12 @@ def pre_import(ctx: AppContext, instance_id: str, body: dict[str, Any]) -> dict[
     return result
 
 
-def _pre_import(ctx: AppContext, instance_id: str, body: dict[str, Any]) -> dict[str, Any]:
+def _pre_import(ctx: AppContext, instance_id: str, body: dict[str, Any], *,
+                retarget: bool = False) -> dict[str, Any]:
+    """``retarget`` (alleen intern, ``wanted.stuck``): de download wordt op een andere
+    aflevering geïmporteerd dan waarvoor hij gegrabd is. De oude grab telt dan niet als
+    identiteitsbewijs, en zonder ``media_info`` geldt verplichte Nederlandse audio als niet
+    aangetoond (weigeren)."""
     started = time.perf_counter()
     title = body.get("release_title")
     download_id = body.get("download_id")
@@ -534,8 +542,8 @@ def _pre_import(ctx: AppContext, instance_id: str, body: dict[str, Any]) -> dict
             ctx, instance_id=instance_id, kind="episode_file",
             provider_id=",".join(str(e.get("id")) for e in episodes) or body.get("path", "?"),
             expected=_refs(episodes, ctx, instance_id), path=body.get("path"),
-            release_title=title,
-            download_id=download_id, series=series, source="pre_import", actor="hook")
+            release_title=title, download_id=None if retarget else download_id,
+            series=series, source="pre_import", actor="hook")
         details["identity"] = result.status
         if result.status == "mismatch":
             if result.actionable:
@@ -546,9 +554,13 @@ def _pre_import(ctx: AppContext, instance_id: str, body: dict[str, Any]) -> dict
             return done("defer", "IDENTITY_UNCERTAIN", result.reason_nl, details)
 
     media_info = body.get("media_info") or {}
+    if not media_info and retarget and ctx.config.value("hooks.preimport_enforce_audio", chain) \
+            and profiles.effective_policy(ctx, chain)["config"]["audio"]["nl_audio"] == "required":
+        return done("reject", "AUDIO_REQUIREMENT", "Nederlandse audio verplicht; de audiosporen "
+                    "van het bestand zijn niet te bepalen", details)
     if media_info:
         eff = profiles.effective_policy(ctx, chain)
-        inv = inventory.from_arr_media_info(media_info)
+        inv = inventory.build(media_info)  # Sonarr/Radarr-mediaInfo of ffprobe-uitvoer
         verdict = evaluate_inventory(inv, AudioPolicy.from_dict(eff["config"]["audio"]))
         details["audio"] = verdict.tier
         if title:

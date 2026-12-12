@@ -131,6 +131,33 @@ def _enrich(ctx: AppContext, instance_id: str, series_id: Any,
     return [_merge(r, rows.get((r.season, r.episode))) for r in expected]
 
 
+def episode_titles(ctx: AppContext, instance_id: str, series_id: Any,
+                   refs: list[EpisodeRef]) -> dict[tuple[int, int], str]:
+    """Titels uit ``lib_episodes`` per (seizoen, aflevering) binnen de serie, voor de
+    afleveringen die een naam, grab of hash noemt (titel+nummer-regel, H2)."""
+    pairs = sorted({(r.season, r.episode) for r in refs
+                    if r.season is not None and r.episode is not None})
+    if not str(series_id or "").isdigit() or not pairs:
+        return {}
+    where = "series_provider_id=? AND (" + " OR ".join(
+        "(season_number=? AND episode_number=?)" for _ in pairs) + ")"
+    return {(int(r["season_number"]), int(r["episode_number"])): str(r["title"])
+            for r in _lib_rows(ctx, instance_id, where,
+                               (int(series_id), *(n for pair in pairs for n in pair)))
+            if r["title"]}
+
+
+def name_refs(*names: str | None) -> list[EpisodeRef]:
+    """(seizoen, aflevering) die de namen zelf noemen."""
+    out: list[EpisodeRef] = []
+    for name in names:
+        if name:
+            parsed = parse_release(name)
+            if parsed.season is not None:
+                out += [EpisodeRef(parsed.season, e) for e in parsed.episodes]
+    return out
+
+
 def evaluate(
     ctx: AppContext,
     *,
@@ -200,6 +227,10 @@ def evaluate(
                 if mapped:
                     obs.mapped_episodes = mapped
                     break
+    if not is_movie:
+        obs.episode_titles = episode_titles(
+            ctx, instance_id, series_id, name_refs(path, release_title)
+            + list(obs.grabbed_episodes or []) + list(obs.hash_episodes or []))
     # handmatige beslissing (laatste) telt als sterkste bewijs
     manual = ctx.db.fetch_one(
         "SELECT status, actual_json FROM identity_results WHERE instance_id=? AND kind=? AND "

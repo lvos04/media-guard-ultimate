@@ -51,6 +51,11 @@ async def _drive(jc: jobs.JobContext, track: str) -> dict[str, Any]:
     if result.get("stopped"):
         return result
     if result.get("remaining") or "remaining" not in result:  # noodstop/tijdvenster: wachten
+        if track == "av1" and not result.get("processed") and \
+                set(result.get("deferred") or []) == {runner.LANE_WAIT}:
+            # alleen volle encoderbanen: Waiting telt niet als poging, de job sterft nooit
+            raise jobs.Waiting("alle AV1-banen zijn bezet; verder zodra er een plek vrijkomt",
+                               60)
         if result.get("waiting"):
             # het zoektempo is per minuut: niet 10 minuten wachten (anders 6 per 10 min)
             delay = 60 if "zoektempo (continu)" in (result.get("deferred") or []) else 600
