@@ -125,7 +125,8 @@ Details, ACL-plan en GPU: [`docs/INSTALL_TRUENAS.md`](docs/INSTALL_TRUENAS.md).
 ### 3.2 Installeren als standaard Custom App
 
 Gebruik het [Custom App-formulier](deploy/truenas/CUSTOM_APP.md#formulier) voor de
-alles-in-één-image `ghcr.io/lvos04/mediaguard-core:1.4.8-aio` (controleer na publicatie de digest in `digests.json`).
+alles-in-één-image `ghcr.io/lvos04/mediaguard-core:1.4.8-aio@sha256:be9f3d91611ed419f31a87b39fb89a8693fabd0638324552a17cb00f98c0bf1b`
+(gelijk aan `digests.json` van release `v1.4.8`).
 Vergelijk de opgehaalde digest met de releasebijlage `digests.json`. Voor een draaiende MediaGuard
 volg je [Een bestaande installatie bijwerken](deploy/truenas/BIJWERKEN.md).
 Het formulier en de bestaande NAS-installatie zijn **NIET GEVALIDEERD (echte NAS)**.

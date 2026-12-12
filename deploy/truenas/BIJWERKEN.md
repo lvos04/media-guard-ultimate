@@ -35,14 +35,14 @@ Een andere naam kan bij een eigen kopie horen. **STOP** als de herkomst, vorige 
 
 ## 3. Kies het pad voor de gevonden installatie
 
-Gebruik voor release **v1.4.7** de repository `ghcr.io/lvos04/mediaguard-core` en vul bij **Tag** `1.4.7-aio` in (digest `sha256:fddfc1a78439e4305b7422eb1169377bf726e844f698b8ef8e6ba40260d56d32`). Vergelijk `app_id`, `version`, `image`, `tag` en de opgehaalde digest met **digests.json**. Lees ook **upgradebewijs.md**. Ontbreekt een bijlage of wijkt de digest af, stel de wijziging uit. Controleer vóór het opslaan dat:
+Gebruik voor release **v1.4.8** de repository `ghcr.io/lvos04/mediaguard-core` en vul bij **Tag** `1.4.8-aio` in (digest `sha256:be9f3d91611ed419f31a87b39fb89a8693fabd0638324552a17cb00f98c0bf1b`). Vergelijk `app_id`, `version`, `image`, `tag` en de opgehaalde digest met **digests.json**. Lees ook **upgradebewijs.md**. Ontbreekt een bijlage of wijkt de digest af, stel de wijziging uit. Controleer vóór het opslaan dat:
 - lopende encodes in de MediaGuard-UI zijn gepauzeerd; 1.4.3 stopt binnen de standaard stoptijd van 10 s en geeft PostgreSQL na ongeveer 3,5 s een schone fast shutdown (alleen Compose/YAML: meer tijd met `stop_grace_period` én `MG_STOP_TIMEOUT` op dezelfde waarde);
 - op `/config` en `/work` voldoende vrije ruimte is voor de eenmalige omzetting (zie [CUSTOM_APP.md](CUSTOM_APP.md#vooraf));
 - op de appdata-dataset **Strip ACL** (recursief) met eigenaar `apps (568)` is uitgevoerd. Dit is **verplicht**, ook bij een bestaande privé-ACL: onder `aclmode=restricted` weigert de kernel `fchmod` op het PostgreSQL-token en de gegevensmap (`EPERM`);
 - op `/work` minstens ~2,5–3× de grootte van de huidige SQLite-databases vrij is (piek in de proef ~2,4×, daarna weer leeg) en op `/config` minstens ~4× (de originele SQLite blijft bewaard);
 - er een recursieve snapshot van vóór de update is (§2).
 
-Sla de wijziging in het formulier op met **Update**. [Release v1.4.7 met de bijlagen](https://github.com/lvos04/media-guard-ultimate/releases/tag/v1.4.7)
+Sla de wijziging in het formulier op met **Update**. [Release v1.4.8 met de bijlagen](https://github.com/lvos04/media-guard-ultimate/releases/tag/v1.4.8)
 
 **Versie 1.3.4 is overgeslagen.** Die is nooit uitgebracht. Vanaf **1.2.2**, **1.3.6** en **1.3.8** is de overgang naar **1.4.2** lokaal zonder verlies getoetst. Voor wie eerst naar **1.3.8** wil: werk vanaf 1.2.2, 1.3.3 of 1.3.5 eerst bij naar 1.3.6 en daarna via 1.3.7 naar 1.3.8 (ook 1.2.2 → 1.3.8 en 1.3.6 → 1.3.8 direct zijn zonder verlies getoetst). De eerste start na een update wist niets: het nachtonderhoud loopt pas in de eerste nachtronde (04:15) ná de update, en open overdrachten naar Emby blijven open zolang een mediaserver is ingesteld, gevonden of een sleutel heeft.
 
