@@ -620,12 +620,22 @@ def test_l2_healthz_zonder_io_en_readyz_een_budget(app, monkeypatch):
     monkeypatch.setattr(connector, "READYZ_TIMEOUT_S", 0.3)
     try:
         with TestClient(app) as client:
-            monkeypatch.setattr(db, "check_schema", lambda: release.wait(60) and False)
+            schema_calls = 0
+
+            def blocking_check_schema():
+                nonlocal schema_calls
+                schema_calls += 1
+                return release.wait(60) and False
+
+            monkeypatch.setattr(db, "check_schema", blocking_check_schema)
             for _ in range(3):
-                assert _timed(client, "/healthz") < 0.2  # leest alleen read_only
+                # ruime grens voor trage CI-runners; de teller is het harde bewijs
+                assert _timed(client, "/healthz") < 1.0
+            assert schema_calls == 0  # /healthz doet nul DB-/schema-I/O
             start = time.monotonic()
             r = client.get("/readyz")
-            assert time.monotonic() - start < 1.0  # schemacontrole binnen het ene budget
+            assert schema_calls == 1
+            assert time.monotonic() - start < 1.5  # één budget, niet 60 s
             assert r.status_code == 503 and r.json() == {"status": "unavailable"}
     finally:
         release.set()
