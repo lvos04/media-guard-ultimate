@@ -120,7 +120,8 @@ def bestaande_bronset(config: Path, ident: dict) -> Path | None:
         if path.parent.name.startswith("."):
             continue  # onvoltooide tijdelijke map
         with contextlib.suppress(OSError, ValueError):
-            if json.loads(path.read_text(encoding="utf-8")) == ident:
+            if status.sqlite_identiteit_gelijk(json.loads(path.read_text(encoding="utf-8")),
+                                               ident):
                 return path.parent
     return None
 
@@ -474,7 +475,7 @@ def _omzetten(config: Path, werk: Path, encoder_migraties: Path, cluster,  # typ
         stand = {r[0]: (r[1], r[2], r[3]) for r in conn.execute(
             "SELECT tabel, status, bron_hash, bron_identiteit FROM core.pg_omzetting")} \
             if meta is not None else {}
-        if any(v[2] != ident for v in stand.values()):
+        if any(not status.sqlite_identiteit_gelijk(v[2], ident) for v in stand.values()):
             raise OmzetFout("de half omgezette database hoort bij een andere bron; de bewaker "
                             "ruimt haar eerst op")
         ruimtecontrole(config, werk, vrij=vrij,

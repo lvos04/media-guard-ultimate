@@ -273,7 +273,8 @@ def ruim_op(config: Path, cluster) -> list[str]:  # type: ignore[no-untyped-def]
                            "geëxporteerde SQLite blijft staan, de originelen staan in "
                            f"backups/voor-terugzetten/{journaal['label']}")
             elif meta and meta.get("export") is None and \
-                    meta.get("sqlite") == status.sqlite_identiteit(config):
+                    status.sqlite_identiteit_gelijk(meta.get("sqlite"),
+                                                    status.sqlite_identiteit(config)):
                 # achterhaald journaal (al teruggedraaid of ingetrokken): alleen weghalen
                 log.append("journaal van een onderbroken export opgeruimd; de SQLite-bestanden "
                            "hebben de stand van het token")
@@ -324,7 +325,7 @@ def exporteer(config: Path, encoder_migraties: Path, cluster, *,  # type: ignore
         meta = status.lees_meta(conn)
     if not meta or not meta["klaar"]:
         raise ExportFout("er is geen voltooide omzetting om te exporteren")
-    if status.sqlite_identiteit(config) != meta["sqlite"]:
+    if not status.sqlite_identiteit_gelijk(status.sqlite_identiteit(config), meta["sqlite"]):
         raise ExportFout("de SQLite-bestanden zijn gewijzigd sinds het token; los eerst het "
                          "conflict op (de bewaker toont het bij de start)")
     export = {"export_id": status.nieuw_database_id(), "geexporteerd_op": status.nu(),

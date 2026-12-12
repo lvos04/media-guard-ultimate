@@ -13,16 +13,23 @@ een kopie wordt gelezen).
 
 CLI (bijvoorbeeld via ``docker exec``)::
 
-    python -m mediaguard.pg.status toon
-    python -m mediaguard.pg.status kies pg|sqlite|tokenbestanden-herstellen|cluster-weggooien \
-        --bevestig
+    /opt/venv/bin/python -m mediaguard.pg.status toon
+    /opt/venv/bin/python -m mediaguard.pg.status kies \
+        pg|sqlite|tokenbestanden-herstellen|cluster-weggooien --bevestig
+
+Dezelfde keuze kan ook op de probleempagina van MediaGuard (``aio._ProblemServer``), met een
+beheerder-aanmelding of een eenmalige herstelcode uit het containerlog.
 
 ``kies`` legt alleen de keuze vast (``/config/core/pg-keuze.json``), en alleen als de bewaker op
 dit moment een conflict of probleem met die keuze toont (``/config/core/pg-wacht.json``). De keuze
 draagt het ``database_id`` en de SQLite-identiteit van dat moment en geldt alleen zolang die gelijk
 zijn; elk besluit zonder conflict of probleem wist haar. Zo wordt een conflict nooit beslist met
 een keuze van vóór dat conflict (§3.3). De bewaker voert haar uit bij de volgende controle
-(hooguit 30 s), met de diensten gestopt.
+(hooguit 30 s, via de webpagina direct), met de diensten gestopt.
+
+ZFS geeft een dataset na elke herstart of stroomstoring een nieuw ``st_dev``; daarom vergelijkt
+:func:`sqlite_identiteit_gelijk` alleen inode, grootte en mtime_ns, en werkt :func:`beslis` een
+alleen in ``st_dev`` afwijkend token zelf bij.
 """
 from __future__ import annotations
 
@@ -47,6 +54,7 @@ KEUZE_BESTAND = "pg-keuze.json"
 WACHT_BESTAND = "pg-wacht.json"  # de getoonde toestand waarop een keuze mag
 KEUZES = ("pg", "sqlite", "tokenbestanden-herstellen", "cluster-weggooien")
 TOKENVELDEN = ("formaat", "database_id", "omgezet_op", "omgezet_door", "sqlite", "export")
+CLI = "/opt/venv/bin/python -m mediaguard.pg.status"
 SQLITE_BESTANDEN = {"core": ("core", "mediaguard.db"), "core_wal": ("core", "mediaguard.db-wal"),
                     "encode": ("encode", "app.db"), "encode_wal": ("encode", "app.db-wal")}
 
@@ -80,6 +88,33 @@ def sqlite_identiteit(config: Path) -> dict[str, list[int] | None]:
         else:
             uit[sleutel] = [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
     return uit
+
+
+def sqlite_identiteit_gelijk(a: object, b: object) -> bool:
+    """Zelfde bestanden, ongeacht ``st_dev`` (dat wisselt op ZFS na elke herstart).
+    Per bestand ``[dev, ino, size, mtime_ns]`` of ``[ino, size, mtime_ns]``, of ``None``
+    (bestand ontbreekt); alleen ``(ino, size, mtime_ns)`` telt."""
+    if not isinstance(a, dict) or not isinstance(b, dict) \
+            or set(a) != set(SQLITE_BESTANDEN) or set(b) != set(SQLITE_BESTANDEN):
+        return False
+    for sleutel in SQLITE_BESTANDEN:
+        x, y = a[sleutel], b[sleutel]
+        if x is None or y is None:
+            if x is not y:
+                return False
+            continue
+        if not isinstance(x, list | tuple) or not isinstance(y, list | tuple) \
+                or len(x) not in (3, 4) or len(y) not in (3, 4) \
+                or list(x[-3:]) != list(y[-3:]):
+            return False
+    return True
+
+
+def keuze_hint(keuzes: tuple[str, ...] | list[str]) -> str:
+    """Waar en hoe de gebruiker kiest: webpagina of het exacte commando in de container."""
+    commandos = " of ".join(f"{CLI} kies {k} --bevestig" for k in keuzes)
+    return ("Kies op de MediaGuard-webpagina (beheerder-aanmelding vereist) of via de "
+            f"container-shell: {commandos}")
 
 
 def bestanden(config: Path) -> tuple[Path, Path]:
@@ -243,7 +278,7 @@ def trek_export_in(config: Path, conn, meta: dict) -> None:  # type: ignore[no-u
     """Hoofdbestand → kopie → ``pg_meta`` (§3.5)."""
     nieuw = {**meta, "export": None}
     schrijf_bestanden_uit_meta(config, nieuw, intrekken=True)
-    schrijf_meta(conn, export=None)
+    schrijf_meta(conn, sqlite=nieuw["sqlite"], export=None)  # sqlite: na een st_dev-bijwerking
     na_stap("pg_meta")
 
 
@@ -326,7 +361,7 @@ def lees_keuze(config: Path) -> dict | None:
 def keuze_naam(keuze: object, database_id: str | None, ident: dict) -> str | None:
     """De keuze, alleen als de toestand nog gelijk is aan die waarvoor ze gemaakt is."""
     if isinstance(keuze, dict) and keuze.get("database_id") == database_id \
-            and keuze.get("sqlite") == ident:
+            and sqlite_identiteit_gelijk(keuze.get("sqlite"), ident):
         return str(keuze["keuze"])
     return None
 
@@ -369,6 +404,8 @@ def beslis(config: Path, cluster, keuze: dict | None = None) -> Besluit:  # type
     ident = sqlite_identiteit(config)
     besluit = _beslis(config, cluster, keuze, ident)
     besluit.log[:0] = vooraf
+    if besluit.keuzes:
+        besluit.reden = f"{besluit.reden} {keuze_hint(besluit.keuzes)}"
     if besluit.soort in ("conflict", "probleem"):
         schrijf_wacht(config, besluit, ident)
     elif besluit.soort != "weggooien":  # die keuze voert de bewaker nog uit, met PG gestopt
@@ -459,7 +496,8 @@ def _stap_a(config: Path, cluster, meta: dict, hoofd, kopie, ident, keuze,  # ty
         return None
     beide_weg = hoofd == "ontbreekt" and kopie == "ontbreekt"
     if beide_weg or herstellen:  # ook na de keuze bij een vreemd bestand (review S5 r2)
-        if ident == meta["sqlite"]:
+        if sqlite_identiteit_gelijk(ident, meta["sqlite"]):
+            _werk_st_dev_bij(cluster, meta, ident, log)  # bestanden volgen hieronder
             schrijf_bestanden_uit_meta(config, meta)
             log.append("tokenbestanden hersteld uit de database (SQLite ongewijzigd)")
             return None
@@ -474,16 +512,20 @@ def _stap_a(config: Path, cluster, meta: dict, hoofd, kopie, ident, keuze,  # ty
 
 def _stap_b_token(config: Path, cluster, meta: dict, ident, keuze,  # type: ignore[no-untyped-def]
                   log: list[str]) -> Besluit:
-    gelijk = ident == meta["sqlite"]
+    gelijk = sqlite_identiteit_gelijk(ident, meta["sqlite"])
     if meta.get("export") is None:
         if gelijk:
+            if _werk_st_dev_bij(cluster, meta, ident, log):
+                schrijf_bestanden_uit_meta(config, meta, intrekken=True)
             return Besluit("pg", log=log)
         return _conflict(config, cluster, meta, ident, keuze, log,
                          "de SQLite-bestanden zijn gewijzigd na de omzetting (een oudere versie "
                          "heeft geschreven of een bestand is teruggezet)")
     if gelijk:
+        if ident != meta["sqlite"]:  # alleen st_dev anders: intrekken met de nieuwe identiteit
+            log.append(ST_DEV_MELDING)
         with verbind(cluster) as conn:
-            trek_export_in(config, conn, meta)
+            trek_export_in(config, conn, {**meta, "sqlite": ident})
         log.append("export ingetrokken: na de export is er niets op SQLite gebeurd")
         return Besluit("pg", log=log)
     rij = export_rij(config)
@@ -496,6 +538,23 @@ def _stap_b_token(config: Path, cluster, meta: dict, ident, keuze,  # type: igno
     return _conflict(config, cluster, meta, ident, keuze, log,
                      "de SQLite-bestanden zijn gewijzigd na de export en dragen niet het "
                      "exporttoken van deze database")
+
+
+ST_DEV_MELDING = "SQLite-apparaatnummer (st_dev) bijgewerkt na herstart; bestanden ongewijzigd"
+
+
+def _werk_st_dev_bij(cluster, meta: dict, ident: dict, log: list[str]) -> bool:  # type: ignore[no-untyped-def]
+    """Alleen ``st_dev`` wijkt af (ZFS na een herstart): ``pg_meta`` en ``meta`` bijwerken;
+    de aanroeper schrijft daarna de tokenbestanden. Een kill daartussen herstelt stap A uit
+    ``pg_meta``. ``False``: niets te doen."""
+    if ident == meta["sqlite"]:
+        return False
+    with verbind(cluster) as conn:
+        schrijf_meta(conn, sqlite=ident)
+    na_stap("pg_meta")
+    meta["sqlite"] = ident
+    log.append(ST_DEV_MELDING)
+    return True
 
 
 def _conflict(config: Path, cluster, meta: dict, ident, keuze,  # type: ignore[no-untyped-def]
@@ -528,7 +587,7 @@ def _stap_b_zonder_token(config: Path, cluster, meta: dict | None, identiteiten:
                          ident, log: list[str]) -> Besluit:
     if meta is None and not identiteiten:
         return Besluit("omzetten", log=log)
-    if identiteiten and any(i != ident for i in identiteiten):
+    if identiteiten and any(not sqlite_identiteit_gelijk(i, ident) for i in identiteiten):
         # half cluster van een andere bron: diende nooit als waarheid (klaar = false)
         with verbind(cluster) as conn, conn.transaction():
             if (m := lees_meta(conn)) is not None and m["klaar"]:
@@ -585,7 +644,7 @@ def _kies(config: Path, keuze: str) -> int:
               "kan worden. Zie de statuspagina of 'toon'.", file=sys.stderr)
         return 2
     ident = sqlite_identiteit(config)
-    if wacht.get("sqlite") != ident:
+    if not sqlite_identiteit_gelijk(wacht.get("sqlite"), ident):
         print("Geweigerd: de SQLite-bestanden zijn veranderd sinds de bewaker dit toonde; wacht "
               "tot de statuspagina de nieuwe toestand toont en kies dan opnieuw.", file=sys.stderr)
         return 2

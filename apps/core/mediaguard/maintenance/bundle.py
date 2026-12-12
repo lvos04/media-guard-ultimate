@@ -686,7 +686,8 @@ def herstel_afronden(cl: Any, target: Path) -> list[str]:
         with status.verbind(cl) as conn:
             meta = status.lees_meta(conn)
     if meta and journaal.get("database_id") and meta["database_id"] == journaal["database_id"]:
-        if status.sqlite_identiteit(target) != meta.get("sqlite"):
+        if not status.sqlite_identiteit_gelijk(status.sqlite_identiteit(target),
+                                               meta.get("sqlite")):
             uit = ["terugzetten: de SQLite-bestanden zijn na het omwisselen gewijzigd; het token "
                    "is niet bijgewerkt (zie de probleempagina)"]
         else:

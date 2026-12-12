@@ -1403,25 +1403,340 @@ def problem_page(warnings: list[str]) -> bytes:
         "</body></html>").encode()
 
 
-class _ProblemServer:  # pragma: no cover - netwerk, getest in de image-test
-    def __init__(self, port: int) -> None:
+# -- keuze op de probleempagina (MG-149) ----------------------------------------------------------
+KEUZE_UITLEG = {
+    "pg": ("PostgreSQL behouden", "Aanbevolen als PostgreSQL de actuele stand is (de normale "
+           "situatie na de omzetting). De huidige SQLite-bestanden gaan naar "
+           "/config/core/backups/voor-terugzetten/&lt;tijd&gt;/ en blijven daar bewaard."),
+    "sqlite": ("SQLite overnemen", "De PostgreSQL-database blijft bewaard onder een andere naam "
+               "(mediaguard_voor_&lt;tijd&gt;) en de SQLite wordt opnieuw omgezet. Wat alleen in "
+               "PostgreSQL stond, staat dan niet in de nieuwe database."),
+    "tokenbestanden-herstellen": ("Tokenbestanden herstellen", "De omzettingstokenbestanden "
+                                  "worden uit de database herschreven, alleen als de SQLite-"
+                                  "bestanden ongewijzigd zijn. Er wordt niets verplaatst of "
+                                  "gewist."),
+    "cluster-weggooien": ("Nieuw cluster", "Het PostgreSQL-cluster blijft bewaard als "
+                          "data.bewaard-&lt;tijd&gt; naast het cluster en de SQLite wordt opnieuw "
+                          "omgezet. Wat alleen in PostgreSQL stond, staat dan niet in de nieuwe "
+                          "database."),
+}
+INGRIJPEND = ("sqlite", "cluster-weggooien")  # vragen om de keuzenaam over te typen
+MAX_BODY = 4096
+MAX_FOUTEN, FOUT_VENSTER = 5, 60.0
+VEILIGHEIDSKOPPEN = {
+    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; "
+                               "form-action 'self'; frame-ancestors 'none'",
+    "X-Frame-Options": "DENY", "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer", "Cache-Control": "no-store",
+}
+_STIJL = (
+    "<style>body{background:#0e1116;color:#e6e8eb}a{color:#7cc4ff}"
+    "form{margin-top:1.5rem;padding:1rem 1.25rem;border:1px solid #2a313c;border-radius:10px;"
+    "background:#151a21}label.k{display:block;padding:.75rem;margin:.5rem 0;border:1px solid "
+    "#2a313c;border-radius:8px;cursor:pointer}label.k:hover{border-color:#4a90d9}"
+    "label.k small{display:block;color:#a9b1bc}.tag{font-size:.75rem;background:#1f6f43;"
+    "padding:.1rem .4rem;border-radius:4px;margin-left:.4rem}input[type=text],input[type="
+    "password]{width:100%;box-sizing:border-box;padding:.5rem;margin:.25rem 0 .75rem;"
+    "background:#0e1116;color:#e6e8eb;border:1px solid #2a313c;border-radius:6px}"
+    "button{padding:.6rem 1.2rem;background:#2f6fb5;color:#fff;border:0;border-radius:6px;"
+    "font-weight:600;cursor:pointer}.fout{background:#4a1d1d;border:1px solid #8a3434;"
+    "padding:.75rem;border-radius:8px}.ok{background:#173d2a;border:1px solid #2f7a52;"
+    "padding:.75rem;border-radius:8px}</style>")
+
+
+def _wacht(stop: threading.Event, wakeup: threading.Event | None, seconden: float) -> bool:
+    """Pauze tussen pogingen; ``True``: gestopt. Een keuze op de webpagina (``wakeup``) beëindigt
+    de pauze direct."""
+    if wakeup is None:
+        return stop.wait(seconden)
+    eind = time.monotonic() + seconden
+    while not stop.is_set() and not wakeup.is_set() and (rest := eind - time.monotonic()) > 0:
+        stop.wait(min(0.2, rest))
+    wakeup.clear()
+    return stop.is_set()
+
+
+def _pg_beheerders(env: dict[str, str]) -> tuple[Callable[[str, str], bool],
+                                                  Callable[[], bool]]:
+    """(wachtwoordcontrole, is-er-een-beheerder) tegen ``core.users``, via een kortstondige
+    alleen-lezen verbinding (3 s). Elke fout telt als 'niet bereikbaar': nooit een wachtwoord
+    of hash in een melding."""
+    def verbind():  # type: ignore[no-untyped-def]
+        import psycopg
+
+        from mediaguard.pg.cluster import ADMIN, Cluster
+
+        return psycopg.connect(Cluster.from_env(env).dsn(ADMIN, connect_timeout=3),
+                               autocommit=True, options="-c default_transaction_read_only=on "
+                               "-c statement_timeout=3000")
+
+    def heeft_beheerder() -> bool:
+        try:
+            with verbind() as conn:
+                return bool(conn.execute("SELECT EXISTS (SELECT 1 FROM core.users WHERE "
+                                         "role = 'admin' AND disabled = 0)").fetchone()[0])
+        except Exception:  # noqa: BLE001 - onleesbaar: herstelcode
+            return False
+
+    def controleer(naam: str, wachtwoord: str) -> bool:
+        from mediaguard.auth import verify_password
+
+        try:
+            with verbind() as conn:
+                row = conn.execute("SELECT password_hash FROM core.users WHERE username = %s "
+                                   "AND role = 'admin' AND disabled = 0", (naam,)).fetchone()
+        except Exception:  # noqa: BLE001
+            return False
+        return row is not None and verify_password(wachtwoord, row[0])
+
+    return controleer, heeft_beheerder
+
+
+class _ProblemServer:  # netwerk; getest in test_mg149_pg_reboot_ui en de image-test
+    """Probleempagina (altijd HTTP 503). Met ``config`` en een getoond conflict/probleem met
+    keuzes ook een formulier ``POST /pg-keuze``: beheerder-aanmelding (of, zonder leesbare
+    beheerder, een eenmalige herstelcode uit het log), CSRF-token per conflict, Origin/Sec-Fetch-
+    controle, maximaal 4 KiB, 5 fouten per minuut per IP."""
+
+    def __init__(self, port: int, *, config: Path | None = None,
+                 auth_verifier: Callable[[str, str], bool] | None = None,
+                 has_admin_fn: Callable[[], bool] | None = None,
+                 wakeup: threading.Event | None = None, host: str = "0.0.0.0") -> None:
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
         outer = self
         self.body = problem_page([])
+        self.config, self.wakeup = config, wakeup
+        self.auth_verifier, self.has_admin_fn = auth_verifier, has_admin_fn
+        self._lock = threading.Lock()
+        self._sleutel: tuple | None = None
+        self._csrf = ""
+        self._code: str | None = None
+        self._fouten: dict[str, deque[float]] = {}
 
         class Handler(BaseHTTPRequestHandler):
-            def do_GET(self) -> None:  # noqa: N802
-                self.send_response(503)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(outer.body)))
+            timeout = 10  # een trage client houdt geen draad vast
+
+            def _antwoord(self, code: int, body: bytes = b"",
+                          koppen: dict[str, str] | None = None) -> None:
+                self.send_response(code)
+                for naam, waarde in {**VEILIGHEIDSKOPPEN, **(koppen or {})}.items():
+                    self.send_header(naam, waarde)
+                if body or code != 303:
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
-                self.wfile.write(outer.body)
+                if self.command != "HEAD":
+                    self.wfile.write(body)
+
+            def do_GET(self) -> None:  # noqa: N802
+                from urllib.parse import parse_qs, urlsplit
+                gekozen = parse_qs(urlsplit(self.path).query).get("keuze", [""])[0]
+                self._antwoord(503, outer.pagina(gekozen=gekozen))
+
+            do_HEAD = do_GET  # noqa: N815
+
+            def do_POST(self) -> None:  # noqa: N802
+                from urllib.parse import urlsplit
+                if urlsplit(self.path).path != "/pg-keuze" or outer.config is None:
+                    self._antwoord(404, outer.pagina(fout="Onbekend adres."))
+                    return
+                try:
+                    lengte = int(self.headers.get("Content-Length", ""))
+                except ValueError:
+                    lengte = -1
+                if lengte > MAX_BODY:
+                    self.close_connection = True
+                    self._antwoord(413, outer.pagina(fout="Het verzoek is te groot."))
+                    return
+                if lengte < 0:
+                    self._antwoord(400, outer.pagina(fout="Ongeldig verzoek."))
+                    return
+                body = self.rfile.read(lengte)
+                code, tekst, kop = outer.verwerk(self.headers, self.client_address[0], body)
+                if code == 303:
+                    self._antwoord(303, koppen={"Location": kop})
+                else:
+                    self._antwoord(code, outer.pagina(fout=tekst))
+
+            def __getattr__(self, naam: str):  # type: ignore[no-untyped-def]
+                if naam.startswith("do_"):  # elke andere methode: 405
+                    return lambda: self._antwoord(405, outer.pagina(fout="Methode niet "
+                                                                    "toegestaan."),
+                                                  {"Allow": "GET, HEAD, POST"})
+                raise AttributeError(naam)
 
             def log_message(self, *_a: object) -> None:
                 return
 
-        self.server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+        self.server = ThreadingHTTPServer((host, port), Handler)
+        self.server.daemon_threads = True
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    # -- toestand per conflict ----------------------------------------------------------------
+    def _wacht_met_keuzes(self) -> dict | None:
+        from mediaguard.pg import status
+
+        if self.config is None:
+            return None
+        wacht = status.lees_wacht(self.config)
+        keuzes = wacht.get("keuzes") if wacht else None
+        if not isinstance(keuzes, list) or not keuzes \
+                or not all(k in status.KEUZES for k in keuzes):
+            return None
+        return wacht
+
+    def _actueel(self, wacht: dict) -> None:
+        """CSRF-token en herstelcode horen bij één conflict; een ander conflict: nieuwe."""
+        import secrets
+        sleutel = (wacht.get("op"), wacht.get("database_id"),
+                   json.dumps(wacht.get("sqlite"), sort_keys=True))
+        if sleutel != self._sleutel:
+            self._sleutel, self._csrf, self._code = sleutel, secrets.token_urlsafe(24), None
+
+    def _beheerder(self) -> bool:
+        if self.has_admin_fn is None:
+            return False
+        try:
+            return bool(self.has_admin_fn())
+        except Exception:  # noqa: BLE001 - onleesbaar: herstelcode
+            return False
+
+    def _herstelcode(self) -> str:
+        import secrets
+        if self._code is None:
+            ruw = secrets.token_hex(4).upper()
+            self._code = ruw
+            print(f"[mediaguard] Herstelcode voor de webpagina: {ruw[:4]}-{ruw[4:]}", flush=True)
+        return self._code
+
+    def _te_vaak(self, ip: str, nu: float) -> bool:
+        for sleutel in [k for k, v in self._fouten.items() if not v or v[-1] < nu - FOUT_VENSTER]:
+            del self._fouten[sleutel]  # begrensd geheugen: alleen IP's met recente fouten
+        fouten = self._fouten.get(ip)
+        while fouten and fouten[0] < nu - FOUT_VENSTER:
+            fouten.popleft()
+        return bool(fouten) and len(fouten) >= MAX_FOUTEN
+
+    def _fout(self, ip: str) -> None:
+        self._fouten.setdefault(ip, deque(maxlen=MAX_FOUTEN)).append(time.monotonic())
+
+    # -- pagina ---------------------------------------------------------------------------------
+    def pagina(self, *, fout: str = "", gekozen: str = "") -> bytes:
+        import html
+
+        from mediaguard.pg import status
+
+        esc = lambda t: html.escape(str(t), quote=True)  # noqa: E731
+        extra = ""
+        if fout:
+            extra += f"<p class=fout role=alert>{esc(fout)}</p>"
+        if gekozen in status.KEUZES:
+            extra += (f"<p class=ok role=status>Keuze '{esc(gekozen)}' vastgelegd — MediaGuard "
+                      "verwerkt dit direct en start door; deze pagina ververst vanzelf.</p>")
+        with self._lock:
+            wacht = self._wacht_met_keuzes()
+            if wacht is not None and not gekozen:
+                self._actueel(wacht)
+                extra += self._formulier(wacht, esc)
+        page = self.body.replace(b"</body>", (_STIJL + extra).encode() + b"</body>", 1)
+        if gekozen in status.KEUZES:  # verversen naar /, niet steeds dezelfde bevestiging
+            page = page.replace(b"content=15>", b"content='5;url=/'>", 1)
+        elif wacht is not None:  # niet verversen terwijl iemand typt
+            page = page.replace(b"<meta http-equiv=refresh content=15>", b"", 1)
+        return page
+
+    def _formulier(self, wacht: dict, esc: Callable[[object], str]) -> str:
+        keuzes = [k for k in wacht["keuzes"] if k in KEUZE_UITLEG]
+        kaarten = "".join(
+            f"<label class=k><input type=radio name=keuze value=\"{esc(k)}\" required> "
+            f"<b>{KEUZE_UITLEG[k][0]}</b> <code>{esc(k)}</code>"
+            + ("<span class=tag>aanbevolen</span>" if k == "pg" else "")
+            + f"<small>{KEUZE_UITLEG[k][1]}</small></label>" for k in keuzes)
+        if any(k in INGRIJPEND for k in keuzes):
+            kaarten += ("<label>Bevestiging voor " + " of ".join(
+                f"'{esc(k)}'" for k in keuzes if k in INGRIJPEND) + ": typ de keuzenaam "
+                "letterlijk over<input type=text name=bevestig_naam autocomplete=off></label>")
+        if self._beheerder():
+            aanmelden = ("<label>Gebruikersnaam (MediaGuard-beheerder)<input type=text "
+                         "name=gebruikersnaam autocomplete=username required></label>"
+                         "<label>Wachtwoord<input type=password name=wachtwoord "
+                         "autocomplete=current-password required></label>")
+        else:
+            self._herstelcode()
+            aanmelden = ("<label>Herstelcode (uit het containerlog)<input type=text "
+                         "name=herstelcode autocomplete=off required></label>")
+        return ("<form method=post action=/pg-keuze><h2>Kies hoe MediaGuard verdergaat</h2>"
+                + kaarten + aanmelden
+                + f"<input type=hidden name=csrf_token value=\"{esc(self._csrf)}\">"
+                "<button type=submit>Keuze bevestigen</button></form>")
+
+    # -- POST /pg-keuze -------------------------------------------------------------------------
+    def verwerk(self, koppen, ip: str, body: bytes) -> tuple[int, str, str]:  # type: ignore[no-untyped-def]
+        import hmac
+        from urllib.parse import parse_qs, quote, urlsplit
+
+        from mediaguard.pg import status
+
+        host = koppen.get("Host", "")
+        if (koppen.get("Sec-Fetch-Site") or "same-origin") not in ("same-origin", "none"):
+            return 403, "Geweigerd: het verzoek komt niet van deze pagina.", ""
+        # Origin 'null' (o.a. door Referrer-Policy: no-referrer) telt als afwezig: dan Referer;
+        # zonder beide beschermen het CSRF-token en de aanmelding.
+        bron = koppen.get("Origin")
+        bron = koppen.get("Referer") if bron in (None, "", "null") else bron
+        if bron:
+            delen = urlsplit(bron)
+            if delen.scheme not in ("http", "https") or not host or delen.netloc != host:
+                return 403, "Geweigerd: het verzoek komt niet van deze pagina.", ""
+        if (koppen.get("Content-Type") or "").split(";")[0].strip().lower() != \
+                "application/x-www-form-urlencoded":
+            return 400, "Ongeldig verzoek.", ""
+        try:
+            velden = {k: v[0] for k, v in parse_qs(body.decode("utf-8"), strict_parsing=False,
+                                                     max_num_fields=10).items()}
+        except (UnicodeDecodeError, ValueError):
+            return 400, "Ongeldig verzoek.", ""
+        with self._lock:
+            if self._te_vaak(ip, time.monotonic()):
+                return 429, "Te veel mislukte pogingen; probeer het over een minuut opnieuw.", ""
+            wacht = self._wacht_met_keuzes()
+            if wacht is None:
+                return 409, "Er is op dit moment niets te kiezen.", ""
+            vorige = self._sleutel
+            self._actueel(wacht)
+            if vorige != self._sleutel or not hmac.compare_digest(
+                    velden.get("csrf_token", "").encode(), self._csrf.encode()):
+                self._fout(ip)
+                return 403, "De pagina is verouderd of ongeldig; laad haar opnieuw.", ""
+            keuze = velden.get("keuze", "")
+            if keuze not in wacht["keuzes"]:
+                return 400, "Kies een van de getoonde mogelijkheden.", ""
+            if keuze in INGRIJPEND and velden.get("bevestig_naam", "").strip() != keuze:
+                return 400, (f"Typ ter bevestiging letterlijk '{keuze}' over; er is niets "
+                             "vastgelegd."), ""
+            if self._beheerder():
+                ok = self.auth_verifier is not None and bool(self.auth_verifier(
+                    velden.get("gebruikersnaam", ""), velden.get("wachtwoord", "")))
+            else:
+                invoer = re.sub(r"[\s-]", "", velden.get("herstelcode", "")).upper()
+                ok = self._code is not None and hmac.compare_digest(invoer.encode(),
+                                                                    self._code.encode())
+            if not ok:
+                self._fout(ip)
+                return 401, "Onjuiste aanmelding of herstelcode; er is niets vastgelegd.", ""
+            try:
+                code = status._kies(self.config, keuze)
+            except OSError:
+                code = 1
+            self._sleutel = None  # CSRF-token en herstelcode zijn verbruikt
+            self._code = None
+            if code != 0:
+                return 409, ("De keuze kon niet worden vastgelegd (de toestand is veranderd of "
+                             "/config is niet schrijfbaar); laad de pagina opnieuw."), ""
+        print(f"[mediaguard] keuze '{keuze}' vastgelegd via de webpagina", flush=True)
+        if self.wakeup is not None:
+            self.wakeup.set()
+        return 303, "", f"/?keuze={quote(keuze)}"
 
     def close(self) -> None:
         self.server.shutdown()
@@ -1517,6 +1832,14 @@ def _run_services(env: dict[str, str], config: Path, stop: threading.Event,
                   web_state: Path, launcher: WebLauncher | None,
                   warnings: list[str] | None) -> int:
     fallback: _ProblemServer | None = None
+    wakeup = threading.Event()  # een keuze op de probleempagina wekt pg_fase direct
+    controleer, heeft_beheerder = _pg_beheerders(env)
+
+    def probleemserver() -> _ProblemServer:
+        return _ProblemServer(_env_int(env, "MG_WEB_PORT", 30080), config=config,
+                              auth_verifier=controleer, has_admin_fn=heeft_beheerder,
+                              wakeup=wakeup)
+
     while True:
         if stop.is_set():
             break
@@ -1530,7 +1853,7 @@ def _run_services(env: dict[str, str], config: Path, stop: threading.Event,
             break
         if fallback is None:
             try:
-                fallback = _ProblemServer(_env_int(env, "MG_WEB_PORT", 30080))
+                fallback = probleemserver()
             except OSError as exc:
                 print(f"[mediaguard] probleempagina niet beschikbaar: {exc}", flush=True)
         if fallback is not None:
@@ -1559,7 +1882,7 @@ def _run_services(env: dict[str, str], config: Path, stop: threading.Event,
         nonlocal fallback
         if fallback is None:
             with contextlib.suppress(OSError):
-                fallback = _ProblemServer(_env_int(env, "MG_WEB_PORT", 30080))
+                fallback = probleemserver()
         if fallback is not None:
             fallback.body = problem_page([problem])
 
@@ -1576,9 +1899,9 @@ def _run_services(env: dict[str, str], config: Path, stop: threading.Event,
         # is dan niet nodig en niet voorbereid (geen wachtwoorden). Alleen de schemamelding, nooit
         # een PG-fout met de keuze 'cluster-weggooien'.
         pg = (None if env.get(schema.AIO_RECOVERY_ENV) == "1"
-              else postgres_tot_gezond(env, config, stop, show, early))
+              else postgres_tot_gezond(env, config, stop, show, early, wakeup=wakeup))
         if pg is not None and not stop.is_set():
-            pg = pg_fase(env, config, stop, show, early, pg)
+            pg = pg_fase(env, config, stop, show, early, pg, wakeup=wakeup)
             if pg is not None:
                 env[PG_FLAG] = os.environ[PG_FLAG] = "1"
         if stop.is_set():
@@ -1650,9 +1973,12 @@ def stop_postgres(pg: Spec) -> None:
 
 
 def postgres_tot_gezond(env: dict[str, str], config: Path, stop: threading.Event, show,
-                        early: Supervisor) -> Spec | None:
+                        early: Supervisor, *, wakeup: threading.Event | None = None
+                        ) -> Spec | None:
     """PostgreSQL gezond, of wachten met de probleempagina (elke 30 s een nieuwe poging).
     Zonder PostgreSQL in het image: ``None`` als er nog niets is omgezet, anders wachten."""
+    from mediaguard.pg import status
+
     while not stop.is_set():
         _cluster_bewaren_op_verzoek(env, config)
         pg = start_postgres(env, early)
@@ -1672,21 +1998,24 @@ def postgres_tot_gezond(env: dict[str, str], config: Path, stop: threading.Event
                 _toon_keuze_cluster_weggooien(config, f"PostgreSQL start niet: {problem}")
                 problem += (". Er ligt geen omzettingstoken: alleen als u zeker weet dat de "
                             "SQLite de stand is die u wilt houden, kies 'cluster-weggooien' (het "
-                            "cluster wordt bewaard onder een andere naam).")
+                            "cluster wordt bewaard onder een andere naam). "
+                            + status.keuze_hint(("cluster-weggooien",)))
         show(f"PostgreSQL: {problem}")
         print(f"[mediaguard] LET OP: {problem}; de diensten starten niet, nieuwe poging over "
               "30s", flush=True)
-        if stop.wait(30):
+        if _wacht(stop, wakeup, 30):
             break
     return None
 
 
 def pg_fase(env: dict[str, str], config: Path, stop: threading.Event, show,
-            early: Supervisor, pg: Spec) -> Spec | None:
+            early: Supervisor, pg: Spec, *, wakeup: threading.Event | None = None
+            ) -> Spec | None:
     """De toestandsmachine van §3.3 vóór de diensten. De PostgreSQL-dienst: de kern draait op
     PostgreSQL; ``None``: gestopt.
     Probleem of conflict: probleempagina, diensten starten niet, elke 30 s opnieuw (ook een
-    vastgelegde keuze, ``python -m mediaguard.pg.status kies …``). Een mislukte omzetting met
+    vastgelegde keuze via de webpagina (wekt direct via ``wakeup``) of
+    ``/opt/venv/bin/python -m mediaguard.pg.status kies …``). Een mislukte omzetting met
     dezelfde reden en bron: oplopend 30 s → 15 min."""
     from mediaguard.pg import status
     from mediaguard.pg.cluster import Cluster
@@ -1730,11 +2059,12 @@ def pg_fase(env: dict[str, str], config: Path, stop: threading.Event, show,
         if pauze:
             show(besluit.reden)
             print(f"[mediaguard] LET OP: {besluit.reden}", flush=True)
-        if stop.wait(pauze):
+        if _wacht(stop, wakeup, pauze):
             break
         if pg.proc is None or pg.proc.poll() is not None:
             # na een mislukte omzetting of een gekozen nieuw cluster: eerst weer gezond
-            if (nieuw := postgres_tot_gezond(env, config, stop, show, early)) is None:
+            if (nieuw := postgres_tot_gezond(env, config, stop, show, early,
+                                             wakeup=wakeup)) is None:
                 break
             pg = nieuw
     return None

@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.4.9 — 2026-12-12
+
+- **Geen vals conflict meer na een herstart of stroomstoring.** ZFS geeft een dataset na elke
+  herstart een nieuw apparaatnummer (`st_dev`). De SQLite-identiteit telt dat nummer niet meer
+  mee: alleen inode, grootte en wijzigingstijd (`sqlite_identiteit_gelijk`). Wijkt alleen het
+  apparaatnummer af, dan werkt MediaGuard het token in `core.pg_meta` en de twee tokenbestanden
+  zelf bij (logregel "SQLite-apparaatnummer (st_dev) bijgewerkt na herstart; bestanden
+  ongewijzigd") en start op PostgreSQL; een openstaande export wordt met de nieuwe identiteit
+  ingetrokken. Een echte wijziging (inode, grootte, wijzigingstijd, bestand weg of nieuw) blijft
+  een conflict. Het tokenformaat blijft gelijk; een keuze van vóór de herstart blijft geldig.
+- **Kiezen op de probleempagina.** Bij een conflict of probleem met keuzes toont de probleempagina
+  per keuze wat er bewaard blijft en waar kopieën heen gaan, met een formulier. Aanmelden gaat met
+  een actieve MediaGuard-beheerder uit `core.users`; alleen als PostgreSQL onleesbaar is of nog
+  geen beheerder heeft, met een eenmalige herstelcode die één keer per conflict in het containerlog
+  staat. `sqlite` en `cluster-weggooien` vragen om de keuzenaam over te typen. Beveiligd met een
+  CSRF-token per conflict, Origin/Referer- en Sec-Fetch-Site-controle, maximaal 4 KiB per verzoek,
+  hooguit 5 mislukte pogingen per minuut per adres en strikte beveiligingskoppen. De pagina blijft
+  HTTP 503 geven. Na een keuze beslist de bewaker direct, zonder de pauze van 30 s af te wachten.
+- **Melding met het exacte commando.** Elke melding met keuzes noemt de webpagina en het commando
+  in de container-shell, bijvoorbeeld
+  `/opt/venv/bin/python -m mediaguard.pg.status kies pg --bevestig`.
+
 ## 1.4.8 — 2026-12-12
 
 - **AV1 wacht nooit meer op downloads.** Elk optimalisatieplan heeft twee eigen banen: de
