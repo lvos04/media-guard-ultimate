@@ -257,6 +257,14 @@ class SchemaRecovery:
                             else JSONResponse({"detail": BUSY_NL}, status_code=503))
                     await busy(scope, receive, send)
                     return
+            elif scope["path"].rstrip("/") in ("/healthz", "/readyz"):
+                from mediaguard.connector import READYZ_POOL, READYZ_TIMEOUT_S
+
+                try:  # gezondheid: eigen minipool, nooit wachten op anyio's threadpool
+                    recovery = await asyncio.wait_for(asyncio.get_running_loop().run_in_executor(
+                        READYZ_POOL, self.database.check_schema), READYZ_TIMEOUT_S)
+                except TimeoutError:
+                    recovery = self.database.read_only  # laatst bekende stand
             else:
                 recovery = await run_in_threadpool(self.database.check_schema)
         except (sqlite3.OperationalError, DbError) as exc:

@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
+import functools
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 
 from mediaguard import __version__, health_summary
@@ -23,6 +27,10 @@ router.include_router(evidence.router)
 router.include_router(items.router)
 MAX_AGE = items.MAX_AGE
 ORDER = {"healthy": 0, "unknown": 1, "degraded": 2, "down": 3}
+# /readyz: eigen minipool (los van anyio's threadpool en van achtergrondtaken) en een harde
+# grens, zodat een hangende database of bezette werkdraden de controle nooit laten hangen
+READYZ_TIMEOUT_S = 2.0
+READYZ_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="mg-readyz")
 
 
 def stamp() -> str:
@@ -147,20 +155,34 @@ def unavailable(_: Principal = Depends(require_viewer)) -> JSONResponse:
 
 
 @router.get("/healthz", openapi_extra={"security": []})
-def healthz() -> JSONResponse:
+async def healthz() -> JSONResponse:
     """Proces leeft; geen versie of andere installatiegegevens."""
     return JSONResponse({"status": "ok"}, headers={"Cache-Control": "no-store"})
 
 
+@functools.cache
+def _shipped(folder: Path) -> frozenset[str]:
+    """Meegeleverde migraties; veranderen niet tijdens de looptijd, dus eenmalig lezen."""
+    return frozenset(f.stem for f in folder.glob("*.sql"))
+
+
+def _ready(ctx: AppContext) -> bool:
+    applied = {r["version"] for r in ctx.db.fetch_all("SELECT version FROM schema_migrations")}
+    # De motor bepaalt de migratiemap: PostgreSQL houdt zijn eigen reeks bij (MG-140).
+    folder = MIGRATIONS_DIR if ctx.db.DIALECT == "sqlite" else PG_MIGRATIONS_DIR
+    return _shipped(folder) <= applied
+
+
 @router.get("/readyz", openapi_extra={"security": []})
-def readyz(ctx: AppContext = Depends(get_app_context)) -> JSONResponse:
-    """Alleen lezen: database bereikbaar en alle meegeleverde migraties toegepast."""
+async def readyz(request: Request) -> JSONResponse:
+    """Alleen lezen: database bereikbaar en alle meegeleverde migraties toegepast. Geen
+    (synchrone) dependency: die zou weer een draad uit anyio's threadpool vragen."""
+    ctx: AppContext = request.app.state.ctx
     try:
-        applied = {r["version"] for r in ctx.db.fetch_all("SELECT version FROM schema_migrations")}
-        # De motor bepaalt de migratiemap: PostgreSQL houdt zijn eigen reeks bij (MG-140).
-        folder = MIGRATIONS_DIR if ctx.db.DIALECT == "sqlite" else PG_MIGRATIONS_DIR
-        ready = {f.stem for f in folder.glob("*.sql")} <= applied
-    except (*db_errors, OSError):
+        ready = await asyncio.wait_for(
+            asyncio.get_running_loop().run_in_executor(READYZ_POOL, _ready, ctx),
+            READYZ_TIMEOUT_S)
+    except (*db_errors, OSError):  # TimeoutError is een OSError
         ready = False
     headers = {"Cache-Control": "no-store"}
     if not ready:

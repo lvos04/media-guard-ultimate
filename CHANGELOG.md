@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.4.10 — 2026-12-12
+
+- **Een hangende downloadmap bevriest MediaGuard niet meer.** Op 12 december hing de kern ruim
+  40 s: het downloadherstel doorzocht `/data` synchroon op de event loop terwijl een share niet
+  reageerde, waardoor alle `/api/v1/*`-verzoeken 502 gaven en de webinterface overal "Onbekend"
+  toonde. Elke blik op het bestandssysteem bij het vertalen van downloadpaden (map bestaat?,
+  maplijst, items tellen, download aanwezig?, terugzetten uit de prullenbak) draait nu in een
+  eigen werkdraad met een harde wachttijd van 5 s per pad en 30 s per vertaalronde; de hele
+  herstelronde stopt na 120 s netjes en bewaart de tussenstand. Hooguit 8 werkdraden tegelijk,
+  zodat een hangende share nooit onbeperkt draden vasthoudt. Het zoeken onder `/data` slaat
+  de bibliotheekmappen over (een downloadmap daarin wordt toch geweigerd) en stopt na 5000
+  mappen; dat staat dan ook in de melding.
+- **Overslaan en melden in plaats van wachten.** Een pad dat niet op tijd antwoordt of
+  onbereikbaar is (gestopte app, hangende NFS/SMB-share, rechtenfout) wordt overgeslagen; de
+  overige downloads gaan gewoon door. Een pad met een time-out wordt 5 minuten direct
+  overgeslagen. Het pad en de reden staan in het logboek, bij het downloadherstel
+  (`path_issues`, `errors`) en in het opruimrapport, en er komt één samengevoegde melding
+  "Downloadmap reageert niet". Downloads onder een overgeslagen map worden die ronde niet
+  aangeraakt: niet weggegooid en niet als "niet te herstellen" vastgelegd.
+- **Herstelronde buiten de event loop.** De achtergrondlus en de handmatige start
+  (`POST /api/v1/downloads/recovery/run`) draaien de ronde via de vaste rondedraad
+  (`taskwatch.off_loop`). Het plannen van de opruimer wacht
+  hooguit 10 minuten op de downloadmappen en haalt dan niets weg.
+- **Gezondheidscontrole los van achtergrondtaken.** `/healthz` antwoordt direct op de event
+  loop. `/readyz` leest de meegeleverde migraties één keer en vraagt de database op een eigen
+  minipool van twee draden met een grens van 2 s, los van de gewone threadpool; ook de
+  schemacontrole vooraf gebruikt voor deze twee routes die minipool.
+
 ## 1.4.9 — 2026-12-12
 
 - **Geen vals conflict meer na een herstart of stroomstoring.** ZFS geeft een dataset na elke

@@ -28,6 +28,7 @@ import contextlib
 import logging
 import os
 import shutil
+import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from itertools import islice
@@ -57,6 +58,9 @@ CATEGORY = "Downloads opruimen"
 TRASH_DIR = ".mediaguard-prullenbak"
 JOB_TYPE = "storage.download_cleanup"
 HISTORY_DAYS = 45
+# plannen loopt over de downloadmappen (stat/walk) in een werkdraad; hangt een share, dan
+# wacht de ronde hooguit zo lang en haalt ze niets weg
+PLAN_TIMEOUT_S = 600.0
 
 
 def register_settings() -> None:
@@ -148,6 +152,9 @@ class Snapshot:
     errors: list[str] = field(default_factory=list)
     # door een client gemelde mappen die MediaGuard niet kon vertalen ("pad niet herkend")
     unrecognized: list[dict[str, str]] = field(default_factory=list)
+    # door een client gemelde mappen die deze ronde hingen of onbereikbaar waren: hun
+    # downloads worden deze ronde niet aangeraakt (niet weggegooid, niet 'niet te herstellen')
+    skipped_roots: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -216,6 +223,7 @@ def _client_blocks(rows: list[Row], path: Path, root: Path | None = None,
 
 
 def plan(ctx: AppContext, snap: Snapshot, now: datetime | None = None) -> Plan:  # noqa: C901
+    from mediaguard.downloads import paths as P
     from mediaguard.downloads import recovery
 
     now = now or datetime.now(UTC)
@@ -230,6 +238,9 @@ def plan(ctx: AppContext, snap: Snapshot, now: datetime | None = None) -> Plan: 
     refused = recovery.refused_ids(ctx)  # één keer per snapshot, niet per item
     for it in snap.items:
         if it.category not in snap.managed:
+            continue
+        if any(P.under(it.path, r) for r in snap.skipped_roots):
+            out.keep("downloadmap reageert niet; deze ronde overgeslagen")
             continue
         if it.id in snap.queue_ids:
             out.keep("staat nog in een Sonarr/Radarr-wachtrij")
@@ -806,11 +817,36 @@ async def gather(ctx: AppContext, *, managed_override: set[str] | None = None
         views.append((dc.host, view))
     await _arr_ids(ctx, snap)
     rpm = await _remote_path_mappings(ctx)
+    # bestandssysteemwerk nooit op de event loop; per pad een time-out, per ronde een maximum
+    from mediaguard.downloads import paths as P
+
+    deadline = time.monotonic() + float(ctx.services.get("download_path_round_timeout_s")
+                                        or P.DEFAULT_ROUND_TIMEOUT_S)
+    timeout_s = ctx.services.get("download_path_timeout_s")
     for host, view in views:
-        translate_view(ctx, view, host, rpm, snap)
+        await asyncio.to_thread(translate_view, ctx, view, host, rpm, snap, deadline=deadline,
+                                timeout_s=timeout_s)
         snap.roots += view.roots
         snap.items += view.items
+    _notify_path_issues(ctx, snap)
     return snap, clients
+
+
+def _notify_path_issues(ctx: AppContext, snap: Snapshot) -> None:
+    """Eén gededupliceerde waarschuwing als er deze ronde paden zijn overgeslagen."""
+    from mediaguard.api.system import notify
+
+    skipped = sorted({u["path"] for u in snap.unrecognized if u.get("kind")})
+    if not skipped:
+        return
+    try:
+        notify(ctx, "warning", "Downloadmap reageert niet",
+               f"{len(skipped)} downloadpad(en) reageerden niet, waren onbereikbaar of te groot "
+               "om te doorzoeken en zijn deze ronde overgeslagen: " + ", ".join(skipped[:5])
+               + (" …" if len(skipped) > 5 else ""),
+               link="/activiteit?tab=downloads", dedupe_key="download-path-timeout")
+    except Exception:  # noqa: BLE001 - melden mag de ronde nooit breken
+        LOGGER.warning("melding over overgeslagen downloadpaden mislukt", exc_info=True)
 
 
 async def _remote_path_mappings(ctx: AppContext) -> list[dict[str, Any]]:
@@ -825,7 +861,12 @@ async def _remote_path_mappings(ctx: AppContext) -> list[dict[str, Any]]:
     return rows
 
 
-def search_bases(ctx: AppContext, snap: Snapshot) -> list[Path]:
+def search_bases(ctx: AppContext, snap: Snapshot, *, timeout_s: float | None = None,
+                 deadline: float | None = None,
+                 issues: list[dict[str, str]] | None = None) -> list[Path]:
+    """Basismappen om in te zoeken; een hangende of onbereikbare basis wordt overgeslagen."""
+    from mediaguard.downloads import paths as P
+
     override = ctx.services.get("download_janitor_search_bases")
     if override is not None:
         return [Path(p) for p in override]
@@ -834,31 +875,78 @@ def search_bases(ctx: AppContext, snap: Snapshot) -> list[Path]:
         parts = Path(lib).parts
         if len(parts) >= 2:
             bases.add(Path(*parts[:2]))
-    return sorted(b for b in bases if b.is_dir())
+    out: list[Path] = []
+    for b in sorted(bases):
+        try:
+            if P.is_dir(b, timeout=timeout_s, deadline=deadline):
+                out.append(b)
+        except OSError as exc:
+            P.note(issues, b, exc)
+    return out
 
 
-def translate_view(ctx: AppContext, view: ClientView, host: str,
-                   rpm: list[dict[str, Any]], snap: Snapshot) -> None:
-    """Zet de door de client gemelde paden om naar MediaGuard's paden (in-place)."""
+def translate_view(ctx: AppContext, view: ClientView, host: str,  # noqa: C901
+                   rpm: list[dict[str, Any]], snap: Snapshot, *,
+                   deadline: float | None = None, timeout_s: float | None = None) -> None:
+    """Zet de door de client gemelde paden om naar MediaGuard's paden (in-place).
+
+    Synchroon bestandssysteemwerk (via de werkdraden van ``paths``): roep dit buiten de event
+    loop aan (``gather`` doet dat). Een pad dat hangt of onbereikbaar is, wordt overgeslagen
+    en komt in ``snap.unrecognized`` (met ``kind``) en ``snap.errors``."""
     from mediaguard.downloads import paths as P
 
-    mapping = P.from_remote_path_mappings(rpm, host)
+    issues: list[dict[str, str]] = []
+    mapping = P.from_remote_path_mappings(rpm, host, timeout_s=timeout_s, deadline=deadline,
+                                          issues=issues)
     cache: dict[str, dict[str, str]] = ctx.state_get(P.STATE_KEY, {}) or {}
     mine = dict(cache.get(view.name) or {})
-    bases = search_bases(ctx, snap)
+    search: list[dict[str, str]] = []  # problemen in de zoekruimte (basismappen en submappen)
+    bases = search_bases(ctx, snap, timeout_s=timeout_s, deadline=deadline, issues=search)
     kept: list[Root] = []
+
+    def probe(path: str) -> bool | None:
+        """True/False = map wel/niet; None = hangt of onbereikbaar (staat in issues)."""
+        try:
+            return P.is_dir(path, timeout=timeout_s, deadline=deadline)
+        except OSError as exc:
+            P.note(issues, path, exc)
+            return None
+
+    def problem(path: str) -> dict[str, str] | None:
+        return next((i for i in issues + search if i["path"] == P._norm(path)), None)
+
     for root in view.roots:
         local = P.apply(root.path, mapping)
         how = "remote path mapping"
-        if not (local and Path(local).is_dir()):
+        bad: dict[str, str] | None = None
+        if not (local and probe(local)):
+            bad = problem(local) if local else None
             local, how = None, ""
             cached = mine.get(root.path)
-            if cached and Path(cached).is_dir():
+            if bad is None and cached and probe(cached):
                 local, how = cached, "onthouden"
-            else:
+            elif bad is None and cached and problem(cached):
+                bad = problem(cached)
+            elif bad is None:
                 names = [Path(i.path).name for i in view.items if i.path and
                          str(Path(i.path).parent).rstrip("/") == root.path.rstrip("/")]
-                local, how = P.detect(root.path, names, bases)
+                local, how = P.detect(root.path, names, bases, timeout_s=timeout_s,
+                                      deadline=deadline, issues=search,
+                                      skip=snap.library_roots)
+                if not local and search:
+                    # zoeken was onvolledig: liever overslaan dan 'niet herkend' vastleggen
+                    first = search[0]
+                    bad = problem(root.path) or {
+                        "kind": first["kind"],
+                        "reason": f"zoeken onvolledig ({first['path']}: {first['reason']})"}
+        if bad is not None:
+            # tijdelijk: onthouden vertaling niet vergeten, downloads deze ronde ongemoeid
+            snap.unrecognized.append({"path": root.path, "client": view.name,
+                                      "reason": bad["reason"], "kind": bad["kind"]})
+            snap.errors.append(f"Downloadmap {root.path} ({view.name}) overgeslagen: "
+                               f"{bad['reason']}")
+            snap.skipped_roots.append(root.path)
+            continue
         if not local:
             snap.unrecognized.append({"path": root.path, "client": view.name,
                                       "reason": how or "pad niet herkend"})
@@ -873,6 +961,12 @@ def translate_view(ctx: AppContext, view: ClientView, host: str,
         it.path = P.apply(it.path, mapping)
     cache[view.name] = mine
     ctx.state_set(P.STATE_KEY, cache)
+    known = {u["path"] for u in snap.unrecognized}
+    for i in issues + search:  # de hangende/onbereikbare paden zelf (ook bij het zoeken)
+        if i["path"] not in known:
+            known.add(i["path"])
+            snap.unrecognized.append({**i, "client": view.name})
+            snap.errors.append(f"Downloadpad {i['path']} overgeslagen: {i['reason']}")
 
 
 # -- één ronde -------------------------------------------------------------------------------
@@ -913,17 +1007,27 @@ async def run_once(ctx: AppContext, *, actor: str = "svc:downloads",
                     summary["errors"].append(f"Niet alles bereikbaar, deze ronde niets weggehaald: "
                                              f"{exc}"[:300])
                 else:
+                    summary["path_issues"] = [u for u in snap.unrecognized if u.get("kind")]
                     if not paused():
                         # voor het opslaglogboek: welke downloadmappen MediaGuard lokaal ziet
                         ctx.state_set("download_roots_local", [
                             {"path": r.path, "client": r.client, "kind": r.kind,
                              "category": r.category} for r in snap.roots])
-                        p = await asyncio.to_thread(plan, ctx, snap)
-                        res = await execute(ctx, p, clients, actor=actor, paused=paused)
-                        summary.update(trashed=len(res["done"]), kept=p.kept,
-                                       refused_roots=p.refused_roots, errors=res["errors"],
-                                       items=res["done"][:50])
-                        summary["freed_bytes"] += sum(int(d.get("freed") or 0) for d in res["done"])
+                        limit = float(ctx.services.get("download_janitor_plan_timeout_s")
+                                      or PLAN_TIMEOUT_S)
+                        try:
+                            p = await asyncio.wait_for(asyncio.to_thread(plan, ctx, snap), limit)
+                        except TimeoutError:
+                            summary["errors"].append(
+                                f"Downloadmappen reageren niet (plannen duurde langer dan "
+                                f"{limit:g} s); deze ronde niets weggehaald")
+                        else:
+                            res = await execute(ctx, p, clients, actor=actor, paused=paused)
+                            summary.update(trashed=len(res["done"]), kept=p.kept,
+                                           refused_roots=p.refused_roots, errors=res["errors"],
+                                           items=res["done"][:50])
+                            summary["freed_bytes"] += sum(int(d.get("freed") or 0)
+                                                          for d in res["done"])
         if summary["errors"]:
             status = "skipped"
         if not summary["errors"] and not paused():
@@ -955,6 +1059,8 @@ async def run_once(ctx: AppContext, *, actor: str = "svc:downloads",
 async def _job(jc: jobs.JobContext) -> dict[str, Any]:
     res = await run_once(jc.app, actor="svc:downloads")
     jc.log(res["summary_nl"])
+    for i in res.get("path_issues", [])[:20]:
+        jc.log(f"Downloadpad overgeslagen: {i['path']} ({i['reason']})", "warning")
     for e in res.get("errors", [])[:20]:
         jc.log(e, "warning")
     return {"summary_nl": res["summary_nl"], "freed_bytes": res["freed_bytes"],
