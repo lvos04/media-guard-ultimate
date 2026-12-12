@@ -582,7 +582,7 @@ def test_keuze_cluster_weggooien_via_pg_fase_bewaart_het_cluster(omg, monkeypatc
     assert _kies(config, "cluster-weggooien") == 0
     voor = bron_afdruk(config)
 
-    def tot_gezond(env_, config_, _stop, _show, _early):
+    def tot_gezond(env_, config_, _stop, _show, _early, **_k):
         aio._cluster_bewaren_op_verzoek(env_, config_)
         return None  # daarna zou initdb een nieuw cluster maken
 
