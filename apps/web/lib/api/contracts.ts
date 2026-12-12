@@ -318,10 +318,17 @@ export interface OptimizationPlan {
     download_bytes_estimate: number; download_days_estimate: number | null; note_nl?: string;
   };
   progress: Record<string, number>;
+  /** Alleen bij GET /optimization/plan (runner.limits_state), niet in de plannenlijst. */
+  limits?: OptimizationDashboard["limits"];
 }
 export interface OptimizationDashboard {
   latest_plan: OptimizationPlan | null;
-  limits: { searches_last_hour: number; bytes_today: number; active_encodes: number; active_downloads: number; staging_free_bytes: number };
+  limits: {
+    searches_last_hour: number; bytes_today: number; active_encodes: number; active_downloads: number; staging_free_bytes: number;
+    max_active_downloads?: number; stuck_imports?: number;
+    encodes_gpu_busy?: number; encodes_gpu_cap?: number; encodes_cpu_busy?: number; encodes_cpu_cap?: number;
+    waiting_av1?: string | null; waiting_downloads?: string | null; waiting_reason?: string | null;
+  };
   failed: unknown[];
   in_progress: Record<string, unknown>;
 }

@@ -170,7 +170,7 @@ async def test_runner_defers_lane_full_items_instead_of_blocking(ctx, monkeypatc
         "INSERT INTO encoding_jobs(source_path,status,policy_json,created_at,updated_at,lane) "
         "VALUES ('/m/oud.mkv','running','{}',?,?,'cpu')", (now, now))
     monkeypatch.setattr(runner, "in_window", lambda _ctx: True)
-    monkeypatch.setattr(runner, "limits_state", lambda _ctx: {
+    monkeypatch.setattr(runner, "_base_limits", lambda _ctx, **_kw: {
         "searches_last_hour": 0, "bytes_today": 0, "active_encodes": 1,
         "active_downloads": 0, "staging_free_bytes": 10**15})
     calls = []

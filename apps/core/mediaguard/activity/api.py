@@ -41,7 +41,9 @@ QUIET_COMMANDS = {"MessagingCleanup", "CheckHealth", "Housekeeping",
 SEARCH_COMMANDS = {k for k in COMMANDS_NL if "Search" in k or k == "RssSync"}
 JOBS_NL = {
     "library.sync": "Bibliotheek synchroniseren", "backfill.run": "Ontbrekende media zoeken",
-    "optimize.run": "Optimalisatieplan uitvoeren", "migration.cutover": "Overstap uitvoeren",
+    "optimize.run": "Optimalisatieplan uitvoeren",
+    "optimize.run_av1": "Optimalisatieplan: AV1-omzetting",
+    "migration.cutover": "Overstap uitvoeren",
     "migration.rollback": "Overstap terugdraaien", "recovery.replace": "Bestand vervangen",
     "recovery.restore": "Origineel terugzetten", "recovery.refresh": "Sonarr/Radarr verversen",
     "quarantine.purge": "Quarantaine opruimen", "quarantine.delete": "Quarantaine verwijderen",
@@ -368,7 +370,9 @@ def _recent(ctx: AppContext) -> list[dict[str, Any]]:
     for r in ctx.db.fetch_dicts(
             "SELECT instance_id, title, detail, action, acted_at FROM stuck_import_actions "
             "WHERE acted_at>=? AND action IS NOT NULL ORDER BY id DESC LIMIT 20", (since,)):
-        out.append({"kind": "stuck_fixed" if r["action"] == "removed_blocklisted"
+        out.append({"kind": "stuck_fixed" if r["action"] in ("removed_blocklisted",
+                                                             "retargeted_import",
+                                                             "replaced_no_seeders")
                     else "stuck_failed", "instance_id": r["instance_id"], "at": r["acted_at"],
                     "title": r["title"] or "", "detail": r["detail"], "link": None})
     for r in ctx.db.fetch_dicts(

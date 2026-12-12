@@ -67,10 +67,13 @@ def status_of(ctx: AppContext, key: str) -> str | None:
 
 def janitor_may_remove(ctx: AppContext, key: str) -> bool:
     """De opruimer mag een voltooid-maar-niet-geïmporteerd item pas weggooien als dit
-    vangnet het heeft geprobeerd."""
+    vangnet het heeft geprobeerd, of als het blijvend geweigerd is (MG-148: vastgelopen
+    import afgehandeld, of ``IDENTITY_MISMATCH``): dat telt als niet te herstellen."""
+    from mediaguard.wanted.stuck import permanently_refused
+
     if not bool(ctx.config.value("downloads.recovery_enabled")):
         return True
-    return status_of(ctx, key) in FINAL
+    return status_of(ctx, key) in FINAL or permanently_refused(ctx, key)
 
 
 def register_settings() -> None:
@@ -239,6 +242,7 @@ async def run_once(ctx: AppContext) -> dict[str, Any]:
     from mediaguard.api.system import notify
     from mediaguard.audit import audit
     from mediaguard.downloads import janitor
+    from mediaguard.wanted.stuck import permanently_refused
 
     if not bool(ctx.config.value("downloads.recovery_enabled")):
         return {"skipped": "uitgeschakeld"}
@@ -274,6 +278,13 @@ async def run_once(ctx: AppContext) -> dict[str, Any]:
             continue
         if it.active or it.failed or key in queued or it.completed_at is None or \
                 now - it.completed_at < SETTLE or entry.get("status") in FINAL:
+            continue
+        if permanently_refused(ctx, key):  # nooit een geweigerde download alsnog importeren
+            entry.update(status="not_recoverable", name=it.name, client=it.client,
+                         category=it.category, at=utcnow(),
+                         reason_nl="Blijvend geweigerd bij de import (verkeerde aflevering of "
+                                   "vastgelopen en vervangen)")
+            items[key] = entry
             continue
         owner, how = await _owner(ctx, it, by_id, by_title)
         if owner is None or owner.get("instance_id") is None:

@@ -1,6 +1,6 @@
 # UI Control Coverage Matrix (Q2.3)
 
-Gegenereerd op 2026-12-04 met `scripts/gen-coverage-matrix.py` uit het instellingenregister van core (232 instellingen; scopes: global, media_type, instance, library, profile, series, movie, season, episode, file, job).
+Gegenereerd op 2026-12-12 met `scripts/gen-coverage-matrix.py` uit het instellingenregister van core (235 instellingen; scopes: global, media_type, instance, library, profile, series, movie, season, episode, file, job).
 
 **Mechanisme.** Elke geregistreerde instelling krijgt automatisch een UI-control: `apps/web/app/(app)/instellingen/page.tsx`
 rendert het volledige schema (`SettingField` in `apps/web/components/mg/setting-field.tsx`) met naam, key, uitleg, effect,
@@ -97,6 +97,7 @@ geheimen gaan via Instellingen › Geheimen (`PUT/DELETE /settings/secrets/{name
 | `dv.hdr10plus_mode` | HDR10+-beleid | enum | keuzelijst | global, library, profile, series, movie, file, job | Instellingen › Dolby Vision & HDR · /dolby-vision | generiek: render+validatie via schema (E2E-pad gedekt door jobs.max_concurrency) |
 | `dv.mode` | Dolby Vision-modus | enum | keuzelijst | global, library, profile, series, movie, file, job | Instellingen › Dolby Vision & HDR · /dolby-vision | generiek: render+validatie via schema (E2E-pad gedekt door jobs.max_concurrency) |
 | `dv.show_playback_warnings` | Afspeelwaarschuwingen tonen | bool | schakelaar | global | Instellingen › Dolby Vision & HDR · /dolby-vision | generiek: render+validatie via schema (E2E-pad gedekt door jobs.max_concurrency) |
+| `imports.blocked_after_hours` | Wachttijd geblokkeerde import (uur) | int | getalveld | global, instance | Instellingen › Downloaden | generiek: render+validatie via schema (E2E-pad gedekt door jobs.max_concurrency) |
 | `imports.stuck_after_hours` | Wachttijd vastgelopen download | int | getalveld | global, instance | Instellingen › Downloaden | generiek: render+validatie via schema (E2E-pad gedekt door jobs.max_concurrency) |
 | `imports.stuck_auto_fix` | Vastgelopen downloads automatisch oplossen | bool | schakelaar | global, instance | Instellingen › Downloaden | generiek: render+validatie via schema (E2E-pad gedekt door jobs.max_concurrency) |
 | `downloads.cleanup_enabled` | Oude downloads automatisch opruimen | bool | schakelaar | global | Instellingen › Downloads opruimen | generiek: render+validatie via schema (E2E-pad gedekt door jobs.max_concurrency) |
@@ -209,6 +210,7 @@ geheimen gaan via Instellingen › Geheimen (`PUT/DELETE /settings/secrets/{name
 | `optimization.max_gb_per_day` | Max. GB per dag | int | getalveld | global, media_type, instance | Instellingen › Optimalisatie | generiek: render+validatie via schema (E2E-pad gedekt door jobs.max_concurrency) |
 | `optimization.max_searches_per_hour` | Max. zoekopdrachten per uur (indexerquota) | int | getalveld | global, media_type, instance | Instellingen › Optimalisatie | generiek: render+validatie via schema (E2E-pad gedekt door jobs.max_concurrency) |
 | `optimization.staging_reserve_gb` | Stagingreserve (GB) | int | getalveld | global | Instellingen › Optimalisatie | generiek: render+validatie via schema (E2E-pad gedekt door jobs.max_concurrency) |
+| `optimization.stall_watchdog_hours` | Melding bij stilstaand optimalisatieplan na (uur) | int | getalveld | global | Instellingen › Optimalisatie | generiek: render+validatie via schema (E2E-pad gedekt door jobs.max_concurrency) |
 | `optimization.window` | Tijdvenster | time_window | tijdvenster | global | Instellingen › Optimalisatie | generiek: render+validatie via schema (E2E-pad gedekt door jobs.max_concurrency) |
 | `optimization.window_enabled` | Alleen binnen tijdvenster uitvoeren | bool | schakelaar | global | Instellingen › Optimalisatie | generiek: render+validatie via schema (E2E-pad gedekt door jobs.max_concurrency) |
 | `quarantine.auto_purge` | Verlopen originelen automatisch opruimen | bool | schakelaar | global | Instellingen › Quarantaine & herstel · /quarantaine | generiek: render+validatie via schema (E2E-pad gedekt door jobs.max_concurrency) |

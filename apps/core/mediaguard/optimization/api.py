@@ -24,20 +24,75 @@ def register_settings() -> None:
     REGISTRY.register(*planner.setting_defs())
 
 
+RUN_JOBS = ("optimize.run", "optimize.run_av1")
+LIVE_JOB = ("queued", "retry_scheduled", "running", "paused")
+
+
 @jobs.job_handler("optimize.run")
 async def _run(jc: jobs.JobContext) -> dict[str, Any]:
+    track = str(jc.payload.get("track") or "all")
+    if track == "all":
+        # MG-148: plan van vóór de splitsing (bv. na een update): AV1 meteen als eigen baan,
+        # deze job doet voortaan alleen nog het zoekwerk. Geen herstart van het plan nodig.
+        ensure_av1_job(jc.app, int(jc.payload["plan_id"]), "svc:optimize")
+        track = "search"
+    return await _drive(jc, track)
+
+
+@jobs.job_handler("optimize.run_av1")
+async def _run_av1(jc: jobs.JobContext) -> dict[str, Any]:
+    return await _drive(jc, "av1")
+
+
+async def _drive(jc: jobs.JobContext, track: str) -> dict[str, Any]:
     plan_id = int(jc.payload["plan_id"])
-    result = await runner.run_batch(jc.app, plan_id)
-    jc.log(f"Batch: {result}")
+    result = await runner.run_batch(jc.app, plan_id, track)
+    jc.log(f"Batch ({track}): {result}")
     if result.get("stopped"):
         return result
-    if result.get("remaining"):
+    if result.get("remaining") or "remaining" not in result:  # noodstop/tijdvenster: wachten
         if result.get("waiting"):
             # het zoektempo is per minuut: niet 10 minuten wachten (anders 6 per 10 min)
             delay = 60 if "zoektempo (continu)" in (result.get("deferred") or []) else 600
             raise jobs.Waiting(runner.waiting_nl(str(result["waiting"]), jc.app), delay)
         raise jobs.RetryLater("volgende batch", 5)
     return result
+
+
+def plan_jobs(ctx: AppContext, plan_id: int, run_job_id: Any = None) -> list[int]:
+    """Lopende uitvoerjobs van het plan (beide banen; ook een oude job zonder doel)."""
+    marks = ",".join("?" for _ in LIVE_JOB)
+    rows = ctx.db.fetch_all(
+        f"SELECT id FROM jobs WHERE target_type='optimization_plan' AND target_id=? AND "  # noqa: S608
+        f"job_type IN (?,?) AND status IN ({marks})", (str(plan_id), *RUN_JOBS, *LIVE_JOB))
+    ids = {int(r["id"]) for r in rows}
+    if run_job_id:
+        ids.add(int(run_job_id))
+    return sorted(ids)
+
+
+def _enqueue_track(ctx: AppContext, plan_id: int, track: str, actor: str) -> int:
+    job_type = "optimize.run_av1" if track == "av1" else "optimize.run"
+    return jobs.enqueue(ctx.db, job_type, {"plan_id": plan_id, "track": track},
+                        target_type="optimization_plan", target_id=plan_id,
+                        idempotency_key=f"{job_type}:{plan_id}:{utcnow()}",
+                        max_attempts=100000, created_by=actor)
+
+
+def ensure_av1_job(ctx: AppContext, plan_id: int, actor: str) -> int | None:
+    """AV1-baan inplannen als het plan nog AV1-werk heeft en er geen AV1-job loopt."""
+    marks = ",".join("?" for _ in LIVE_JOB)
+    live = ctx.db.fetch_one(
+        f"SELECT id FROM jobs WHERE job_type='optimize.run_av1' AND "  # noqa: S608
+        f"target_type='optimization_plan' AND target_id=? AND status IN ({marks}) LIMIT 1",
+        (str(plan_id), *LIVE_JOB))
+    if live is not None or not runner._left(ctx, plan_id, "av1"):
+        return None
+    job_id = _enqueue_track(ctx, plan_id, "av1", actor)
+    runner_ = ctx.services.get("jobs")
+    if runner_ is not None:
+        runner_.wake()
+    return job_id
 
 
 class Filters(BaseModel):
@@ -72,7 +127,7 @@ def get_plan(plan_id: int | None = None, bucket: str | None = None, offset: int 
         raise HTTPException(404, "Nog geen optimalisatieplan; maak eerst een dry-run")
     plan["items"] = _with_encode_state(ctx, planner.items(
         ctx, int(plan["id"]), bucket=bucket, offset=offset, limit=limit))
-    plan["limits"] = runner.limits_state(ctx)
+    plan["limits"] = runner.limits_state(ctx, int(plan["id"]))
     return plan
 
 
@@ -145,17 +200,19 @@ def start_plan(ctx: AppContext, plan: dict[str, Any], actor: str) -> int:
     if not claimed:
         raise PlanBusy("Er loopt al een optimalisatieplan; pauzeer of stop dat eerst")
     try:
-        job_id = jobs.enqueue(ctx.db, "optimize.run", {"plan_id": plan_id},
-                              target_type="optimization_plan", target_id=plan_id,
-                              idempotency_key=f"optimize.run:{plan_id}:{utcnow()}",
-                              max_attempts=100000, created_by=actor)
+        # twee onafhankelijke banen: AV1 wacht nooit op downloads (MG-148)
+        job_id = _enqueue_track(ctx, plan_id, "search", actor)
+        ensure_av1_job(ctx, plan_id, actor)
         ctx.db.execute("UPDATE optimization_plans SET run_job_id=? WHERE id=?",
                        (job_id, plan_id))
     except Exception:  # geen plan op 'running' zonder job: claim terugdraaien
+        for jid in plan_jobs(ctx, plan_id):
+            jobs.cancel(ctx.db, jid)
         ctx.db.execute("UPDATE optimization_plans SET status='dry_run', confirmed_by=NULL, "
                        "confirmed_at=NULL, updated_at=? WHERE id=? AND status='running'",
                        (utcnow(), plan_id))
         raise
+    runner.mark_progress(ctx, plan_id)
     audit(ctx.db, actor=actor, action="optimization.run",
           target_type="optimization_plan", target_id=plan_id,
           new_value={"summary": plan["summary"], "forecast": plan["forecast"]},
@@ -201,8 +258,8 @@ def pause(plan_id: int, principal: Principal = Depends(require_operator),
             raise HTTPException(404, "Plan niet gevonden")
         if plan["status"] != "running":
             raise HTTPException(409, f"Plan loopt niet (status {plan['status']})")
-        if plan["run_job_id"]:
-            jobs.cancel(ctx.db, int(plan["run_job_id"]))
+        for jid in plan_jobs(ctx, plan_id, plan["run_job_id"]):
+            jobs.cancel(ctx.db, jid)
         conn.execute("UPDATE optimization_plans SET status='paused', updated_at=? WHERE id=?",
                      (utcnow(), plan_id))
         audit(ctx.db, actor=principal.actor, action="optimization.pause",
@@ -220,11 +277,11 @@ def resume(plan_id: int, principal: Principal = Depends(require_operator),
         raise HTTPException(409, f"Plan is niet gepauzeerd (status {plan['status']})")
     if ctx.emergency_stopped():
         raise HTTPException(409, "Noodstop actief")
-    job_id = jobs.enqueue(ctx.db, "optimize.run", {"plan_id": plan_id},
-                          idempotency_key=f"optimize.run:{plan_id}:{utcnow()}",
-                          max_attempts=100000, created_by=principal.actor)
+    job_id = _enqueue_track(ctx, plan_id, "search", principal.actor)
     ctx.db.execute("UPDATE optimization_plans SET status='running', run_job_id=?, "
                    "updated_at=? WHERE id=?", (job_id, utcnow(), plan_id))
+    ensure_av1_job(ctx, plan_id, principal.actor)
+    runner.mark_progress(ctx, plan_id)
     audit(ctx.db, actor=principal.actor, action="optimization.resume",
           target_type="optimization_plan", target_id=plan_id)
     return {"plan_id": plan_id, "status": "running", "job_id": job_id}
@@ -236,10 +293,11 @@ def cancel(plan_id: int, principal: Principal = Depends(require_operator),
     plan = planner.get_plan(ctx, plan_id)
     if plan is None:
         raise HTTPException(404, "Plan niet gevonden")
-    if plan.get("run_job_id"):
-        jobs.cancel(ctx.db, int(plan["run_job_id"]))
+    for jid in plan_jobs(ctx, plan_id, plan.get("run_job_id")):
+        jobs.cancel(ctx.db, jid)
     ctx.db.execute("UPDATE optimization_plans SET status='cancelled', updated_at=? WHERE id=?",
                    (utcnow(), plan_id))
+    runner.clear_progress(ctx, plan_id)
     audit(ctx.db, actor=principal.actor, action="optimization.cancel",
           target_type="optimization_plan", target_id=plan_id)
     return {"plan_id": plan_id, "status": "cancelled"}
@@ -259,8 +317,8 @@ def close(plan_id: int, principal: Principal = Depends(require_operator),
         if plan["status"] not in ("running", "paused"):
             raise HTTPException(409, f"Alleen een lopend of gepauzeerd plan kan worden "
                                      f"afgesloten (status {plan['status']})")
-        if plan["run_job_id"]:
-            jobs.cancel(ctx.db, int(plan["run_job_id"]))
+        for jid in plan_jobs(ctx, plan_id, plan["run_job_id"]):
+            jobs.cancel(ctx.db, jid)
         closed = ctx.db.execute(
             "UPDATE optimization_items SET status='closed', finished_at=? WHERE plan_id=? "
             "AND status='planned'", (utcnow(), plan_id))
@@ -270,6 +328,7 @@ def close(plan_id: int, principal: Principal = Depends(require_operator),
               target_type="optimization_plan", target_id=plan_id,
               new_value={"closed_items": closed})
     runner.sync_items(ctx, plan_id)  # al klare jobs krijgen hun eindstatus
+    runner.clear_progress(ctx, plan_id)
     return {"plan_id": plan_id, "status": "cancelled", "closed_items": closed}
 
 

@@ -31,7 +31,7 @@ def test_a7_av1_items_flow_while_downloads_are_full(ctx, monkeypatch):
     av1 = _opt_item(ctx, plan, "av1", 9, "/m/a.mkv")
     ctx.config.set("global", "", "optimization.batch_size", 3, "t")
     monkeypatch.setattr(runner, "in_window", lambda _ctx: True)
-    monkeypatch.setattr(runner, "limits_state", lambda _ctx: {
+    monkeypatch.setattr(runner, "_base_limits", lambda _ctx, **_kw: {
         "searches_last_hour": 0, "bytes_today": 0, "active_encodes": 0,
         "active_downloads": 0, "staging_free_bytes": 10**15})
 

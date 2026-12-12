@@ -113,7 +113,7 @@ async def test_afgesloten_item_blijft_afgesloten_tijdens_een_lopende_batch(ctx, 
         "'planned')", (plan, dumps({"series_id": 1})))
     ctx.config.set("global", "", "resources.encodes_gpu", 1, "t")
     monkeypatch.setattr(runner, "in_window", lambda _ctx: True)
-    monkeypatch.setattr(runner, "limits_state", lambda _ctx: {
+    monkeypatch.setattr(runner, "_base_limits", lambda _ctx, **_kw: {
         "searches_last_hour": 0, "bytes_today": 0, "active_encodes": 0,
         "active_downloads": 0, "staging_free_bytes": 10**15})
 

@@ -14,7 +14,7 @@ from typing import Any
 
 from mediaguard.audio.evaluate import AudioPolicy, evaluate_languages
 from mediaguard.audio.languages import normalize_list
-from mediaguard.identity.engine import EpisodeRef, refs_match
+from mediaguard.identity.engine import EpisodeRef, refs_match, title_number_match
 from mediaguard.identity.parser import ParsedRelease, parse_release
 from mediaguard.policy.trash import CustomFormat, score
 
@@ -99,7 +99,7 @@ def _norm_group(g: str | None) -> str:
 def evaluate_candidate(
     cand: Candidate, cfg: dict[str, Any], *, expected: list[EpisodeRef] | None = None,
     formats: list[CustomFormat] | None = None, false_claim_titles: set[str] | None = None,
-    is_anime: bool = False,
+    is_anime: bool = False, series_title: str | None = None,
 ) -> Ranked:
     parsed = parse_release(cand.title)
     order = list(cfg.get("ranking_order") or [])
@@ -114,7 +114,10 @@ def evaluate_candidate(
                 if parsed.season is not None and parsed.episodes else
                 [EpisodeRef(absolute=a) for a in parsed.absolute_episodes])
         match = refs_match(expected, refs) if refs else None
-        if match is True:
+        if all(title_number_match(e, cand.title, series_title) for e in expected):
+            identity_key = 2  # titel én nummer: andere seizoensnummering is geen afwijking
+            labels["identity"] = "afleveringstitel en nummer kloppen"
+        elif match is True:
             identity_key = 2
             labels["identity"] = "afleveringnummer klopt"
         elif match is False and parsed.confidence == "high" and not is_anime:
