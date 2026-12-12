@@ -183,15 +183,27 @@ async def _owner(ctx: AppContext, item: ClientItem, by_id: dict[str, dict[str, A
     return chosen, f"gekozen door {dec.by}: {dec.reason_nl}"
 
 
-def _from_trash(ctx: AppContext, path: str) -> tuple[bool, str]:
-    """Download die de opruimer al in de prullenbak zette: terugzetten."""
+def _trash_row(ctx: AppContext, path: str) -> dict[str, Any] | None:
     from mediaguard.downloads import janitor
 
-    row = next(janitor.stored_trash(ctx, original_path=path), None)
+    return next(janitor.stored_trash(ctx, original_path=path), None)
+
+
+async def _from_trash(ctx: AppContext, path: str, *, timeout_s: float | None = None,
+                      deadline: float | None = None) -> tuple[bool, str]:
+    """Download die de opruimer al in de prullenbak zette: terugzetten. Hangt of faalt de
+    prullenbak, dan ``OSError``/``PathTimeout`` (overslaan, niets vastleggen)."""
+    from mediaguard.downloads import janitor
+    from mediaguard.downloads import paths as P
+
+    row = await asyncio.to_thread(P.run, _trash_row, ctx, path, timeout=timeout_s,
+                                  deadline=deadline)
     if row is None:
         return False, "bestanden bestaan niet meer"
+    # eerst een begrensde blik; het terugzetten zelf (slot + verplaatsen) nooit loslaten
+    await asyncio.to_thread(P.exists, row["trash_path"], timeout=timeout_s, deadline=deadline)
     try:
-        janitor.restore(ctx, int(row["id"]), actor=ACTOR)
+        await asyncio.to_thread(janitor.restore, ctx, int(row["id"]), actor=ACTOR)
     except (ValueError, OSError, KeyError) as exc:
         return False, f"terugzetten uit de prullenbak mislukt: {exc}"
     return True, "uit de prullenbak teruggezet"
@@ -260,14 +272,13 @@ async def run_once(ctx: AppContext) -> dict[str, Any]:
         return {"skipped": "uitgeschakeld"}
     if emergency.skip(ctx, "downloadherstel"):
         return emergency.skipped("downloadherstel")
+    timeout_s = ctx.services.get("download_path_timeout_s")
+    snap, clients = await janitor.gather(ctx, managed_override=_All())
+    await janitor.close_clients(clients)  # eigen clients, op deze (ronde)loop; niet meer nodig
+    by_id, by_title, imported, queued = await _grabs(ctx)
+    # de itemdeadline start pas na het netwerkwerk: een trage historie verdringt de items niet
     deadline = time.monotonic() + float(ctx.services.get("download_recovery_round_timeout_s")
                                         or RECOVERY_ROUND_TIMEOUT_S)
-    timeout_s = ctx.services.get("download_path_timeout_s")
-    snap, _clients = await janitor.gather(ctx, managed_override=_All())
-    with contextlib.suppress(Exception):
-        for c in ctx.services.pop("_janitor_open", []) or []:
-            await c.__aexit__(None, None, None)
-    by_id, by_title, imported, queued = await _grabs(ctx)
     refused = refused_ids(ctx)  # één keer per ronde, niet per item
     state = _state(ctx)
     items: dict[str, Any] = dict(state.get("items") or {})
@@ -329,9 +340,12 @@ async def run_once(ctx: AppContext) -> dict[str, Any]:
         try:
             present = bool(it.path) and await asyncio.to_thread(
                 P.exists, it.path or "", timeout=timeout_s, deadline=deadline)
-            ok, why = (True, "") if present else await asyncio.to_thread(
-                P.run, _from_trash, ctx, it.path or "", timeout=timeout_s, deadline=deadline)
-        except OSError as exc:  # hangt of onbereikbaar: overslaan, niets vastleggen
+            ok, why = (True, "") if present else await _from_trash(
+                ctx, it.path or "", timeout_s=timeout_s, deadline=deadline)
+        except P.RoundLimit:
+            round_timed_out = True  # rest volgende ronde
+            break
+        except OSError as exc:  # hangt/onbereikbaar (EACCES, ESTALE, EIO): niets vastleggen
             P.note(item_issues, it.path or "", exc)
             continue
         if not present:

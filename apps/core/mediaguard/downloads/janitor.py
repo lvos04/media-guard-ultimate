@@ -798,45 +798,60 @@ async def gather(ctx: AppContext, *, managed_override: set[str] | None = None
     clients: dict[str, Any] = {}
     seed_hours = float(_v(ctx, "public_seed_hours"))
     views: list[tuple[str, ClientView]] = []
-    for dc in cfg.download_clients:
-        if not dc.enabled:
-            continue
-        view: ClientView
-        if dc.implementation == "Sabnzbd":
-            sab = SabClient(ctx, dc, ctx.secrets.get(store.dc_secret(dc.name, "api_key")))
-            view = await sab.view(snap.managed)
-            clients[dc.name] = sab
-        elif dc.implementation == "QBittorrent":
-            qb = QbitClient(ctx, dc, ctx.secrets.get(store.dc_secret(dc.name, "password")))
-            await qb.__aenter__()
-            ctx.services.setdefault("_janitor_open", []).append(qb)
-            view = await qb.view(snap.managed, seed_hours)
-            clients[dc.name] = qb
-        else:
-            continue  # andere clients: alleen hun eigen opruiming
-        views.append((dc.host, view))
-    await _arr_ids(ctx, snap)
-    rpm = await _remote_path_mappings(ctx)
-    # bestandssysteemwerk nooit op de event loop; per pad een time-out, per ronde een maximum
-    from mediaguard.downloads import paths as P
+    opened: list[Any] = []  # alleen van deze ronde: elke aanroeper sluit op zijn eigen loop
+    try:
+        for dc in cfg.download_clients:
+            if not dc.enabled:
+                continue
+            view: ClientView
+            if dc.implementation == "Sabnzbd":
+                sab = SabClient(ctx, dc, ctx.secrets.get(store.dc_secret(dc.name, "api_key")))
+                view = await sab.view(snap.managed)
+                clients[dc.name] = sab
+            elif dc.implementation == "QBittorrent":
+                qb = QbitClient(ctx, dc, ctx.secrets.get(store.dc_secret(dc.name, "password")))
+                await qb.__aenter__()
+                opened.append(qb)
+                view = await qb.view(snap.managed, seed_hours)
+                clients[dc.name] = qb
+            else:
+                continue  # andere clients: alleen hun eigen opruiming
+            views.append((dc.host, view))
+        await _arr_ids(ctx, snap)
+        rpm = await _remote_path_mappings(ctx)
+        # bestandssysteemwerk nooit op de event loop; per pad een time-out, per ronde een maximum
+        from mediaguard.downloads import paths as P
 
-    deadline = time.monotonic() + float(ctx.services.get("download_path_round_timeout_s")
-                                        or P.DEFAULT_ROUND_TIMEOUT_S)
-    timeout_s = ctx.services.get("download_path_timeout_s")
-    for host, view in views:
-        await asyncio.to_thread(translate_view, ctx, view, host, rpm, snap, deadline=deadline,
-                                timeout_s=timeout_s)
-        snap.roots += view.roots
-        snap.items += view.items
-    _notify_path_issues(ctx, snap)
+        deadline = time.monotonic() + float(ctx.services.get("download_path_round_timeout_s")
+                                            or P.DEFAULT_ROUND_TIMEOUT_S)
+        timeout_s = ctx.services.get("download_path_timeout_s")
+        for host, view in views:
+            await asyncio.to_thread(translate_view, ctx, view, host, rpm, snap, deadline=deadline,
+                                    timeout_s=timeout_s)
+            snap.roots += view.roots
+            snap.items += view.items
+        _notify_path_issues(ctx, snap)
+    except BaseException:
+        await close_clients(dict(enumerate(opened)))
+        raise
     return snap, clients
+
+
+async def close_clients(clients: dict[Any, Any]) -> None:
+    """Clients uit :func:`gather` sluiten (in de loop van de aanroeper)."""
+    for c in clients.values():
+        if hasattr(c, "__aexit__"):
+            with contextlib.suppress(Exception):
+                await c.__aexit__(None, None, None)
 
 
 def _notify_path_issues(ctx: AppContext, snap: Snapshot) -> None:
     """Eén gededupliceerde waarschuwing als er deze ronde paden zijn overgeslagen."""
     from mediaguard.api.system import notify
 
-    skipped = sorted({u["path"] for u in snap.unrecognized if u.get("kind")})
+    # alleen echte storingen; 'round_limit' = niet meer aan de beurt, geen oordeel over het pad
+    skipped = sorted({u["path"] for u in snap.unrecognized
+                      if u.get("kind") and u["kind"] != "round_limit"})
     if not skipped:
         return
     try:
@@ -903,6 +918,7 @@ def translate_view(ctx: AppContext, view: ClientView, host: str,  # noqa: C901
     search: list[dict[str, str]] = []  # problemen in de zoekruimte (basismappen en submappen)
     bases = search_bases(ctx, snap, timeout_s=timeout_s, deadline=deadline, issues=search)
     kept: list[Root] = []
+    skipped_here: list[str] = []
 
     def probe(path: str) -> bool | None:
         """True/False = map wel/niet; None = hangt of onbereikbaar (staat in issues)."""
@@ -946,6 +962,7 @@ def translate_view(ctx: AppContext, view: ClientView, host: str,  # noqa: C901
             snap.errors.append(f"Downloadmap {root.path} ({view.name}) overgeslagen: "
                                f"{bad['reason']}")
             snap.skipped_roots.append(root.path)
+            skipped_here.append(root.path)
             continue
         if not local:
             snap.unrecognized.append({"path": root.path, "client": view.name,
@@ -957,6 +974,11 @@ def translate_view(ctx: AppContext, view: ClientView, host: str,  # noqa: C901
             mine[root.path] = local
         kept.append(Root(local, root.client, root.kind, root.category))
     view.roots = kept
+    # items worden hieronder vertaald (ook via een bredere RPM-mapping): bescherm beide padruimtes
+    for r in [r for r in snap.skipped_roots if r in skipped_here]:
+        local_root = P.apply(r, mapping)
+        if local_root and local_root not in snap.skipped_roots:
+            snap.skipped_roots.append(local_root)
     for it in view.items:
         it.path = P.apply(it.path, mapping)
     cache[view.name] = mine
@@ -987,6 +1009,7 @@ async def run_once(ctx: AppContext, *, actor: str = "svc:downloads",
                                "errors": [], "kept": {}, "refused_roots": []}
     status = "ok"
     pause_reason: str | None = None
+    clients: dict[str, Any] = {}
 
     def paused() -> bool:
         nonlocal pause_reason
@@ -1034,9 +1057,7 @@ async def run_once(ctx: AppContext, *, actor: str = "svc:downloads",
             pg = await asyncio.to_thread(purge, ctx, paused=paused)
             summary["purged"] = pg["purged"]
     finally:
-        for qb in ctx.services.pop("_janitor_open", []):
-            with contextlib.suppress(Exception):
-                await qb.__aexit__(None, None, None)
+        await close_clients(clients)
     if pause_reason:
         summary["errors"].insert(0, pause_reason)
         status = "skipped"

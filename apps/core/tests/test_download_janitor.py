@@ -1334,12 +1334,13 @@ async def test_qbit_weigert_afmelden(ctx, layout, cleanup_round, pool_configured
     assert (await storage.refresh_pool(ctx))["reachable"]
     usage = type(J.shutil.disk_usage(source.parent))
     monkeypatch.setattr(J.shutil, "disk_usage", lambda _: usage(100, 99, 1))
-    async with QbitClient(ctx, cfg, None) as client:
-        async def gather(_):
-            view = await client.view({"movies"}, 24)
-            return _snap(layout, view.items, imported_ids={"AFLEVERING"}), {"qbit": client}
+    async def gather(_):
+        client = await QbitClient(ctx, cfg, None).__aenter__()  # run_once sluit hem (1.4.10)
+        view = await client.view({"movies"}, 24)
+        return _snap(layout, view.items, imported_ids={"AFLEVERING"}), {"qbit": client}
 
-        result = await J.run_once(ctx, gatherer=gather)
+    result = await J.run_once(ctx, gatherer=gather)
+    async with QbitClient(ctx, cfg, None) as client:
         assert [item.id for item in (await client.view({"movies"}, 24)).items] == ["AFLEVERING"]
     assert refusals == [reply] and result["errors"]
     if reply == 503:

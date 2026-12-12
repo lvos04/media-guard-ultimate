@@ -6,6 +6,7 @@ Een hangend pad (NFS/SMB in D-state) wordt nagebootst met een draad die op een
 
 from __future__ import annotations
 
+import asyncio
 import os
 import threading
 import time
@@ -35,6 +36,7 @@ def hang(monkeypatch):
     entered = threading.Event()
     state: dict[str, Any] = {"blocked": {HANG}, "denied": set(), "calls": []}
     real_isdir, real_subdirs, real_exists = P._isdir, P._subdirs, os.path.exists
+    real_stat_exists = P._exists
 
     def check(path: str) -> None:
         if any(P.under(path, b) for b in state["denied"]):
@@ -57,11 +59,17 @@ def hang(monkeypatch):
             check(path)
         return real_exists(path)
 
+    def stat_exists(path: str) -> bool:
+        check(path)
+        return real_stat_exists(path)
+
     monkeypatch.setattr(P, "_isdir", isdir)
+    monkeypatch.setattr(P, "_exists", stat_exists)
     monkeypatch.setattr(P, "_subdirs", subdirs)
     monkeypatch.setattr(P.os.path, "exists", exists)
     P.reset_cooldown()
     state["entered"] = entered
+    state["release"] = release
     try:
         yield state
     finally:
@@ -249,13 +257,20 @@ def test_onbereikbaar_pad_overgeslagen_rest_verwerkt(ctx, hang, tmp_path):
         "/downloads": str(good.parent)}
     assert issues[0]["kind"] == "unreachable" and "onbereikbaar" in issues[0]["reason"]
 
-    # submap onbereikbaar tijdens het zoeken: de rest van de boom wordt wél doorzocht
+    # losse submap zonder leesrecht tijdens het zoeken (L6): stil overgeslagen zoals os.walk,
+    # de rest van de boom wordt wél doorzocht en er komt geen blijvende melding
     (tmp_path / "data" / "dicht").mkdir()
     hang["denied"].add(str(tmp_path / "data" / "dicht"))
     issues = []
     local, _why = P.detect("/elders/dl/tv", ["A", "B", "C"], [tmp_path / "data"], issues=issues)
     assert local == str(good)
-    assert issues and issues[0]["path"] == str(tmp_path / "data" / "dicht")
+    assert issues == []
+    # de basismap zelf onleesbaar: wél gemeld
+    hang["denied"].add(str(tmp_path / "data"))
+    issues = []
+    assert P.detect("/elders/dl/tv", ["A"], [tmp_path / "data"], issues=issues)[0] is None
+    assert [i["kind"] for i in issues] == ["unreachable"]
+    hang["denied"] -= {str(tmp_path / "data"), str(tmp_path / "data" / "dicht")}
 
     # in de vertaling: onbereikbare map overgeslagen, gezonde map gewoon gebruikt
     ctx.services["download_janitor_search_bases"] = [tmp_path / "data"]
@@ -293,9 +308,15 @@ def test_cooldown_slaat_pad_direct_over_zonder_nieuwe_werkdraad(hang, monkeypatc
         P.is_dir(HANG, timeout=0.2)
     assert time.monotonic() - start < 0.1
     assert len(hang["calls"]) == 1 and threading.active_count() == before
-    time.sleep(0.7)  # cooldown voorbij: weer vers proberen
-    with pytest.raises(P.PathTimeout):
+    time.sleep(0.7)  # cooldown voorbij, maar de vorige draad hangt nog: geen tweede draad (M2)
+    with pytest.raises(P.PathTimeout, match="vorige controle hangt nog"):
         P.is_dir(HANG, timeout=0.2)
+    assert len(hang["calls"]) == 1
+    hang["release"].set()  # share komt terug: draad keert terug, daarna weer vers proberen
+    deadline = time.monotonic() + 5
+    while P.cooling(HANG) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert P.is_dir(HANG, timeout=0.2) is False
     assert len(hang["calls"]) == 2
 
 
@@ -403,3 +424,208 @@ def test_bibliotheekmappen_niet_doorzocht_en_zoekrem_gemeld(tmp_path):
     issues: list[dict[str, str]] = []
     P._candidates("tv", [data], max_dirs=3, issues=issues)
     assert issues[0]["kind"] == "limit" and "na 3 mappen" in issues[0]["reason"]
+
+
+# -- N4-herstel ronde 1 ------------------------------------------------------------------------
+def _recovery_stubs(monkeypatch, items: list[ClientItem], imports: list[str]) -> None:
+    async def gather(_ctx, managed_override=None):
+        return J.Snapshot(roots=[], library_roots=[], items=list(items)), {}
+
+    async def grabs(_ctx):
+        return {it.id: _grab(it.id.lower(), it.name) for it in items}, {}, set(), set()
+
+    async def do_import(_ctx, _owner, item):
+        imports.append(item.id)
+        return 1
+
+    async def no_manual(*_a):
+        return None
+
+    monkeypatch.setattr(J, "gather", gather)
+    monkeypatch.setattr(R, "_grabs", grabs)
+    monkeypatch.setattr(R, "_import", do_import)
+    monkeypatch.setattr(R, "_try_manual", no_manual)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root negeert de rechtenbits")
+async def test_h1_map_zonder_x_recht_niet_als_niet_te_herstellen(ctx, monkeypatch, tmp_path):
+    """Echte chmod 000 (geen nep-exists): EACCES is geen 'bestaat niet'."""
+    P.reset_cooldown()
+    locked = tmp_path / "dl" / "dicht"
+    target = locked / "Show.S01E01"
+    target.mkdir(parents=True)
+    old = datetime.now(UTC) - timedelta(hours=5)
+    item = ClientItem("SAB", "nzb", "IDX", "Show.S01E01", "*", str(target), active=False,
+                      completed_at=old)
+    imports: list[str] = []
+    _recovery_stubs(monkeypatch, [item], imports)
+    os.chmod(locked, 0)
+    try:
+        with pytest.raises(PermissionError):
+            P.exists(target)
+        res = await R.run_once(ctx)
+    finally:
+        os.chmod(locked, 0o755)
+        P.reset_cooldown()
+    assert res["not_recoverable"] == [] and imports == []
+    assert R.status_of(ctx, "IDX") is None  # niets vastgelegd: volgende ronde opnieuw
+    issue = next(i for i in res["path_issues"] if i["path"] == str(target))
+    assert issue["kind"] == "unreachable"
+    assert any(str(target) in e and "overgeslagen" in e for e in res["errors"])
+    assert P.exists(target) is True and P.exists(locked / "weg") is False
+
+
+async def test_m1_recovery_sluit_qbit_client_van_opruimer_niet(ctx, monkeypatch, tmp_path):
+    def answer(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"/api/v2/app/preferences": {},
+                                         "/api/v2/torrents/categories": {},
+                                         "/api/v2/torrents/info": []}[request.url.path])
+
+    ctx.services["download_client_transports"] = {"qbit": httpx.MockTransport(answer)}
+    store.save(ctx, {"download_clients": [dict(name="qbit", implementation="QBittorrent",
+                                               host="qbit.invalid", port=80)]}, "test")
+
+    async def nothing(*_a):
+        return []
+
+    async def no_grabs(_ctx):
+        return {}, {}, set(), set()
+
+    monkeypatch.setattr(J, "_arr_ids", nothing)
+    monkeypatch.setattr(J, "_remote_path_mappings", nothing)
+    monkeypatch.setattr(R, "_grabs", no_grabs)
+    # opruimer (deze loop) en herstel (rondeloop) tegelijk, daarna nog een herstelronde
+    (snap, clients), _ = await asyncio.gather(J.gather(ctx), taskwatch.off_loop(R.run_once, ctx))
+    jqb = clients["qbit"]
+    try:
+        await taskwatch.off_loop(R.run_once, ctx)
+        assert jqb._client is not None and not jqb._client.is_closed
+        assert await jqb._get("torrents/info") == []  # nog bruikbaar
+    finally:
+        await J.close_clients(clients)
+    assert jqb._client.is_closed
+    assert "_janitor_open" not in ctx.services
+
+
+async def test_m2_hangende_mount_houdt_een_draad_vast_gezond_gaat_door(ctx, hang, monkeypatch,
+                                                                       tmp_path):
+    monkeypatch.setattr(P, "_mountpoints", lambda: ["/", "/tmp", HANG])
+    monkeypatch.setattr(P, "_slots", threading.BoundedSemaphore(P.MAX_WORKERS))
+    old = datetime.now(UTC) - timedelta(hours=5)
+    healthy = tmp_path / "gezond" / "Gezond.S01E01"
+    healthy.mkdir(parents=True)
+    items = [ClientItem("SAB", "nzb", f"H{i}", f"Hangt{i}", "*", f"{HANG}/root{i}/sub/x",
+                        active=False, completed_at=old) for i in range(12)]
+    items.append(ClientItem("SAB", "nzb", "OK", "Gezond.S01E01", "*", str(healthy),
+                            active=False, completed_at=old))
+    imports: list[str] = []
+    _recovery_stubs(monkeypatch, items, imports)
+    ctx.services.update({"download_path_timeout_s": 0.3,
+                         "download_recovery_round_timeout_s": 20.0})
+    start = time.monotonic()
+    res = await R.run_once(ctx)
+    assert time.monotonic() - start < 3.0
+    assert imports == ["OK"] and R.status_of(ctx, "OK") == "importing"
+    assert len(hang["calls"]) == 1  # één draad op de hangende share, de rest direct overgeslagen
+    assert P._slots._value == P.MAX_WORKERS - 1  # noqa: SLF001 - 7 slots blijven vrij
+    assert all(R.status_of(ctx, f"H{i}") is None for i in range(12))
+    assert not res["round_timed_out"]
+    # ander pad op een andere (gezonde) plek: direct, ondanks de hangende share
+    t0 = time.monotonic()
+    assert P.is_dir(tmp_path / "gezond", timeout=0.3) is True
+    assert time.monotonic() - t0 < 0.2
+    assert P.mount_key(f"{HANG}/a/b") == HANG
+    assert P.mount_key(str(tmp_path / "x")) == str(tmp_path / "x")  # /tmp groepeert niet
+
+
+def test_m3_overgeslagen_root_ook_als_vertaald_lokaal_pad(ctx, hang, tmp_path):
+    local = tmp_path / "data" / "downloads"
+    (local / "complete" / "tv").mkdir(parents=True)
+    hang["blocked"] = {str(local / "complete" / "tv")}
+    ctx.services["download_janitor_search_bases"] = []
+    rpm = [{"host": "sab", "remotePath": "/downloads/", "localPath": str(local)}]
+    view = ClientView("sab", "nzb", roots=[Root("/downloads/complete/tv", "sab", "complete",
+                                                 "tv")])
+    view.items = [ClientItem("sab", "nzb", "IMP", "Show", "tv", "/downloads/complete/tv/Show",
+                             active=False, completed_at=datetime.now(UTC) - timedelta(days=30))]
+    snap = J.Snapshot([], [], [], imported_ids={"IMP"}, managed={"tv"})
+    J.translate_view(ctx, view, "sab", rpm, snap, timeout_s=0.2)
+    snap.items += view.items
+    assert view.items[0].path == str(local / "complete" / "tv" / "Show")
+    assert snap.skipped_roots == ["/downloads/complete/tv", str(local / "complete" / "tv")]
+    p = J.plan(ctx, snap)
+    assert p.actions == []
+    assert p.kept == {"downloadmap reageert niet; deze ronde overgeslagen": 1}
+
+
+def test_l1_wachten_op_slot_geeft_geen_cooldown(hang, monkeypatch, tmp_path):
+    monkeypatch.setattr(P, "_slots", threading.BoundedSemaphore(1))
+    # slot even bezet door een trage (niet hangende) controle: de padtimer start pas na acquire
+    busy = threading.Thread(target=P.run, args=(time.sleep, 0.25), kwargs={"timeout": 2.0})
+    busy.start()
+    time.sleep(0.05)
+    assert P.run(lambda: time.sleep(0.15) or True, timeout=0.3, key=str(tmp_path)) is True
+    busy.join()
+    assert P.cooling(str(tmp_path)) is None
+    with pytest.raises(P.PathTimeout, match="time-out"):
+        P.is_dir(f"{HANG}/a", timeout=0.2)  # houdt het enige slot vast
+    with pytest.raises(P.PathTimeout, match="werkdraden bezet"):
+        P.is_dir(tmp_path, timeout=0.2)
+    assert P.cooling(str(tmp_path)) is None  # gezond pad niet in de cooldown
+    hang["release"].set()
+    assert P.is_dir(tmp_path, timeout=2.0) is True
+
+
+def test_l4_basismap_nooit_weggesnoeid_en_schone_tweede_poging(tmp_path):
+    P.reset_cooldown()
+    data = tmp_path / "data"
+    dl = data / "media" / "downloads" / "complete" / "tv"
+    dl.mkdir(parents=True)
+    # bibliotheek gelijk aan de basismap
+    assert P._candidates("tv", [data], skip=[str(data)]) == [dl]
+    # bibliotheek boven de downloadmap: met skip niets, daarna één poging zonder skip
+    assert P._candidates("tv", [data], skip=[str(data / "media")]) == [dl]
+
+
+def test_l5_rondemaximum_eigen_soort_zonder_melding(ctx):
+    issues: list[dict[str, str]] = []
+    with pytest.raises(P.RoundLimit):
+        P.run(lambda: True, deadline=time.monotonic() - 1)
+    P.note(issues, "/data/gezond", P.RoundLimit("rondemaximum bereikt; pad overgeslagen"))
+    assert issues[0]["kind"] == "round_limit"
+    J._notify_path_issues(ctx, J.Snapshot([], [], [], unrecognized=issues))
+    assert ctx.db.fetch_all("SELECT 1 FROM notifications WHERE dedupe_key=?",
+                            ("download-path-timeout",)) == []
+
+
+def test_l7_mislukte_thread_start_geeft_slot_vrij(monkeypatch):
+    P.reset_cooldown()
+    slots = threading.BoundedSemaphore(1)
+    monkeypatch.setattr(P, "_slots", slots)
+
+    def boom(self):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(P.threading.Thread, "start", boom)
+    with pytest.raises(RuntimeError):
+        P.run(lambda: True, timeout=0.2)
+    assert slots.acquire(blocking=False)
+
+
+def test_l2_healthz_zonder_io_en_readyz_een_budget(app, monkeypatch):
+    from mediaguard import connector
+
+    db = app.state.ctx.db
+    release = threading.Event()
+    monkeypatch.setattr(connector, "READYZ_TIMEOUT_S", 0.3)
+    try:
+        with TestClient(app) as client:
+            monkeypatch.setattr(db, "check_schema", lambda: release.wait(60) and False)
+            for _ in range(3):
+                assert _timed(client, "/healthz") < 0.2  # leest alleen read_only
+            start = time.monotonic()
+            r = client.get("/readyz")
+            assert time.monotonic() - start < 1.0  # schemacontrole binnen het ene budget
+            assert r.status_code == 503 and r.json() == {"status": "unavailable"}
+    finally:
+        release.set()

@@ -166,7 +166,10 @@ def _shipped(folder: Path) -> frozenset[str]:
     return frozenset(f.stem for f in folder.glob("*.sql"))
 
 
-def _ready(ctx: AppContext) -> bool:
+def _ready(ctx: AppContext) -> bool | None:
+    """None = schema te nieuw of omgezet (herstelweergave); anders klaar ja/nee."""
+    if ctx.db.check_schema():
+        return None
     applied = {r["version"] for r in ctx.db.fetch_all("SELECT version FROM schema_migrations")}
     # De motor bepaalt de migratiemap: PostgreSQL houdt zijn eigen reeks bij (MG-140).
     folder = MIGRATIONS_DIR if ctx.db.DIALECT == "sqlite" else PG_MIGRATIONS_DIR
@@ -175,15 +178,21 @@ def _ready(ctx: AppContext) -> bool:
 
 @router.get("/readyz", openapi_extra={"security": []})
 async def readyz(request: Request) -> JSONResponse:
-    """Alleen lezen: database bereikbaar en alle meegeleverde migraties toegepast. Geen
-    (synchrone) dependency: die zou weer een draad uit anyio's threadpool vragen."""
+    """Alleen lezen: database bereikbaar en alle meegeleverde migraties toegepast."""
+    # Geen (synchrone) dependency: die zou weer een draad uit anyio's threadpool vragen.
+    # Schemacontrole en migratiestand samen onder één budget van READYZ_TIMEOUT_S.
     ctx: AppContext = request.app.state.ctx
+    ready: bool | None
     try:
         ready = await asyncio.wait_for(
             asyncio.get_running_loop().run_in_executor(READYZ_POOL, _ready, ctx),
             READYZ_TIMEOUT_S)
     except (*db_errors, OSError):  # TimeoutError is een OSError
         ready = False
+    if ready is None:
+        from mediaguard.app import SchemaRecovery
+
+        return SchemaRecovery.response(request.scope, ctx.db.read_only_message)
     headers = {"Cache-Control": "no-store"}
     if not ready:
         headers["Retry-After"] = "5"  # Zelfde wachttijd als de webproxy bij uitval van core.

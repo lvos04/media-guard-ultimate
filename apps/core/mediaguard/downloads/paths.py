@@ -23,8 +23,10 @@ tellen) draait in een eigen daemon-werkdraad met een harde wachttijd per pad
 (:data:`DEFAULT_PATH_TIMEOUT_S`). Een NFS/SMB-share die in de kernel blijft hangen houdt
 zo hooguit die ene draad vast; de aanroeper gaat na de wachttijd door. Hooguit
 :data:`MAX_WORKERS` draden tegelijk, zodat hangende shares nooit onbeperkt draden lekken.
-Een pad dat net een time-out gaf, wordt :data:`COOLDOWN_S` lang direct overgeslagen. Elk
-overgeslagen of onbereikbaar pad komt in ``issues`` (pad + reden) voor de melding.
+Gaf een pad een time-out, dan wordt zijn mount (:func:`mount_key`) :data:`COOLDOWN_S` lang
+direct overgeslagen, en zolang de hangende draad niet terug is ook: per hangende share hooguit
+één vastzittende draad. Elk overgeslagen of onbereikbaar pad komt in ``issues`` (pad + reden,
+soort ``timeout``/``unreachable``/``limit``/``round_limit``) voor de melding.
 """
 
 from __future__ import annotations
@@ -32,6 +34,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import stat
 import threading
 import time
@@ -49,45 +52,95 @@ MAX_WALK_DIRS = 5000             # extra rem op gigantische mappenbomen onder /d
 MAX_WORKERS = 8                  # hooguit zoveel (mogelijk hangende) werkdraden tegelijk
 COOLDOWN_S = 300.0               # pad met time-out zo lang direct overslaan
 
+MOUNTS_TTL_S = 10.0              # mountlijst zo lang onthouden
+
 _slots = threading.BoundedSemaphore(MAX_WORKERS)
 _cooldown: dict[str, tuple[float, str]] = {}
+_hung: dict[str, int] = {}       # sleutel -> aantal werkdraden dat na een time-out nog loopt
 _cooldown_lock = threading.Lock()
+_mounts: tuple[float, list[str]] = (-MOUNTS_TTL_S, [])
 
 
 class PathTimeout(TimeoutError):
     """Pad reageerde niet op tijd (of het rondemaximum is op). Is een ``OSError``."""
 
 
+class RoundLimit(PathTimeout):
+    """Rondemaximum op: pad niet meer aan de beurt geweest (geen oordeel over het pad)."""
+
+
 def reset_cooldown() -> None:
+    global _mounts
     with _cooldown_lock:
         _cooldown.clear()
+        _hung.clear()
+    _mounts = (-MOUNTS_TTL_S, [])
+
+
+def _mountpoints() -> list[str]:
+    """Mountpoints uit ``/proc/self/mountinfo`` (procfs: raakt NFS/SMB nooit), kort onthouden."""
+    global _mounts
+    now = time.monotonic()
+    if now - _mounts[0] < MOUNTS_TTL_S:
+        return _mounts[1]
+    try:
+        with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as f:
+            points = [re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)),
+                             line.split()[4]) for line in f if len(line.split()) > 4]
+    except OSError:
+        points = []
+    _mounts = (now, points)
+    return points
+
+
+def mount_key(path: str) -> str:
+    """Cooldownsleutel: de echte submount waar het pad onder valt (zodat één hangende share
+    hooguit één werkdraad vasthoudt), anders het pad zelf. ``/`` en ``/tmp`` tellen niet als
+    groep: lokale mappen daaronder blijven per pad los van elkaar."""
+    p = _norm(path)
+    best = ""
+    for m in _mountpoints():
+        m = _norm(m)
+        if m not in ("/", "/tmp") and len(m) > len(best) and under(p, m):
+            best = m
+    return best or p
 
 
 def cooling(path: str) -> str | None:
-    """Reden als dit pad nog in de cooldown zit, anders None."""
+    """Reden als de mount van dit pad nog in de cooldown zit of er nog een hangende
+    werkdraad op loopt, anders None."""
+    key = mount_key(path)
     with _cooldown_lock:
-        hit = _cooldown.get(path)
+        hit = _cooldown.get(key)
         if hit and hit[0] > time.monotonic():
             return hit[1]
-        _cooldown.pop(path, None)
+        _cooldown.pop(key, None)
+        if _hung.get(key):
+            return "pad reageert nog steeds niet (vorige controle hangt nog)"
         return None
 
 
 def run(fn: Callable[..., Any], *args: Any, timeout: float | None = None,
         deadline: float | None = None, key: str | None = None) -> Any:
     """``fn(*args)`` in een eigen daemon-werkdraad; hooguit ``timeout`` s (en nooit voorbij
-    ``deadline``, ``time.monotonic()``) wachten, anders :class:`PathTimeout`. Een fout van
-    ``fn`` komt hier terug. ``key``: pad voor de negatieve cooldown."""
+    ``deadline``, ``time.monotonic()``) wachten, anders :class:`PathTimeout` (bij het
+    rondemaximum :class:`RoundLimit`). Een fout van ``fn`` komt hier terug. ``key``: pad voor
+    de negatieve cooldown (gegroepeerd per mount, zie :func:`mount_key`)."""
     per = DEFAULT_PATH_TIMEOUT_S if timeout is None else float(timeout)
+    mkey = None if key is None else mount_key(key)
     if key is not None and (why := cooling(key)):
         raise PathTimeout(f"{why}; tijdelijk overgeslagen")
-    wait = per if deadline is None else min(per, deadline - time.monotonic())
-    if wait <= 0:
-        raise PathTimeout("rondemaximum bereikt; pad overgeslagen")
-    started = time.monotonic()
+
+    def left() -> float:
+        return per if deadline is None else min(per, deadline - time.monotonic())
+
+    if left() <= 0:
+        raise RoundLimit("rondemaximum bereikt; pad overgeslagen")
     slots = _slots
-    if not slots.acquire(timeout=wait):
-        raise PathTimeout(f"pad reageert niet binnen {per:g} s (alle werkdraden bezet)")
+    if not slots.acquire(timeout=left()):
+        # geen oordeel over dit pad (geen cooldown): andere paden houden de draden vast
+        raise PathTimeout(f"pad niet gecontroleerd binnen {per:g} s (alle werkdraden bezet)")
+    wait = left()  # padtimer start pas nu het slot er is
     done = threading.Event()
     out: dict[str, Any] = {}
 
@@ -98,16 +151,32 @@ def run(fn: Callable[..., Any], *args: Any, timeout: float | None = None,
             out["error"] = exc
         finally:
             slots.release()
+            with _cooldown_lock:
+                out["returned"] = True
+                if out.get("hung") and mkey is not None:
+                    if (n := _hung.get(mkey, 0) - 1) > 0:
+                        _hung[mkey] = n
+                    else:
+                        _hung.pop(mkey, None)  # ook na reset_cooldown
             done.set()
 
-    threading.Thread(target=work, name="mg-padcontrole", daemon=True).start()
-    if not done.wait(max(0.0, wait - (time.monotonic() - started))):
+    try:
+        if wait <= 0:
+            raise RoundLimit("rondemaximum bereikt; pad overgeslagen")
+        threading.Thread(target=work, name="mg-padcontrole", daemon=True).start()
+    except BaseException:
+        slots.release()
+        raise
+    if not done.wait(wait):
         if wait < per:  # afgekapt door het rondemaximum: geen oordeel over het pad zelf
-            raise PathTimeout("rondemaximum bereikt; pad overgeslagen")
+            raise RoundLimit("rondemaximum bereikt; pad overgeslagen")
         reason = f"pad reageert niet binnen {per:g} s (time-out)"
-        if key is not None:
+        if mkey is not None:
             with _cooldown_lock:
-                _cooldown[key] = (time.monotonic() + COOLDOWN_S, reason)
+                _cooldown[mkey] = (time.monotonic() + COOLDOWN_S, reason)
+                if not out.get("returned"):
+                    out["hung"] = True
+                    _hung[mkey] = _hung.get(mkey, 0) + 1
         raise PathTimeout(reason)
     if "error" in out:
         raise out["error"]
@@ -132,10 +201,18 @@ def is_dir(path: str | Path, *, timeout: float | None = None,
     return bool(run(_isdir, str(path), timeout=timeout, deadline=deadline, key=str(path)))
 
 
+def _exists(path: str) -> bool:
+    try:
+        os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False  # bestaat echt niet
+    return True  # EACCES/ESTALE/EIO e.d. gaan door als OSError: nooit 'bestaat niet'
+
+
 def exists(path: str | Path, *, timeout: float | None = None,
            deadline: float | None = None) -> bool:
-    return bool(run(os.path.exists, str(path), timeout=timeout, deadline=deadline,
-                    key=str(path)))
+    """Bestaat? ``PathTimeout``/``OSError`` als het pad hangt of onbereikbaar is."""
+    return bool(run(_exists, str(path), timeout=timeout, deadline=deadline, key=str(path)))
 
 
 class SearchLimit(OSError):
@@ -146,6 +223,8 @@ def note(issues: list[dict[str, str]] | None, path: str | Path, exc: OSError) ->
     """Overgeslagen pad loggen en (eenmalig per pad) in ``issues`` zetten."""
     if isinstance(exc, SearchLimit):
         kind, reason = "limit", str(exc)
+    elif isinstance(exc, RoundLimit):
+        kind, reason = "round_limit", str(exc) or "rondemaximum bereikt"
     elif isinstance(exc, TimeoutError):
         kind, reason = "timeout", str(exc) or "time-out"
     else:
@@ -212,43 +291,63 @@ def _candidates(name: str, bases: Iterable[Path], *, timeout_s: float | None = N
                 max_dirs: int = MAX_WALK_DIRS, skip: Iterable[str] = ()) -> list[Path]:
     """Mappen met deze naam onder de basismappen (diepte ≤ MAX_DEPTH, geen verborgen mappen,
     symlinks niet volgen). Elke maplijst met eigen time-out; een hangende of onbereikbare
-    submap wordt overgeslagen, de rest gaat door. Stopt bij het rondemaximum of max_dirs.
+    submap wordt overgeslagen en gemeld (een losse submap zonder leesrecht stil), de rest gaat
+    door. Stopt bij het rondemaximum of max_dirs. Vindt een zoektocht met ``skip`` niets terwijl
+    hij volledig was, dan volgt één poging zonder ``skip``.
     ``skip``: mappen die nooit het doel zijn (bibliotheekmappen; een downloadmap die een
     bibliotheek raakt wordt toch geweigerd) en dus niet doorzocht worden."""
-    found: list[Path] = []
-    seen: set[str] = set()
-    skipped = {_norm(p) for p in skip if p}
+    bases = list(bases)
+    # een basismap zelf nooit wegsnoeien (een bibliotheek op /data mag het zoeken niet stoppen)
+    skipped = {_norm(p) for p in skip if p} - {_norm(str(b)) for b in bases}
     budget = max_dirs
-    for base in bases:
-        try:
-            if not is_dir(base, timeout=timeout_s, deadline=deadline):
-                continue
-        except OSError as exc:
-            note(issues, base, exc)
-            continue
-        stack = [(str(base), 0)]
-        while stack:
-            if budget <= 0:
-                note(issues, base, SearchLimit(f"zoeken gestopt na {max_dirs} mappen"))
-                return found
-            if deadline is not None and time.monotonic() >= deadline:
-                note(issues, base, PathTimeout("rondemaximum bereikt; zoeken gestopt"))
-                return found
-            root, depth = stack.pop()
-            if _norm(root) in skipped:
-                continue
-            budget -= 1
-            if Path(root).name == name and root not in seen:
-                seen.add(root)
-                found.append(Path(root))
-            if depth >= MAX_DEPTH:
-                continue
+
+    def scan(skipped: set[str]) -> tuple[list[Path], bool]:
+        """(gevonden, volledig): volledig = geen time-out, onbereikbare basis of limiet."""
+        nonlocal budget
+        found: list[Path] = []
+        seen: set[str] = set()
+        full = True
+        for base in bases:
             try:
-                subs = run(_subdirs, root, timeout=timeout_s, deadline=deadline, key=root)
+                if not is_dir(base, timeout=timeout_s, deadline=deadline):
+                    continue
             except OSError as exc:
-                note(issues, root, exc)
+                note(issues, base, exc)
+                full = False
                 continue
-            stack.extend((os.path.join(root, d), depth + 1) for d in reversed(subs))
+            stack = [(str(base), 0)]
+            while stack:
+                if budget <= 0:
+                    note(issues, base, SearchLimit(f"zoeken gestopt na {max_dirs} mappen"))
+                    return found, False
+                if deadline is not None and time.monotonic() >= deadline:
+                    note(issues, base, RoundLimit("rondemaximum bereikt; zoeken gestopt"))
+                    return found, False
+                root, depth = stack.pop()
+                if _norm(root) in skipped:
+                    continue
+                budget -= 1
+                if Path(root).name == name and root not in seen:
+                    seen.add(root)
+                    found.append(Path(root))
+                if depth >= MAX_DEPTH:
+                    continue
+                try:
+                    subs = run(_subdirs, root, timeout=timeout_s, deadline=deadline, key=root)
+                except OSError as exc:
+                    if depth and isinstance(exc, PermissionError):
+                        # losse onleesbare submap: stil overslaan zoals os.walk deed
+                        LOGGER.debug("downloadpad %s niet leesbaar; overgeslagen", root)
+                        continue
+                    note(issues, root, exc)  # basismap, time-out, ESTALE, EIO: melden
+                    full = False
+                    continue
+                stack.extend((os.path.join(root, d), depth + 1) for d in reversed(subs))
+        return found, full
+
+    found, full = scan(skipped)
+    if not found and full and skipped:
+        found, _ = scan(set())  # één schone poging zonder overslaan, zelfde deadline/budget
     return found
 
 
