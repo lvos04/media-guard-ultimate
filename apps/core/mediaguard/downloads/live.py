@@ -13,6 +13,7 @@ import asyncio
 import logging
 import sqlite3
 from collections import defaultdict
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -33,6 +34,8 @@ QBIT_DOWNLOADING = {"downloading", "forcedDL", "metaDL", "forcedMetaDL"}
 SAB_DOWNLOADING = {"Downloading", "Fetching", "Grabbing"}
 STATUS_NL = {"downloading": "Downloaden", "queued": "In wachtrij", "paused": "Gepauzeerd",
              "stalled": "Geen bronnen", "processing": "Uitpakken/controleren"}
+# qBittorrent-toestanden van een torrent die geen bron vindt (MG-148 B)
+QBIT_DEAD = {"stalledDL", "metaDL", "forcedMetaDL"}
 
 
 def _base(dc: Any) -> str:
@@ -128,6 +131,7 @@ async def _qbit(ctx: AppContext, dc: Any) -> list[dict[str, Any]]:
             "paused" if state in ("pausedDL", "stoppedDL") else "queued"
         size, left = int(_float(t.get("size"))), int(_float(t.get("amount_left")))
         eta = int(_float(t.get("eta")))
+        added = int(_float(t.get("added_on")))
         out.append({
             "download_id": identity, "client": dc.name,
             "protocol": "torrent", "release": str(t.get("name") or ""),
@@ -136,8 +140,63 @@ async def _qbit(ctx: AppContext, dc: Any) -> list[dict[str, Any]]:
             "progress": round(_float(t.get("progress")) * 100, 1),
             "size": size, "size_left": left,
             "time_left": (f"{eta // 3600}:{eta % 3600 // 60:02d}:{eta % 60:02d}"
-                          if 0 < eta < 8640000 else None)})
+                          if 0 < eta < 8640000 else None),
+            "state": state, "num_seeds": _int(t.get("num_seeds")),
+            "num_complete": _int(t.get("num_complete")), "dlspeed": int(_float(t.get("dlspeed"))),
+            "added_on": added if added > 0 else None})
     return out
+
+
+def _int(v: Any) -> int | None:
+    return None if v is None else int(_float(v))
+
+
+def dead_torrent(item: dict[str, Any]) -> bool:
+    """0%-torrent zonder bronnen: geen voortgang, geen snelheid, vastgelopen en geen seeders
+    (en geen complete kopieën in de zwerm). Zonder ``num_complete`` alleen bij een
+    vastgelopen qBittorrent-toestand. Onbekend aantal seeders: nooit dood."""
+    if item.get("protocol") != "torrent" or item.get("num_seeds") is None:
+        return False
+    size, left = int(item.get("size") or 0), int(item.get("size_left") or 0)
+    if not (_float(item.get("progress")) <= 0.0 or (size > 0 and left >= size)) or \
+            _float(item.get("dlspeed")) > 0 or int(item["num_seeds"]) != 0:
+        return False
+    if item.get("num_complete") is None:
+        return item.get("state") in QBIT_DEAD
+    return int(item["num_complete"]) == 0 and (item.get("state") in QBIT_DEAD
+                                               or item.get("status") == "stalled")
+
+
+def dead_since(item: dict[str, Any], first_seen: datetime | None = None,
+               now: datetime | None = None) -> datetime | None:
+    """Vanaf wanneer de torrent er staat: ``added_on`` van qBittorrent (als die geldig is,
+    dus niet in de toekomst), anders het eerste moment dat MediaGuard hem dood zag
+    (``stuck_import_actions.first_seen_at``)."""
+    added = item.get("added_on")
+    if isinstance(added, int | float) and added > 0:
+        at = datetime.fromtimestamp(added, UTC)
+        if at <= (now or datetime.now(UTC)):
+            return at
+    return first_seen
+
+
+def expired_dead(item: dict[str, Any], hours: float, first_seen: datetime | None,
+                 now: datetime | None = None) -> bool:
+    """Bevestigd dode 0%-torrent (H1). Alle drie nodig:
+
+    1. nu dood (``dead_torrent``);
+    2. MediaGuard zag hem zelf over minstens twee controles dood: ``first_seen`` komt uit de
+       eigen trackingrij, die gewist wordt zodra de torrent niet meer dood is, en ligt minstens
+       ``min(hours, 1)`` uur terug. Een herstart, wachtrij of tracker-hik leidt zo nooit bij de
+       eerste waarneming tot verwijderen;
+    3. in totaal minstens ``hours`` (``imports.stuck_after_hours``) oud (``dead_since``)."""
+    if first_seen is None or not dead_torrent(item):
+        return False
+    now = now or datetime.now(UTC)
+    if now - first_seen < timedelta(hours=min(float(hours), 1.0)):
+        return False
+    since = dead_since(item, first_seen, now)
+    return since is not None and now - since >= timedelta(hours=hours)
 
 
 async def client_downloads(ctx: AppContext) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:

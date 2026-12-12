@@ -225,8 +225,13 @@ def clear_decision_cache() -> None:
     _decision_cache.clear()
 
 
-def _refs(episodes: list[dict[str, Any]]) -> list[EpisodeRef]:
-    return [EpisodeRef.from_dict(e) for e in episodes or []]
+def _refs(episodes: list[dict[str, Any]], ctx: AppContext | None = None,
+          instance_id: str | None = None) -> list[EpisodeRef]:
+    """Verwachte afleveringen; met ``ctx`` aangevuld met titel en absolute/scene-nummering
+    uit de bibliotheek-cache (afleveringstitel + nummer als identiteitsbewijs)."""
+    if ctx is None or instance_id is None:
+        return [EpisodeRef.from_dict(e) for e in episodes or []]
+    return identity.episode_refs(ctx, instance_id, episodes)
 
 
 RECENT_GRAB_HOURS = 2
@@ -378,6 +383,23 @@ def pre_grab(ctx: AppContext, instance_id: str, body: dict[str, Any]) -> dict[st
                     "Instantie is geschorst of gearchiveerd in MediaGuard")
     if flags["shadow_mode"]:
         return done("reject", "SHADOW", "Instantie draait in shadow-modus: alleen observeren")
+    from mediaguard.downloads.failures import refused_titles
+
+    # MediaGuard-blocklist ook als het releaseprofiel in Sonarr/Radarr (nog) niet bijgewerkt is
+    if title.strip() and title.strip().lower() in {
+            t.lower() for t in refused_titles(ctx, instance_id)}:
+        return done("reject", "RELEASE_REFUSED",
+                    "Deze release staat op de MediaGuard-blocklist (eerder geweigerd of "
+                    "vastgelopen); MediaGuard pakt hem niet opnieuw")
+    from mediaguard.downloads.failures import prefers_usenet
+
+    # MG-148 B: na een dode torrent zonder seeders 48 uur Usenet eerst voor dit item
+    usenet_first = prefers_usenet(ctx, instance_id, body)
+    protocol = str(release.get("protocol") or "").lower()
+    if usenet_first and protocol == "torrent" and release.get("seeders") == 0:
+        return done("reject", "NO_SEEDERS",
+                    "Torrent zonder seeders; de vorige download van dit item vond geen bronnen. "
+                    "MediaGuard geeft nu voorrang aan Usenet")
     group = str(release.get("release_group") or "").strip()
     if group:
         from mediaguard.downloads.failures import unreliable_groups
@@ -403,7 +425,7 @@ def pre_grab(ctx: AppContext, instance_id: str, body: dict[str, Any]) -> dict[st
 
     eff = profiles.effective_policy(ctx, chain)
     cfg = eff["config"]
-    expected = _refs(body.get("episodes") or []) \
+    expected = _refs(body.get("episodes") or [], ctx, instance_id) \
         if ctx.config.value("hooks.pregrab_identity_check", chain) else []
     published = published_at(release)
     too_old = released_before_airing(
@@ -424,9 +446,13 @@ def pre_grab(ctx: AppContext, instance_id: str, body: dict[str, Any]) -> dict[st
                      custom_formats=list(release.get("custom_formats") or []),
                      release_group=release.get("release_group"),
                      indexer=release.get("indexer"), guid=release.get("guid"))
+    series = body.get("series") or {}
+    known = identity.episode_titles(ctx, instance_id, series.get("id"),
+                                    identity.name_refs(title)) if expected else None
     ranked = evaluate_candidate(cand, cfg, expected=expected or None,
                                 false_claim_titles=false_claims,
-                                is_anime=chain.get("media_type") in ("anime", "anime_movie"))
+                                is_anime=chain.get("media_type") in ("anime", "anime_movie"),
+                                series_title=series.get("title"), known_titles=known)
     details = {"profile_id": eff["profile_id"], "labels": ranked.labels,
                "audio": ranked.audio["tier"]}
     if published is not None:  # voor de datumcontrole bij de import (pre_import)
@@ -443,10 +469,16 @@ def pre_grab(ctx: AppContext, instance_id: str, body: dict[str, Any]) -> dict[st
     adj = max(0, int(tier_rank) - 1) * step
     if cfg["audio"]["nl_audio"] == "preferred" and "nl" in ranked.audio["languages"]:
         adj += step
+    code = "AUDIO_PREFERENCE" if adj else None
+    if usenet_first and protocol in ("usenet", "torrent"):
+        adj += (2 if protocol == "usenet" else -2) * (step or 10)
+        code = "USENET_PREFERENCE"
     msg = f"Toegestaan door profiel '{eff['profile_name_nl']}' ({ranked.labels['audio']})"
     if ranked.audio.get("keep_searching"):
         msg += "; fallback, MediaGuard blijft zoeken naar een betere audioversie"
-    return done("accept", "AUDIO_PREFERENCE" if adj else None, msg, adj, details)
+    if code == "USENET_PREFERENCE":
+        msg += "; Usenet heeft voorrang na een torrent zonder seeders"
+    return done("accept", code, msg, adj, details)
 
 
 def pre_import(ctx: AppContext, instance_id: str, body: dict[str, Any]) -> dict[str, Any]:
@@ -459,7 +491,12 @@ def pre_import(ctx: AppContext, instance_id: str, body: dict[str, Any]) -> dict[
     return result
 
 
-def _pre_import(ctx: AppContext, instance_id: str, body: dict[str, Any]) -> dict[str, Any]:
+def _pre_import(ctx: AppContext, instance_id: str, body: dict[str, Any], *,
+                retarget: bool = False) -> dict[str, Any]:
+    """``retarget`` (alleen intern, ``wanted.stuck``): de download wordt op een andere
+    aflevering geïmporteerd dan waarvoor hij gegrabd is. De oude grab telt dan niet als
+    identiteitsbewijs, en zonder ``media_info`` geldt verplichte Nederlandse audio als niet
+    aangetoond (weigeren)."""
     started = time.perf_counter()
     title = body.get("release_title")
     download_id = body.get("download_id")
@@ -504,8 +541,9 @@ def _pre_import(ctx: AppContext, instance_id: str, body: dict[str, Any]) -> dict
         result = identity.evaluate(
             ctx, instance_id=instance_id, kind="episode_file",
             provider_id=",".join(str(e.get("id")) for e in episodes) or body.get("path", "?"),
-            expected=_refs(episodes), path=body.get("path"), release_title=title,
-            download_id=download_id, series=series, source="pre_import", actor="hook")
+            expected=_refs(episodes, ctx, instance_id), path=body.get("path"),
+            release_title=title, download_id=None if retarget else download_id,
+            series=series, source="pre_import", actor="hook")
         details["identity"] = result.status
         if result.status == "mismatch":
             if result.actionable:
@@ -516,9 +554,13 @@ def _pre_import(ctx: AppContext, instance_id: str, body: dict[str, Any]) -> dict
             return done("defer", "IDENTITY_UNCERTAIN", result.reason_nl, details)
 
     media_info = body.get("media_info") or {}
+    if not media_info and retarget and ctx.config.value("hooks.preimport_enforce_audio", chain) \
+            and profiles.effective_policy(ctx, chain)["config"]["audio"]["nl_audio"] == "required":
+        return done("reject", "AUDIO_REQUIREMENT", "Nederlandse audio verplicht; de audiosporen "
+                    "van het bestand zijn niet te bepalen", details)
     if media_info:
         eff = profiles.effective_policy(ctx, chain)
-        inv = inventory.from_arr_media_info(media_info)
+        inv = inventory.build(media_info)  # Sonarr/Radarr-mediaInfo of ffprobe-uitvoer
         verdict = evaluate_inventory(inv, AudioPolicy.from_dict(eff["config"]["audio"]))
         details["audio"] = verdict.tier
         if title:

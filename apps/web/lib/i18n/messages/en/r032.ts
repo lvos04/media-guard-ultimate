@@ -57,4 +57,13 @@ export const en: Record<keyof typeof nl, string> = {
   "plan.downloadsConfirmed": "Downloads confirmed",
   "wanted.kpi.blockedMeta4": "{imports} import failed · {client} download error · {unavailable} unavailable · {ignored} excluded",
   "library.whyChanged": "Why did the counts change?",
+  "plan.lanes.downloads": "Downloads: {active} / {max} active",
+  "plan.lanes.downloadsNoMax": "Downloads: {active} active",
+  "plan.lanes.stuck": "{count} stuck on import — not counted",
+  "plan.lanes.av1": "AV1 lanes: {lanes}",
+  "plan.lanes.av1Separate": "separate from downloads",
+  "plan.lanes.waitDownloads": "Downloads waiting:",
+  "plan.lanes.waitAv1": "AV1 waiting:",
+  "plan.lanes.av1Continues": "AV1 keeps running and does not wait for downloads.",
+  "plan.lanes.waiting": "Waiting:",
 };

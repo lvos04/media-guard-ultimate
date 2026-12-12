@@ -56,4 +56,13 @@ export const nl = {
   "plan.downloadsConfirmed": "Downloaden bevestigd",
   "wanted.kpi.blockedMeta4": "{imports} import mislukt · {client} downloadfout · {unavailable} niet beschikbaar · {ignored} uitgesloten",
   "library.whyChanged": "Waarom veranderden de aantallen?",
+  "plan.lanes.downloads": "Downloads: {active} / {max} actief",
+  "plan.lanes.downloadsNoMax": "Downloads: {active} actief",
+  "plan.lanes.stuck": "{count} vast op import — tellen niet mee",
+  "plan.lanes.av1": "AV1-banen: {lanes}",
+  "plan.lanes.av1Separate": "los van downloads",
+  "plan.lanes.waitDownloads": "Downloads wachten:",
+  "plan.lanes.waitAv1": "AV1 wacht:",
+  "plan.lanes.av1Continues": "AV1 loopt door en wacht niet op downloads.",
+  "plan.lanes.waiting": "Wacht:",
 } as const;

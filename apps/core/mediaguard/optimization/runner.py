@@ -2,13 +2,20 @@
 
 Respecteert: noodstop, tijdvenster, max actieve downloads, max GB/dag, zoekquota per
 uur, max gelijktijdige encodes (CPU/GPU) en stagingreserve. Voor plannen van de continue
-lus (``optimization.continuous``) vervallen de quota (tijdvenster, actieve downloads, GB/dag,
-zoekopdrachten/uur, akkoord voor downloaden); daar gelden vaste grenzen: hooguit
-``CONTINUOUS_SEARCHES_PER_MIN`` zoekopdrachten per minuut, hooguit ``CONTINUOUS_MAX_PENDING``
-lopende downloads, en de schijfreserve op staging én de bibliotheekschijf (waar de downloads
-landen) met de lopende downloads meegeteld. Noodstop, ``library.write_enabled``,
-encoderbanen en de poorten van de encode blijven. Bestaande goede media blijft
-bruikbaar: zoeken vervangt pas na import, AV1 pas na verificatie + recovery-commit.
+lus (``optimization.continuous``) vervallen de quota (tijdvenster, GB/dag, zoekopdrachten/uur,
+akkoord voor downloaden); daar gelden: hooguit ``CONTINUOUS_SEARCHES_PER_MIN`` zoekopdrachten
+per minuut, hooguit ``optimization.max_active_downloads`` lopende downloads (minstens 1), en
+de schijfreserve op staging én de bibliotheekschijf (waar de downloads landen) met de lopende
+downloads meegeteld. Noodstop, ``library.write_enabled``, encoderbanen en de poorten van de
+encode blijven. Bestaande goede media blijft bruikbaar: zoeken vervangt pas na import, AV1
+pas na verificatie + recovery-commit.
+
+MG-148: twee onafhankelijke banen per plan. ``track="av1"`` (job ``optimize.run_av1``) kijkt
+alleen naar de encodergrenzen en wacht nooit op downloads; ``track="search"`` (job
+``optimize.run``) doet zoeken/vervangen/controleren. Downloads die op een blijvende
+importblokkade staan (``wanted.stuck.blocked_download_ids``) tellen niet als lopend.
+1.4.8: het aantal lopende downloads komt uit de live wachtrijen (``running_downloads``); de
+eigen grab-administratie (``pending_downloads``) is alleen nog de terugval.
 """
 
 from __future__ import annotations
@@ -23,6 +30,7 @@ from mediaguard.db import dumps, loads, utcnow
 from mediaguard.encoding import service as enc
 from mediaguard.optimization.planner import CONTINUOUS_ACTOR, SEARCH_ACTIONS, in_window
 from mediaguard.policy.ports import arr_client
+from mediaguard.wanted.stuck import blocked_download_ids
 
 if TYPE_CHECKING:
     from mediaguard.context import AppContext
@@ -33,8 +41,7 @@ GB = 1024**3
 SEARCH_COOLDOWN_HOURS = 24
 # vaste grenzen van de continue modus (besluit regisseur 2026-12-02, bewust niet instelbaar)
 CONTINUOUS_SEARCHES_PER_MIN = 6  # indexers niet in backoff jagen; ook geen golf na 24 uur
-CONTINUOUS_MAX_PENDING = 10  # lopende downloads die nog niet geïmporteerd zijn
-GRAB_WAIT_MIN = 15  # zolang na een zoekopdracht kan er nog een grab komen
+GRAB_WAIT_MIN = 10  # zolang na een zoekopdracht kan er nog een grab komen
 
 
 def _since(hours: float) -> str:
@@ -58,37 +65,148 @@ def active_downloads(ctx: AppContext, hours: float = 48) -> int:
         "f.download_id=p.download_id AND f.event_type IN ('DownloadFailed',"
         "'DownloadIgnored'))", (_since(hours),))
     outcomes = ctx.state_get("download_outcomes", {}) or {}
+    blocked = blocked_download_ids(ctx)
     return sum(1 for r in rows
                if (outcomes.get(str(r["download_id"] or "")) or {}).get("outcome")
-               not in ("failed", "imported"))
+               not in ("failed", "imported")
+               and str(r["download_id"] or "").upper() not in blocked)
 
 
 LIVE_ACTIVE = {"downloading", "queued", "stalled"}
+LIVE_KEY = "optimization_live_downloads"
+LIVE_FRESH_MIN = 10  # zo lang geldt de laatste live meting voor meldingen en limietstand
 
 
-async def live_active_downloads(ctx: AppContext) -> int:
-    """Downloads die NU lopen, uit dezelfde bron als Activiteit (rapport 8, A7): de wachtrijen
-    van SABnzbd/qBittorrent in de MediaGuard-categorieën. Pas als een client niet antwoordt,
-    valt het terug op de grabs van de laatste 6 uur zonder import."""
+async def _arr_queues(ctx: AppContext) -> tuple[list[tuple[str, dict[str, Any]]], int]:
+    """(instantie, wachtrijrij) van alle actieve MediaGuard-instanties, en hoeveel er
+    antwoordden. Een instantie zonder API-sleutel is niet ingericht en telt niet."""
+    from mediaguard.downloads.live import TIMEOUT
+    from mediaguard.instances import registry
+
+    out: list[tuple[str, dict[str, Any]]] = []
+    answered = 0
+    for inst in registry.list_instances(ctx):
+        if inst.suspended or not ctx.secrets.get(registry.apikey_secret(inst.id)):
+            continue
+        try:
+            async with registry.arr_client(ctx, inst.id, timeout=TIMEOUT) as client:
+                queue = await client.queue(all_pages=True)
+        except Exception:  # noqa: BLE001 - onbereikbaar: telt niet als bron
+            LOGGER.info("wachtrij van %s niet bereikbaar voor de downloadteller", inst.id)
+            continue
+        answered += 1
+        records = queue.get("records") if isinstance(queue, dict) else queue
+        out += [(inst.id, r) for r in records or [] if isinstance(r, dict)]
+    return out, answered
+
+
+def _id_exprs(ctx: AppContext) -> tuple[str, str]:
+    """SQL-expressies voor movie_id/series_id uit ``optimization_items.context_json`` (i)."""
+    if ctx.db.DIALECT == "postgres":  # context_json is tekst; getypte waarde zoals json_extract
+        pg = "(CASE WHEN i.context_json IS JSON THEN (i.context_json::jsonb ->> '{}')::bigint END)"
+        return pg.format("movie_id"), pg.format("series_id")
+    return ("json_extract(i.context_json,'$.movie_id')",
+            "json_extract(i.context_json,'$.series_id')")
+
+
+def _burst(ctx: AppContext, records: list[tuple[str, dict[str, Any]]]) -> list[int]:
+    """Geschatte grootte van zoekopdrachten van de laatste ``GRAB_WAIT_MIN`` minuten waarvan
+    de grab nog niet geland is en die nog geen download in de live wachtrij hebben: alleen in
+    dat korte venster tellen ze mee (geen 50 zoekopdrachten tegelijk vóór de grabs landen)."""
+    movie, series = _id_exprs(ctx)
+    rows = ctx.db.fetch_dicts(  # noqa: S608 - vaste expressies
+        "SELECT i.instance_id, i.est_bytes, i.context_json FROM optimization_items i WHERE "
+        "i.status='search_sent' AND i.started_at>=? AND NOT EXISTS (SELECT 1 FROM "
+        "release_provenance g WHERE g.instance_id=i.instance_id AND g.event_type='Grab' AND "
+        f"g.received_at>=i.started_at AND (g.movie_id={movie} OR g.series_id={series}))",
+        (_since(GRAB_WAIT_MIN / 60),))
+    eps = {(iid, int(r["episodeId"])) for iid, r in records if r.get("episodeId")}
+    movies = {(iid, int(r["movieId"])) for iid, r in records if r.get("movieId")}
+    out = []
+    for row in rows:
+        c = loads(row.get("context_json"), {}) or {}
+        iid = row["instance_id"]
+        if (c.get("movie_id") and (iid, int(c["movie_id"])) in movies) or any(
+                (iid, int(e)) in eps for e in c.get("episode_ids") or []):
+            continue  # de download staat er al: die telt live
+        out.append(int(row["est_bytes"] or 0))
+    return out
+
+
+async def running_downloads(ctx: AppContext) -> list[int] | None:
+    """Openstaande bytes per download die NU loopt, uit de live wachtrijen van Sonarr/Radarr
+    en de downloadclients (SABnzbd, qBittorrent; MediaGuard-categorieën), plus net verstuurde
+    zoekopdrachten (``_burst``). Niet mee: geblokkeerde imports (``blocked_download_ids``) en
+    dode 0%-torrents voorbij ``imports.stuck_after_hours``. Handmatig geïmporteerde of
+    verwijderde downloads staan niet meer in de wachtrij en tellen dus ook niet (MG-148 A).
+    None als geen enkele instantie of client antwoordt: dan geldt de eigen administratie."""
     from mediaguard.downloads import live
     from mediaguard.downloads.janitor import managed_categories
     from mediaguard.provisioning.store import load
+    from mediaguard.wanted.stuck import expired_dead_ids
 
+    records, arr_ok = await _arr_queues(ctx)
     try:
         items, errors = await live.client_downloads(ctx)
     except Exception:  # noqa: BLE001
         items, errors = [], [{"error": "onbekend"}]
-    if errors:
-        return active_downloads(ctx, hours=6)
     try:
-        cats = managed_categories(ctx, load(ctx))
+        cfg = load(ctx)
+        n_clients = sum(1 for dc in cfg.download_clients if dc.enabled)
+        cats = managed_categories(ctx, cfg)
     except Exception:  # noqa: BLE001
-        cats = set()
-    return sum(1 for i in items if i.get("status") in LIVE_ACTIVE
-               and (not cats or str(i.get("category") or "") in cats))
+        n_clients, cats = 0, set()
+    if not arr_ok and not (items or n_clients > len(errors)):
+        return None
+    skip = blocked_download_ids(ctx) | expired_dead_ids(ctx, items)
+    in_client = {str(i.get("download_id") or "").upper() for i in items} - {""}
+    left: dict[str, int] = {}
+    anonymous: list[int] = []
+    for i in items:
+        did = str(i.get("download_id") or "").upper()
+        if i.get("status") not in LIVE_ACTIVE or did in skip or \
+                (cats and str(i.get("category") or "") not in cats):
+            continue
+        if did:
+            left[did] = int(i.get("size_left") or 0)
+        else:
+            anonymous.append(int(i.get("size_left") or 0))
+    for _iid, r in records:  # alleen wat de clients niet (actueler) zelf tonen
+        did = str(r.get("downloadId") or "").upper()
+        state = str(r.get("trackedDownloadState") or "").lower()
+        if not did or did in skip or did in in_client or did in left or \
+                state not in ("", "downloading") or \
+                str(r.get("status") or "").lower() in ("completed", "failed"):
+            continue
+        try:
+            left[did] = max(0, int(float(r.get("sizeleft") or 0)))
+        except (TypeError, ValueError):
+            left[did] = 0
+    return [*left.values(), *anonymous, *_burst(ctx, records)]
 
 
-def limits_state(ctx: AppContext) -> dict[str, Any]:
+def _remember_live(ctx: AppContext, count: int | None) -> None:
+    ctx.state_set(LIVE_KEY, {"at": utcnow(), "count": count})
+
+
+def live_count(ctx: AppContext) -> int | None:
+    """Aantal lopende downloads van de laatste live meting (``LIVE_FRESH_MIN``), anders None."""
+    data = ctx.state_get(LIVE_KEY, {}) or {}
+    if data.get("count") is None or str(data.get("at") or "") < _since(LIVE_FRESH_MIN / 60):
+        return None
+    return int(data["count"])
+
+
+async def live_active_downloads(ctx: AppContext) -> int:
+    """Downloads die NU lopen (``running_downloads``). Antwoordt geen enkele bron, dan de
+    grabs van de laatste 6 uur zonder import."""
+    running = await running_downloads(ctx)
+    _remember_live(ctx, None if running is None else len(running))
+    return active_downloads(ctx, hours=6) if running is None else len(running)
+
+
+def _base_limits(ctx: AppContext, *, downloads: bool = True) -> dict[str, Any]:
+    """Tellingen voor de grenzen; ``downloads=False`` (AV1-baan) telt geen downloads."""
     searches_hour = ctx.db.fetch_one(
         "SELECT COUNT(*) AS n FROM optimization_items WHERE status='search_sent' AND "
         "started_at >= ?", (_since(1),))
@@ -98,18 +216,66 @@ def limits_state(ctx: AppContext) -> dict[str, Any]:
     encodes = ctx.db.fetch_one(
         "SELECT COUNT(*) AS n FROM encoding_jobs WHERE status IN ('submitted','queued',"
         "'running','verifying','awaiting_commit')")
-    try:
-        staging_free = shutil.disk_usage(ctx.settings.staging_dir).free \
-            if ctx.settings.staging_dir.exists() else 0
-    except OSError:
-        staging_free = 0
     return {
         "searches_last_hour": int(searches_hour["n"] if searches_hour else 0),
         "bytes_today": int(bytes_today["b"] if bytes_today else 0),
         "active_encodes": int(encodes["n"] if encodes else 0),
-        "active_downloads": active_downloads(ctx),
-        "staging_free_bytes": staging_free,
+        "staging_free_bytes": _staging_free(ctx),
+    } | ({"active_downloads": _running_count(ctx)} if downloads else {})
+
+
+def _running_count(ctx: AppContext, continuous: bool = False) -> int:
+    """Lopende downloads: de laatste live meting, anders de eigen administratie."""
+    live = live_count(ctx)
+    if live is not None:
+        return live
+    return len(pending_downloads(ctx)) if continuous else active_downloads(ctx)
+
+
+def limits_state(ctx: AppContext, plan_id: int | None = None) -> dict[str, Any]:
+    """Stand van de grenzen (dashboard, ``GET /plan``), met de encoderbanen en de laatste
+    wachtreden per baan van ``plan_id`` (standaard: het lopende plan)."""
+    from mediaguard.encoding import lanes
+
+    budget = lanes.LaneBudget.load(ctx, buffer=False)
+    row = ctx.db.fetch_one(
+        "SELECT id, created_by FROM optimization_plans WHERE id=?", (plan_id,)) \
+        if plan_id is not None else ctx.db.fetch_one(
+        "SELECT id, created_by FROM optimization_plans WHERE status='running' "
+        "ORDER BY id DESC LIMIT 1")
+    waiting = (ctx.state_get(waiting_key(int(row["id"])), {}) or {}) if row else {}
+    av1 = waiting_nl(waiting["av1"], ctx) if waiting.get("av1") else None
+    downloads = waiting_nl(waiting["search"], ctx) if waiting.get("search") else None
+    configured = int(ctx.config.value("optimization.max_active_downloads"))
+    continuous = row is not None and row["created_by"] == CONTINUOUS_ACTOR
+    return {
+        **_base_limits(ctx),
+        # continu geldt minstens 1; een handmatig plan houdt de ingestelde waarde (ook 0)
+        "max_active_downloads": max(1, configured) if continuous else configured,
+        "stuck_imports": len(blocked_download_ids(ctx)),
+        "encodes_gpu_busy": int(budget.busy.get("gpu", 0)),
+        "encodes_gpu_cap": int(budget.caps.get("gpu", 0)),
+        "encodes_cpu_busy": int(budget.busy.get("cpu", 0)),
+        "encodes_cpu_cap": int(budget.caps.get("cpu", 0)),
+        "waiting_av1": av1,
+        "waiting_downloads": downloads,
+        "waiting_reason": "; ".join(f"{k}: {v}" for k, v in (("AV1", av1),
+                                                              ("downloads", downloads)) if v)
+        or None,
     }
+
+
+def max_downloads(ctx: AppContext, chain: dict[str, str] | None = None) -> int:
+    """Actieve downloadgrens (``optimization.max_active_downloads``), minstens 1."""
+    return max(1, int(ctx.config.value("optimization.max_active_downloads", chain)))
+
+
+def waiting_key(plan_id: int | None) -> str:
+    return f"optimization_waiting:{plan_id}"
+
+
+def progress_key(plan_id: int) -> str:
+    return f"optimization_progress:{plan_id}"
 
 
 def pending_downloads(ctx: AppContext) -> list[int]:
@@ -118,12 +284,12 @@ def pending_downloads(ctx: AppContext) -> list[int]:
     alle batches en plannen heen.
     shortcut: koppelt grab aan item op serie/film (Arr-webhooks), niet per aflevering;
     per aflevering pas als de grab-provenance episode-ID's betrouwbaar per item heeft."""
-    if ctx.db.DIALECT == "postgres":  # context_json is tekst; getypte waarde zoals json_extract
-        movie, series = (f"(CASE WHEN i.context_json IS JSON THEN (i.context_json::jsonb ->> "
-                         f"'{k}')::bigint END)" for k in ("movie_id", "series_id"))
-    else:
-        movie, series = (f"json_extract(i.context_json,'$.{k}')" for k in ("movie_id", "series_id"))
-    rows = ctx.db.fetch_all(
+    movie, series = _id_exprs(ctx)
+    # een grab die op een blijvende importblokkade staat (IDENTITY_MISMATCH) loopt niet meer
+    blocked = sorted(blocked_download_ids(ctx))
+    skip = (" AND upper(g.download_id) NOT IN (" + ",".join("?" for _ in blocked) + ")") \
+        if blocked else ""
+    rows = ctx.db.fetch_all(  # noqa: S608 - alleen placeholders ingevoegd
         "SELECT i.est_bytes FROM optimization_items i WHERE i.status='search_sent' AND "
         "i.started_at>=? AND (i.started_at>=? OR EXISTS (SELECT 1 FROM release_provenance g "
         "WHERE g.instance_id=i.instance_id AND g.event_type='Grab' AND "
@@ -132,8 +298,8 @@ def pending_downloads(ctx: AppContext) -> list[int]:
         "m.download_id=g.download_id AND m.event_type IN ('Download','Upgrade')) AND NOT "
         "EXISTS (SELECT 1 FROM release_provenance f WHERE f.instance_id=g.instance_id AND "
         "f.download_id=g.download_id AND f.event_type IN ('DownloadFailed',"
-        "'DownloadIgnored'))))",
-        (_since(SEARCH_COOLDOWN_HOURS), _since(GRAB_WAIT_MIN / 60)))
+        f"'DownloadIgnored')){skip}))",
+        (_since(SEARCH_COOLDOWN_HOURS), _since(GRAB_WAIT_MIN / 60), *blocked))
     return [int(r["est_bytes"] or 0) for r in rows]
 
 
@@ -168,6 +334,7 @@ async def _search(ctx: AppContext, item: dict[str, Any], context: dict[str, Any]
     return f"EpisodeSearch {episode_ids}"
 
 
+LANE_WAIT = "max gelijktijdige encodes bereikt"
 WAITING_NL = {
     "max actieve downloads bereikt": "er lopen al zoveel downloads als ingesteld; het plan "
                                      "gaat vanzelf verder zodra er een klaar is",
@@ -182,8 +349,8 @@ WAITING_NL = {
                                    "er gaat geen zoekopdracht naar Sonarr/Radarr",
     "zoektempo (continu)": f"continu zoekt MediaGuard hooguit {CONTINUOUS_SEARCHES_PER_MIN} "
                            "keer per minuut; verder zo",
-    "max lopende downloads (continu)": f"er lopen al {CONTINUOUS_MAX_PENDING} downloads; "
-                                       "verder zodra er een is geïmporteerd",
+    "max lopende downloads (continu)": "er lopen al zoveel downloads als ingesteld; verder "
+                                       "zodra er een is geïmporteerd",
     "onvoldoende schijfruimte (incl. reserve)": "te weinig vrije ruimte voor nog een download "
                                                 "(lopende downloads meegeteld); verder zodra "
                                                 "er ruimte is",
@@ -193,8 +360,18 @@ WAITING_NL = {
 }
 
 
+DOWNLOAD_LIMITS = ("max actieve downloads bereikt", "max lopende downloads (continu)")
+
+
 def waiting_nl(code: str, ctx: AppContext | None = None) -> str:
     text = WAITING_NL.get(code, code)
+    if ctx is not None and code in DOWNLOAD_LIMITS:
+        # de echte grens en tellingen, nooit een vaste waarde
+        running = _running_count(ctx, code == DOWNLOAD_LIMITS[1])
+        stuck = len(blocked_download_ids(ctx))
+        extra = f"; {stuck} vast op import (tellen niet mee)" if stuck else ""
+        return (f"er lopen al {running} downloads (grens {max_downloads(ctx)}{extra}); "
+                "verder zodra er een is geïmporteerd")
     if ctx is not None and code == "wacht op akkoord voor downloaden":
         from mediaguard.encoding.autopilot import next_round_at, stalled_since
         from mediaguard.textfmt import time_nl
@@ -262,7 +439,31 @@ def sync_items(ctx: AppContext, plan_id: int | None = None) -> int:
     return changed
 
 
-async def run_batch(ctx: AppContext, plan_id: int) -> dict[str, Any]:
+TRACKS = ("all", "av1", "search")
+# per baan: welke acties (SQL-voorwaarde op optimization_items.action)
+TRACK_WHERE = {"all": "1=1", "av1": "action='av1'", "search": "action<>'av1'"}
+
+
+def _left(ctx: AppContext, plan_id: int, track: str) -> int:
+    row = ctx.db.fetch_one(
+        f"SELECT COUNT(*) AS n FROM optimization_items WHERE plan_id=? AND "  # noqa: S608
+        f"status='planned' AND {TRACK_WHERE[track]}", (plan_id,))
+    return int(row["n"] if row else 0)
+
+
+def _remember_waiting(ctx: AppContext, plan_id: int, track: str, code: str | None) -> None:
+    data = dict(ctx.state_get(waiting_key(plan_id), {}) or {})
+    for t in (("av1", "search") if track == "all" else (track,)):
+        data[t] = code
+    ctx.state_set(waiting_key(plan_id), data)
+
+
+async def run_batch(ctx: AppContext, plan_id: int, track: str = "all") -> dict[str, Any]:
+    """Eén batch van het plan. ``track``: 'av1' (alleen AV1, alleen encodergrenzen),
+    'search' (zoeken/vervangen/controleren) of 'all' (beide, zoals vóór MG-148).
+    ``remaining`` telt de items van deze baan; ``plan_remaining`` die van het hele plan."""
+    if track not in TRACKS:
+        raise ValueError(f"onbekende baan {track!r}")
     plan = ctx.db.fetch_one("SELECT status, created_by FROM optimization_plans WHERE id=?",
                             (plan_id,))
     if plan is None or plan["status"] != "running":
@@ -270,10 +471,12 @@ async def run_batch(ctx: AppContext, plan_id: int) -> dict[str, Any]:
     # eerst de eindtoestanden binnenhalen: plekken van afgeronde jobs komen zo direct vrij
     sync_items(ctx)
     if ctx.emergency_stopped():
+        _remember_waiting(ctx, plan_id, track, "noodstop actief")
         return {"waiting": "noodstop actief", "processed": 0}
     # alleen plannen van de continue lus; uitzetten stopt een lopend continu plan niet
     continuous = plan["created_by"] == CONTINUOUS_ACTOR
     if not continuous and not in_window(ctx):
+        _remember_waiting(ctx, plan_id, track, "buiten tijdvenster")
         return {"waiting": "buiten tijdvenster", "processed": 0}
     batch = int(ctx.config.value("optimization.batch_size"))
     # Rapport 8 / A7: AV1-items en zoek/download-items apart ophalen. Voorheen kwamen de eerste
@@ -286,24 +489,30 @@ async def run_batch(ctx: AppContext, plan_id: int) -> dict[str, Any]:
     # Zit een baan vol (bv. CPU met 4K/DV), kijk dan verder dan de eerste ``batch`` items:
     # anders vullen de eerste, CPU-only items elke ronde het venster en komt het GPU-werk
     # erachter nooit aan de beurt (MG-146).
-    scan = batch * (8 if _lanes.LaneBudget.load(ctx, buffer=False).full_lanes() else 1)
-    rows = ctx.db.fetch_dicts(
-        "SELECT * FROM optimization_items WHERE plan_id=? AND status='planned' "
-        "AND action='av1' AND COALESCE(path,'') NOT IN (SELECT path FROM "
-        "encoding_autopilot_skips WHERE code='LANE_FULL' AND retry_after>?) "
-        "ORDER BY priority, id LIMIT ?", (plan_id, utcnow(), scan))
-    rows += ctx.db.fetch_dicts(
-        "SELECT * FROM optimization_items WHERE plan_id=? AND status='planned' "
-        "AND action<>'av1' ORDER BY priority, id LIMIT ?", (plan_id, batch))
-    state = limits_state(ctx)
+    rows: list[dict[str, Any]] = []
+    if track != "search":
+        scan = batch * (8 if _lanes.LaneBudget.load(ctx, buffer=False).full_lanes() else 1)
+        rows += ctx.db.fetch_dicts(
+            "SELECT * FROM optimization_items WHERE plan_id=? AND status='planned' "
+            "AND action='av1' AND COALESCE(path,'') NOT IN (SELECT path FROM "
+            "encoding_autopilot_skips WHERE code='LANE_FULL' AND retry_after>?) "
+            "ORDER BY priority, id LIMIT ?", (plan_id, utcnow(), scan))
+    if track != "av1":
+        rows += ctx.db.fetch_dicts(
+            "SELECT * FROM optimization_items WHERE plan_id=? AND status='planned' "
+            "AND action<>'av1' ORDER BY priority, id LIMIT ?", (plan_id, batch))
     searching = any(r["action"] in SEARCH_ACTIONS for r in rows)
+    # de AV1-baan kijkt nooit naar downloads: alleen stagingruimte uit de limietstand
+    state = _base_limits(ctx, downloads=searching)
     if searching and not continuous:
         state["active_downloads"] = await live_active_downloads(ctx)
     recent = _recent_searches(ctx) if searching and continuous else set()
     # continu: zelfde poort als de AV1-autopilot, voor zoeken én encoderen
     write_ok = not continuous or bool(ctx.config.value("library.write_enabled"))
     if searching and continuous:
-        pending = pending_downloads(ctx)
+        live = await running_downloads(ctx)  # live wachtrij leidend (MG-148 A)
+        _remember_live(ctx, None if live is None else len(live))
+        pending = pending_downloads(ctx) if live is None else live
         minute = ctx.db.fetch_one(
             "SELECT COUNT(*) AS n FROM optimization_items WHERE status='search_sent' AND "
             "started_at>=?", (_since(1 / 60),))
@@ -342,7 +551,7 @@ async def run_batch(ctx: AppContext, plan_id: int) -> dict[str, Any]:
             elif state["searches_last_minute"] >= CONTINUOUS_SEARCHES_PER_MIN:
                 deferred.append("zoektempo (continu)")
                 continue
-            elif len(pending) >= CONTINUOUS_MAX_PENDING:
+            elif len(pending) >= max_downloads(ctx, chain):
                 deferred.append("max lopende downloads (continu)")
                 continue
             elif min(state["staging_free_bytes"], free_bytes(item["path"])) - sum(pending) \
@@ -398,7 +607,7 @@ async def run_batch(ctx: AppContext, plan_id: int) -> dict[str, Any]:
                 deferred.append("bibliotheek nog vergrendeld")
                 continue
             if not budget.has_room() or budget.refusals() >= lanes.MAX_LANE_FULL_PER_ROUND:
-                deferred.append("max gelijktijdige encodes bereikt")
+                deferred.append(LANE_WAIT)
                 continue
             if state["staging_free_bytes"] < reserve + int(item["size"] or 0):
                 deferred.append("onvoldoende stagingruimte (incl. reserve)")
@@ -429,7 +638,7 @@ async def run_batch(ctx: AppContext, plan_id: int) -> dict[str, Any]:
 
                     _remember_skip(ctx, item["path"] or "", exc.code, exc.message)
                     budget.refused(exc.lane)
-                    deferred.append("max gelijktijdige encodes bereikt")
+                    deferred.append(LANE_WAIT)
                     continue
                 status, result["error"] = "blocked", f"{exc.code}: {exc.message}"
         elif action == "verify":
@@ -446,13 +655,94 @@ async def run_batch(ctx: AppContext, plan_id: int) -> dict[str, Any]:
             "AND status='planned'",  # een intussen afgesloten item blijft afgesloten
             (status, dumps(result), utcnow(), item["id"]))
         processed += 1
-    remaining = ctx.db.fetch_one(
-        "SELECT COUNT(*) AS n FROM optimization_items WHERE plan_id=? AND status='planned'",
-        (plan_id,))
-    left = int(remaining["n"] if remaining else 0)
-    if left == 0:
+    plan_left = _left(ctx, plan_id, "all")
+    left = plan_left if track == "all" else _left(ctx, plan_id, track)
+    if track == "av1" and left and not rows:  # alles net 'baan vol' (LANE_FULL): wachten
+        deferred.append(LANE_WAIT)
+    waiting = sorted(set(deferred))[0] if deferred and not processed else None
+    _remember_waiting(ctx, plan_id, track, waiting if left else None)
+    if processed:
+        mark_progress(ctx, plan_id)
+    if plan_left == 0:  # pas klaar als álle acties van het plan verwerkt zijn
         ctx.db.execute("UPDATE optimization_plans SET status='completed', updated_at=? "
-                       "WHERE id=?", (utcnow(), plan_id))
-    return {"processed": processed, "remaining": left,
-            "waiting": sorted(set(deferred))[0] if deferred and not processed else None,
-            "deferred": sorted(set(deferred))}
+                       "WHERE id=? AND status='running'", (utcnow(), plan_id))
+        clear_progress(ctx, plan_id)
+    else:
+        watchdog(ctx, plan_id, plan_left)
+    return {"processed": processed, "remaining": left, "plan_remaining": plan_left,
+            "track": track, "waiting": waiting, "deferred": sorted(set(deferred))}
+
+
+def _staging_free(ctx: AppContext) -> int:
+    try:
+        return shutil.disk_usage(ctx.settings.staging_dir).free \
+            if ctx.settings.staging_dir.exists() else 0
+    except OSError:
+        return 0
+
+
+# -- watchdog: stilstaand plan (MG-148) ------------------------------------------------------
+def mark_progress(ctx: AppContext, plan_id: int) -> None:
+    """Voortgang (of start/hervatten): klok opnieuw, meldingsvlag weg."""
+    ctx.state_set(progress_key(plan_id), {"at": utcnow(), "notified": False})
+
+
+def clear_progress(ctx: AppContext, plan_id: int) -> None:
+    ctx.db.execute("DELETE FROM system_state WHERE key IN (?,?)",
+                   (progress_key(plan_id), waiting_key(plan_id)))
+
+
+def stall_cause(ctx: AppContext, plan_id: int) -> str:
+    """Korte oorzaak voor de melding, uit de laatste wachtreden per baan."""
+    waiting = ctx.state_get(waiting_key(plan_id), {}) or {}
+    code = waiting.get("search")
+    if code in DOWNLOAD_LIMITS:
+        return f"wacht op downloads: {len(blocked_download_ids(ctx))} vast op import"
+    for c in (code, waiting.get("av1")):
+        if c:
+            return waiting_nl(str(c), ctx)
+    return "geen wachtreden bekend; het plan krijgt geen werk verwerkt"
+
+
+def watchdog(ctx: AppContext, plan_id: int, remaining: int,
+             now: datetime | None = None) -> bool:
+    """Eén melding als een lopend plan ``optimization.stall_watchdog_hours`` niets verwerkte
+    terwijl de AV1-wachtrij leeg is. True als er nu gemeld is."""
+    from mediaguard.encoding import lanes
+
+    now = now or datetime.now(UTC)
+    prog = dict(ctx.state_get(progress_key(plan_id), {}) or {})
+    at = None
+    if prog.get("at"):
+        at = datetime.fromisoformat(str(prog["at"]))
+        at = at if at.tzinfo else at.replace(tzinfo=UTC)
+    if at is None:  # plan van vóór de watchdog: klok start nu
+        mark_progress(ctx, plan_id)
+        return False
+    hours = int(ctx.config.value("optimization.stall_watchdog_hours"))
+    if remaining <= 0 or prog.get("notified") or now - at < timedelta(hours=hours):
+        return False
+    if lanes.LaneBudget.load(ctx, buffer=False).total_busy() > 0:
+        return False  # de encoder heeft werk: geen stilstand
+    from mediaguard.api.system import notify
+
+    stalled = int((now - at).total_seconds() // 3600)
+    notify(ctx, "warning", f"Optimalisatieplan #{plan_id} staat stil",
+           f"Optimalisatieplan #{plan_id} verwerkt al {stalled} uur niets terwijl de "
+           f"AV1-wachtrij leeg is ({stall_cause(ctx, plan_id)})", link="/kwaliteit",
+           dedupe_key=f"optimization-stall|{plan_id}")
+    ctx.state_set(progress_key(plan_id), {**prog, "notified": True})
+    return True
+
+
+def watchdog_tick(ctx: AppContext) -> int:
+    """Voor de continue lus: ook een plan waarvan de job niet meer draait, wordt bewaakt, en
+    een lopend plan met AV1-werk zonder AV1-job (gestorven, of plan van vóór de splitsing)
+    krijgt die job terug (M2)."""
+    from mediaguard.optimization.api import ensure_av1_job
+
+    sent = 0
+    for row in ctx.db.fetch_all("SELECT id FROM optimization_plans WHERE status='running'"):
+        ensure_av1_job(ctx, int(row["id"]), "svc:optimize")
+        sent += watchdog(ctx, int(row["id"]), _left(ctx, int(row["id"]), "all"))
+    return sent

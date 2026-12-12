@@ -406,7 +406,7 @@ export const en: Record<keyof typeof nl, string> = {
   "migration.body.cutover": "Freezes the sources and transfers ownership. Per instance or as a group, always with typed confirmation.",
   "migration.optimizeTitle": "Dry run: what would happen to your library?",
   "opt.continuous.toggle": "Optimize continuously",
-  "opt.continuous.help": "MediaGuard keeps making and running a new plan by itself: everything not done yet is downloaded and converted. Those plans skip the download limits but keep fixed limits (6 searches per minute, 10 running downloads), the disk reserve, the emergency stop and the library release. Turning it off does not stop a running continuous plan: pause or stop that plan for that.",
+  "opt.continuous.help": "MediaGuard keeps making and running a new plan by itself: everything not done yet is downloaded and converted. Those plans skip the time window, the daily maximum and the hourly search quota. They do keep: at most 6 searches per minute, the configurable Max active downloads limit (optimization.max_active_downloads, at least 1), the disk reserve, the emergency stop and the library release. AV1 conversion never waits for downloads. Turning it off does not stop a running continuous plan: pause or stop that plan for that.",
   "opt.continuous.next": "Continuous: next round at {when}",
   "opt.continuous.latest": "Continuous: next round once the running plan is done, at the latest {when}",
   "opt.continuous.soon": "Continuous: next round within a minute",

@@ -11,6 +11,7 @@ hash_known                    95    bestandshash hoort bij bekende aflevering
 download_history              85    download-ID: release is gegrabd vóór aflevering X
 fork_link                     50    koppeling in Sonarr/Radarr zelf (= hypothese)
 series_ids                    60    TVDb/TMDb/IMDb-ID's (serie-niveau)
+episode_title_number          85    titelsegment = afleveringstitel én passend nummer
 anime_mapping                 50    TheXEM/AniDB absolute ↔ seizoen-mapping
 filename / release_title      25    naamparse (scene-/anime-nummering)
 duration                      10    technische metadata (speelduur)
@@ -41,6 +42,7 @@ WEIGHTS: dict[str, int] = {
     "user_confirmed": 100,
     "hash_known": 95,
     "download_history": 85,
+    "episode_title_number": 85,
     "series_ids": 60,
     "fork_link": 50,
     "anime_mapping": 50,
@@ -50,13 +52,18 @@ WEIGHTS: dict[str, int] = {
     "hash_unknown": 0,
 }
 TIERS: dict[str, int] = {
-    "user_confirmed": 0, "hash_known": 1, "download_history": 1, "fork_link": 1,
+    "user_confirmed": 0, "hash_known": 1, "download_history": 1, "episode_title_number": 1,
+    "fork_link": 1,
     "series_ids": 2, "anime_mapping": 3, "filename": 4, "release_title": 4, "duration": 4,
     "hash_unknown": 4,
 }
 # bewijs dat niet van de koppeling zelf afgeleid is
-INDEPENDENT = {"user_confirmed", "hash_known", "download_history", "series_ids",
-               "anime_mapping", "filename", "release_title", "duration"}
+INDEPENDENT = {"user_confirmed", "hash_known", "download_history", "episode_title_number",
+               "series_ids", "anime_mapping", "filename", "release_title", "duration"}
+# tegenbewijs vanaf dit gewicht (user_confirmed, hash_known) geeft altijd 'mismatch'
+VETO_WEIGHT = 95
+# tegenbewijs dat alleen over de nummering gaat; een bewezen titel+nummer weegt zwaarder
+NUMBERING_SOURCES = {"download_history", "filename", "release_title", "anime_mapping"}
 STATUS_LABELS_NL = {
     "verified": "Geverifieerd", "probable": "Waarschijnlijk", "uncertain": "Onzeker",
     "mismatch": "Verkeerde aflevering", "unresolved": "Onbepaald",
@@ -68,6 +75,11 @@ class EpisodeRef:
     season: int | None = None
     episode: int | None = None
     absolute: int | None = None
+    # extra kennis over de aflevering; telt niet mee in gelijkheid (zelfde aflevering)
+    title: str | None = field(default=None, compare=False)
+    scene_season: int | None = field(default=None, compare=False)
+    scene_episode: int | None = field(default=None, compare=False)
+    scene_absolute: int | None = field(default=None, compare=False)
 
     def label(self) -> str:
         if self.season is not None and self.episode is not None:
@@ -87,14 +99,31 @@ class EpisodeRef:
                 if v is not None and v != "":
                     return int(v)
             return None
+        title = str(data.get("title") or "").strip() or None
         return cls(season=_int("season", "season_number", "seasonNumber"),
                    episode=_int("episode", "episode_number", "episodeNumber"),
                    absolute=_int("absolute", "absolute_episode_number",
-                                 "absoluteEpisodeNumber"))
+                                 "absoluteEpisodeNumber"),
+                   title=title,
+                   scene_season=_int("scene_season", "scene_season_number",
+                                     "sceneSeasonNumber"),
+                   scene_episode=_int("scene_episode", "scene_episode_number",
+                                      "sceneEpisodeNumber"),
+                   scene_absolute=_int("scene_absolute", "scene_absolute_episode_number",
+                                       "sceneAbsoluteEpisodeNumber"))
+
+
+def _scene_match(a: EpisodeRef, b: EpisodeRef) -> bool:
+    """Scene-nummering van de een valt samen met de (absolute) nummering van de ander."""
+    return (a.scene_season is not None and a.scene_episode is not None
+            and (a.scene_season, a.scene_episode) == (b.season, b.episode)) or \
+        (a.scene_absolute is not None and a.scene_absolute == b.absolute)
 
 
 def ref_match(a: EpisodeRef, b: EpisodeRef) -> bool | None:
     """True/False als vergelijkbaar, None als de refs geen gemeenschappelijke as hebben."""
+    if _scene_match(a, b) or _scene_match(b, a):
+        return True  # Sonarr's scene-nummering (anime: 'S01E37' = S17E37)
     if None not in (a.season, a.episode, b.season, b.episode):
         same = (a.season, a.episode) == (b.season, b.episode)
         if not same and a.absolute is not None and a.absolute == b.absolute:
@@ -126,8 +155,10 @@ def refs_match(expected: list[EpisodeRef], claimed: list[EpisodeRef]) -> bool | 
 
 
 # Verhogen bij elke wijziging in de beoordelingsregels; oudere twijfelresultaten worden dan
-# automatisch opnieuw beoordeeld (2 = seizoenspakketten/releasenaam 'bevat', 0.2.6).
-ENGINE_VERSION = 2
+# automatisch opnieuw beoordeeld (2 = seizoenspakketten/releasenaam 'bevat', 0.2.6;
+# 3 = afleveringstitel + nummer en scene-nummering, 1.4.8; 4 = strikt titelsegment en
+# veto van gebruiker/hash, 1.4.8).
+ENGINE_VERSION = 4
 
 
 def refs_covered(expected: list[EpisodeRef], container: list[EpisodeRef]) -> bool | None:
@@ -219,6 +250,9 @@ class Observation:
     movie_title: str | None = None
     movie_year: int | None = None
     movie_alt_titles: list[str] = field(default_factory=list)
+    series_title: str | None = None  # serietitel telt niet als onderscheidende afleveringstitel
+    # titels uit lib_episodes per (seizoen, aflevering) van wat naam/grab/hash noemen (H2)
+    episode_titles: dict[tuple[int, int], str] | None = None
 
 
 def _parsed_refs(p: ParsedRelease) -> list[EpisodeRef]:
@@ -258,6 +292,112 @@ def _find(seq: list[str], sub: list[str]) -> int:
         if seq[i:i + len(sub)] == sub:
             return i
     return -1
+
+
+# woorden die een afleveringstitel niet onderscheidend maken
+_EPISODE_NOISE = {"episode", "episodes", "part", "pilot", "special", "specials", "chapter",
+                  "the", "a", "an", "and", "of", "to", "in", "on", "is", "ep", "aflevering",
+                  "deel", "final", "finale", "ova", "oad", "recap", "tba", "tbd"}
+# techniek-, kwaliteits- en brontags: hier eindigt het titelsegment van een naam
+_TECH = {"4k", "uhd", "sd", "hd", "web", "dl", "webdl", "webrip", "bluray", "bdrip", "brrip",
+         "bdremux", "remux", "hdtv", "dvdrip", "dvd", "remastered", "proper", "repack", "rerip",
+         "internal", "dual", "multi", "hdr", "hdr10", "hdr10plus", "dv", "dovi", "sdr",
+         "x264", "x265", "h264", "h265", "hevc", "avc", "av1", "vp9", "xvid", "aac", "flac",
+         "dts", "ac3", "eac3", "ddp", "dd", "dd5", "ddp5", "truehd", "atmos", "opus", "mp3",
+         "10bit", "8bit", "amzn", "nf", "dsnp", "hmax", "atvp", "pcok", "cr", "extended",
+         "uncut", "subbed", "dubbed", "nlsub", "nlsubs", "complete"}
+_TECH_RE = re.compile(r"^(\d{3,4}[pi]|\d+bit|(dd|ddp|eac3|ac3|aac|dts|flac|opus|truehd)\d\w*|"
+                      r"hdr10\w*|[xh]26[45])$")
+_EP_MARK = re.compile(r"^(s\d{1,3}e\d{1,4}(e\d{1,4})*|\d{1,2}x\d{2,4}|e\d{1,4}|ep\d{1,4})$")
+_BRACKETS = re.compile(r"\[[^\]]*\]|\([^)]*\)|\{[^}]*\}")
+_VIDEO_EXT = re.compile(r"\.(mkv|mp4|m4v|avi|ts|wmv|mov|webm)$", re.IGNORECASE)
+
+
+def _is_tech(tok: str, nxt: str | None) -> bool:
+    return tok in _TECH or bool(_TECH_RE.match(tok)) or (tok in ("h", "x")
+                                                          and nxt in ("264", "265"))
+
+
+def title_segment(name: str | None) -> list[str]:
+    """Genormaliseerde tokens van de afleveringstitel in een bestands- of releasenaam: ná de
+    afleveringsaanduiding (SxxEyy, 1x02, E37, '- 403') en vóór de eerste techniek-, kwaliteits-
+    of brontag. Tekst tussen haken telt niet. Geen aanduiding: []."""
+    if not name:
+        return []
+    base = _BRACKETS.sub(" ", _VIDEO_EXT.sub("", name.replace("\\", "/").rsplit("/", 1)[-1]))
+    toks = _tokens(base)
+    start = next((i for i, t in enumerate(toks) if _EP_MARK.match(t)), None)
+    if start is None:
+        absolutes = set(parse_release(base).absolute_episodes or [])
+        start = next((i for i, t in enumerate(toks) if t.isdigit() and int(t) in absolutes),
+                     None)
+    if start is None:
+        return []
+    i = start + 1
+    while i < len(toks) and _EP_MARK.match(toks[i]):  # S01E01E02, S01E01-E02
+        i += 1
+    out: list[str] = []
+    for j in range(i, len(toks)):
+        if _is_tech(toks[j], toks[j + 1] if j + 1 < len(toks) else None):
+            break
+        out.append(toks[j])
+    return out
+
+
+def _distinctive(title: str | None, series_title: str | None = None) -> list[str]:
+    """Genormaliseerde tokens van een onderscheidende afleveringstitel, anders []. Telt
+    zonder ruiswoorden, techniektags, getallen en woorden uit de serietitel: minstens 2
+    tokens, of één woord van minstens 6 tekens ('Episode 5', 'Pilot', 'TBA', 'Remastered'
+    tellen nooit)."""
+    toks = _tokens(title or "")
+    skip = _EPISODE_NOISE | _TECH | set(_tokens(series_title or ""))
+    real = [t for t in toks if t not in skip and not t.isdigit() and len(t) > 1
+            and not _TECH_RE.match(t)]
+    return toks if len(real) >= 2 or any(len(t) >= 6 for t in real) else []
+
+
+def _overlaps(title: str | None, segment: list[str]) -> bool:
+    """Deelt ``title`` een betekenisvol woord met het titelsegment?"""
+    words = {t for t in _tokens(title or "") if t not in _EPISODE_NOISE and not t.isdigit()}
+    return bool(words & set(segment))
+
+
+def _number_fits(ref: EpisodeRef, parsed: ParsedRelease, want: list[str],
+                 known_titles: dict[tuple[int, int], str] | None = None) -> bool:
+    """Past het nummer in de naam strikt bij de aflevering: zelfde (seizoen, aflevering),
+    zelfde scene-nummer, zelfde absolute nummer, of (alleen bij anime-achtige nummering met
+    absolute/scene-gegevens en een titel van minstens 2 woorden) hetzelfde afleveringsnummer in
+    een andere seizoensordening (Bleach TYBW S01E37 = S17E37), mits de genoemde aflevering in
+    de bibliotheek niet zelf een andere aflevering met die titel is."""
+    numbers = set(parsed.episodes or [])
+    absolutes = set(parsed.absolute_episodes or [])
+    if absolutes & ({ref.absolute, ref.scene_absolute} - {None}):
+        return True
+    if parsed.season is not None and numbers and (
+            (parsed.season == ref.season and ref.episode in numbers)
+            or (parsed.season == ref.scene_season and ref.scene_episode in numbers)):
+        return True
+    if ref.episode is None or ref.episode not in numbers:
+        return False
+    if ref.absolute is None and ref.scene_season is None and ref.scene_absolute is None:
+        return False
+    if len([t for t in want if t not in _EPISODE_NOISE]) < 2:
+        return False
+    other = (known_titles or {}).get((parsed.season, ref.episode)) \
+        if parsed.season is not None else None
+    return not _overlaps(other, want)
+
+
+def title_number_match(ref: EpisodeRef, name: str | None, series_title: str | None = None,
+                       known_titles: dict[tuple[int, int], str] | None = None) -> bool:
+    """Is het titelsegment van de naam (bestandsnaam zonder map, of releasenaam) exact gelijk
+    aan de onderscheidende afleveringstitel van ``ref`` én past het nummer strikt?"""
+    want = _distinctive(ref.title, series_title)
+    if not want or not name:
+        return False
+    base = name.replace("\\", "/").rsplit("/", 1)[-1]
+    return title_segment(base) == want and \
+        _number_fits(ref, parse_release(base), want, known_titles)
 
 
 def movie_label(obs: Observation) -> str:
@@ -384,6 +524,7 @@ def gather_evidence(expected: list[EpisodeRef], obs: Observation,
         ev.append(Evidence(source, "supports" if rel else "contradicts",
                            f"{what} noemt {_labels(refs)}", claimed=refs,
                            data={"confidence": parsed.confidence}))
+    ev.extend(_title_number_evidence(expected, obs, ev))
     if obs.duration_seconds and obs.expected_runtime_minutes:
         expected_s = obs.expected_runtime_minutes * 60
         diff = abs(obs.duration_seconds - expected_s) / expected_s * 100
@@ -397,6 +538,44 @@ def gather_evidence(expected: list[EpisodeRef], obs: Observation,
                                f"{obs.expected_runtime_minutes:g} min",
                                data={"difference_percent": round(diff, 1)}))
     return ev
+
+
+def _title_number_evidence(expected: list[EpisodeRef], obs: Observation,
+                           ev: list[Evidence]) -> list[Evidence]:
+    """Bestands- of releasenaam bevestigt afleveringstitel én nummer van élke verwachte
+    aflevering: sterk ondersteunend bewijs (85). Tegenbewijs dat alleen uit nummering komt
+    (download-historie, naam, mapping: ander seizoen of scene-/absolute verschuiving, zoals
+    Bleach TYBW S01E37 = S17E37 = #403) wordt dan neutraal; hash- of gebruikersbewijs blijft
+    altijd gelden. Noemt de naam een andere titel, dan ontstaat dit bewijs niet."""
+    if obs.is_movie or not expected:
+        return []
+    for name in (obs.path, obs.release_title):
+        if name and all(title_number_match(e, name, obs.series_title, obs.episode_titles)
+                        for e in expected):
+            break
+    else:
+        return []
+    segment = title_segment(name)
+    known = obs.episode_titles or {}
+
+    def same_title_elsewhere(c: EpisodeRef) -> bool:
+        title = c.title or known.get((c.season, c.episode))  # type: ignore[arg-type]
+        return c not in expected and _overlaps(title, segment)
+
+    for e in ev:  # de naam zegt eenduidig welke aflevering het is: nummering verklaart de rest
+        # behalve als het tegenbewijs een andere aflevering met (deels) dezelfde titel noemt
+        if e.relation == "contradicts" and e.source in NUMBERING_SOURCES and \
+                not any(same_title_elsewhere(c) for c in e.claimed):
+            e.relation = "neutral"
+            e.detail_nl += " (verklaard door afwijkende nummering; titel en nummer kloppen)"
+    titles = " / ".join(f"'{e.title}'" for e in expected)
+    nums = ", ".join(" / ".join(x for x in (str(e.episode) if e.episode is not None else "",
+                                            f"#{e.absolute}" if e.absolute is not None else "")
+                                if x) for e in expected)
+    what = "Bestandsnaam" if name == obs.path else "Releasenaam"
+    return [Evidence("episode_title_number", "supports",
+                     f"{what} bevestigt afleveringstitel {titles} én nummer ({nums})",
+                     claimed=list(expected))]
 
 
 def resolve(expected: list[EpisodeRef], obs: Observation, *,
@@ -430,6 +609,19 @@ def decide(expected: list[EpisodeRef], evidence: list[Evidence], *,
             reason += ". Tegenbewijs wijst niet eenduidig één aflevering aan: handmatige review."
         return IdentityResult("mismatch", conf(contra_w / max(total, 1)), actionable, reason,
                               expected, actual, evidence)
+    # handmatige afwijzing (100) of bekende hash van een andere aflevering (95) wint altijd,
+    # behalve van even sterk ondersteunend bewijs: nooit 'uncertain' (dat wordt geïmporteerd).
+    # Spreekt ander sterk bewijs het tegen, dan handmatige review (niet zelf vervangen).
+    veto = [e for e in contra if e.independent and e.weight >= VETO_WEIGHT]
+    if veto and not any(e.weight >= VETO_WEIGHT for e in independent_support):
+        claims = {tuple(e.claimed) for e in veto if e.claimed}
+        actionable = not strong_support and len(claims) == 1 and all(e.claimed for e in veto)
+        return IdentityResult(
+            "mismatch", conf(contra_w / max(total, 1)), actionable,
+            "Doorslaggevend bewijs weerspreekt de koppeling: " + "; ".join(
+                e.detail_nl for e in veto) + ("" if actionable else
+                                              ". Handmatige review."),
+            expected, list(next(iter(claims))) if len(claims) == 1 else [], evidence)
     if strong_contra and strong_support:
         return IdentityResult(
             "uncertain", 0.5, False,

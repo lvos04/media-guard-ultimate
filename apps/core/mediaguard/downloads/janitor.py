@@ -227,6 +227,7 @@ def plan(ctx: AppContext, snap: Snapshot, now: datetime | None = None) -> Plan: 
     known.extend(Path(row["original_path"]) for row in reservations)
     unimported_after = timedelta(days=int(_v(ctx, "unimported_days")))
     taken: set[Path] = set()
+    refused = recovery.refused_ids(ctx)  # één keer per snapshot, niet per item
     for it in snap.items:
         if it.category not in snap.managed:
             continue
@@ -244,7 +245,7 @@ def plan(ctx: AppContext, snap: Snapshot, now: datetime | None = None) -> Plan: 
             reason = "geïmporteerd door Sonarr/Radarr"
         elif it.failed and it.id in snap.failed_handled_ids:
             reason = "mislukt; Sonarr/Radarr heeft de release geblokkeerd en zoekt opnieuw"
-        elif old and not it.failed and not recovery.janitor_may_remove(ctx, it.id):
+        elif old and not it.failed and not recovery.janitor_may_remove(ctx, it.id, refused):
             # eerst moet het herstelvangnet het geprobeerd hebben (6 nov)
             out.keep("wacht op herstelpoging (alsnog importeren)")
             continue

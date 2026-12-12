@@ -569,9 +569,11 @@ class ArrClient:
         return await self.get("queue", page=page, pageSize=page_size, **params)
 
     async def queue_remove(self, queue_id: int, *, remove_from_client: bool = True,
-                           blocklist: bool = False) -> None:
+                           blocklist: bool = False, skip_redownload: bool = False) -> None:
+        """``skip_redownload``: Sonarr/Radarr zoeken niet zelf opnieuw (MediaGuard doet dat)."""
+        extra = {"skipRedownload": True} if skip_redownload else {}
         await self.delete(f"queue/{int(queue_id)}", removeFromClient=remove_from_client,
-                          blocklist=blocklist)
+                          blocklist=blocklist, **extra)
 
     async def history(self, *, page: int = 1, page_size: int = 50,
                       episode_id: int | None = None, series_id: int | None = None,

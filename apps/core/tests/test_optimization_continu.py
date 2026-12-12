@@ -134,9 +134,10 @@ def test_noodstop_stopt_de_lus(ctx, opt):
 
 
 async def test_grenzen_vervallen_maar_veiligheid_blijft(client, ctx, opt):
-    # quota zo streng mogelijk: in de continue modus gelden ze niet
+    # quota zo streng mogelijk: in de continue modus gelden ze niet. De downloadgrens geldt
+    # sinds MG-148 wel (instelbaar, geen vaste 10 meer); hier ruim genoeg.
     for key, value in (("optimization.max_searches_per_hour", 0),
-                       ("optimization.max_active_downloads", 0),
+                       ("optimization.max_active_downloads", 10),
                        ("optimization.max_gb_per_day", 0),
                        ("optimization.downloads_need_confirmation", True),
                        ("optimization.window_enabled", True),
@@ -310,6 +311,7 @@ def test_run_weigert_als_er_al_een_plan_loopt(client, ctx, opt):
 async def test_zoektempo_hooguit_6_per_minuut(client, ctx, opt, tmp_path):
     ctx.services["library_provider"] = StaticProvider(_cutoff_items(tmp_path, 15))
     ctx.config.set("global", "", "optimization.staging_reserve_gb", 0, "t")
+    ctx.config.set("global", "", "optimization.max_active_downloads", 50, "t")
     _aan(ctx)
     plan_id = continuous.round_once(ctx)["plan_id"]
     r = await runner.run_batch(ctx, plan_id)
@@ -328,14 +330,17 @@ async def test_zoektempo_hooguit_6_per_minuut(client, ctx, opt, tmp_path):
     assert timedelta(seconds=30) < wait <= timedelta(seconds=61)
 
 
-async def test_hooguit_10_lopende_downloads_tot_import(client, ctx, opt, tmp_path, monkeypatch):
+async def test_hooguit_ingestelde_lopende_downloads_tot_import(client, ctx, opt, tmp_path,
+                                                             monkeypatch):
+    # MG-148: de grens is optimization.max_active_downloads (hier 10), geen vaste waarde
     monkeypatch.setattr(runner, "CONTINUOUS_SEARCHES_PER_MIN", 100)
     ctx.services["library_provider"] = StaticProvider(_cutoff_items(tmp_path, 15))
     ctx.config.set("global", "", "optimization.staging_reserve_gb", 0, "t")
+    ctx.config.set("global", "", "optimization.max_active_downloads", 10, "t")
     _aan(ctx)
     plan_id = continuous.round_once(ctx)["plan_id"]
     r = await runner.run_batch(ctx, plan_id)
-    assert len(opt.arr.commands) == runner.CONTINUOUS_MAX_PENDING == 10
+    assert len(opt.arr.commands) == 10
     assert "max lopende downloads (continu)" in r["deferred"]
     # na de grabwachttijd telt alleen nog een grab zonder import
     old = (datetime.now(UTC) - timedelta(minutes=30)).isoformat(timespec="seconds")
@@ -464,7 +469,7 @@ def test_fout_tussen_claim_en_enqueue_zet_plan_terug(client, ctx, opt, monkeypat
 
 async def test_zoektempo_wacht_een_minuut_ook_naast_andere_wachtreden(ctx, monkeypatch):
     # review R2-D: alfabetisch wint 'max gelijktijdige encodes', toch 60 s
-    async def batch(_c, _p):  # type: ignore[no-untyped-def]
+    async def batch(_c, _p, *_track):  # type: ignore[no-untyped-def]
         deferred = ["max gelijktijdige encodes bereikt", "zoektempo (continu)"]
         return {"processed": 0, "remaining": 3, "waiting": deferred[0], "deferred": deferred}
 

@@ -1,5 +1,67 @@
 # Changelog
 
+## 1.4.8 — 2026-12-12
+
+- **AV1 wacht nooit meer op downloads.** Elk optimalisatieplan heeft twee eigen banen: de
+  AV1-omzetting (job "Optimalisatieplan: AV1-omzetting") kijkt alleen naar de encodergrenzen, het
+  zoekwerk naar de downloadgrens. Een plan van vóór deze versie krijgt de AV1-baan vanzelf, zonder
+  herstart. De oude instelling `optimization.max_concurrent_encodes` remt niets meer af.
+- **Downloadgrens instelbaar, ook continu.** Continu optimaliseren volgt
+  `optimization.max_active_downloads` (minstens 1) in plaats van een vaste grens van 10. De
+  planpagina toont de echte grens, de encoderbanen (GPU/CPU) en per baan de wachtreden.
+- **Downloadteller volgt de echte wachtrij.** Het aantal lopende downloads komt nu uit de live
+  wachtrijen van Sonarr/Radarr en SABnzbd/qBittorrent, niet meer uit de eigen grab-administratie
+  van de laatste 24 uur. Handmatig geïmporteerde of verwijderde downloads tellen dus direct niet
+  meer mee ("er lopen al 10 downloads" terwijl er 8 liepen), ook niet voor de schijfruimte: die
+  rekent met de echte openstaande bytes. Een net verstuurde zoekopdracht telt alleen de eerste 10
+  minuten mee zolang zijn download nog niet in de wachtrij staat, zodat een ronde niet in één keer
+  tientallen zoekopdrachten verstuurt. Pas als geen enkele Sonarr/Radarr-instantie en geen
+  downloadclient antwoordt, valt MediaGuard terug op de eigen administratie.
+- **Vastgelopen imports houden geen plek bezet** en worden slim afgehandeld: een als verkeerde
+  aflevering geweigerde download wordt eerst via Sonarr's scene-/absolute nummering of TheXEM aan
+  de juiste aflevering gekoppeld (alleen bij zekerheid); anders gaat de release op de blocklist
+  van MediaGuard én Sonarr/Radarr, wordt de download verwijderd en zoekt MediaGuard één keer
+  opnieuw (zonder dat Sonarr/Radarr daarnaast zelf zoeken). De opruimer mag blijvend geweigerde
+  downloads na de ingestelde termijn weggooien; het herstelvangnet importeert ze nooit alsnog.
+- **Twee wachttijden.** Nieuwe instelling "Wachttijd geblokkeerde import (uur)"
+  (`imports.blocked_after_hours`, standaard 2 uur) voor geblokkeerde imports zoals een verkeerde
+  aflevering. "Wachttijd vastgelopen download" (`imports.stuck_after_hours`) staat weer op
+  standaard 6 uur en geldt voor andere vastgelopen downloads en voor dode torrents.
+- **Dode torrents zonder seeders worden vervangen.** Een torrent die op 0% staat zonder seeders
+  en zonder bronnen telt na `imports.stuck_after_hours` niet meer als lopende download. Daarna
+  zet MediaGuard de release op de blocklist, haalt hem weg (uit Sonarr/Radarr, of rechtstreeks uit
+  qBittorrent als alleen de client hem nog kent, zonder bestanden te wissen), geeft 48 uur
+  voorrang aan Usenet voor dat item (torrents zonder seeders worden dan geweigerd) en zoekt één
+  keer opnieuw, met één melding. Nooit bij de eerste waarneming: MediaGuard moet de torrent zelf
+  over minstens twee controles, minstens een uur (of de wachttijd als die korter is) achter
+  elkaar dood hebben gezien, en de totale leeftijd (uit qBittorrent, anders de eerste waarneming)
+  moet de wachttijd halen. Komen er tussendoor bronnen terug, dan begint de klok opnieuw. Een
+  torrent die al uren vastzit wordt zo binnen ongeveer een uur na de update vervangen; een
+  herstart, wachtrij of tijdelijk weggevallen tracker leidt nooit tot verwijderen.
+- **Identiteitscontrole kent afleveringstitels.** Is het titelsegment van de bestands- of
+  releasenaam (na `SxxEyy`/`1x02`/`- 403`, vóór kwaliteits- en brontags) exact gelijk aan de
+  onderscheidende afleveringstitel en klopt het nummer strikt (zelfde seizoen en aflevering,
+  scene- of absolute nummer, of bij anime-nummering met een titel van minstens twee woorden
+  hetzelfde afleveringsnummer in een andere seizoensordening), dan telt dat als sterk bewijs (85).
+  Een grab voor een anders genummerde aflevering geeft dan geen "verkeerde aflevering" meer,
+  bijvoorbeeld `BLEACH.Thousand.Year.Blood.War.S01E37.SHADOWS.GONE` voor S17E37 (#403). Noemt de
+  naam een andere of langere titel ("Halloween II" tegenover "Halloween"), of wijst de
+  downloadhistorie naar een andere aflevering met die titel, dan blijft de weigering streng. Een
+  handmatige afwijzing of een bekende hash van een andere aflevering wint altijd: dat wordt nooit
+  "onzeker" (en dus nooit zomaar geïmporteerd). Titels en nummering komen zo nodig uit de
+  bibliotheek-cache; ook de controle vóór het downloaden gebruikt dit. Oude twijfelgevallen worden
+  automatisch opnieuw beoordeeld.
+- **Her-koppelde import toetst ook het audiobeleid.** Bij het alsnog importeren op de juiste
+  aflevering geeft MediaGuard de echte download-ID en de mediainfo (van Sonarr, of via ffprobe als
+  MediaGuard het bestand ziet) mee aan de importcontrole. Is Nederlandse audio verplicht en
+  afgedwongen en ontbreekt die of is die niet te bepalen, dan wordt er niet her-koppeld.
+- **De AV1-baan sterft niet meer uit.** Zitten alle encoderbanen vol, dan wacht de AV1-job (telt
+  niet als poging) en kijkt hij elke minuut opnieuw. Ontbreekt de AV1-job van een lopend plan
+  toch, dan plant MediaGuard hem vanzelf opnieuw in.
+- **Melding bij een stilstaand plan** ("Melding bij stilstaand optimalisatieplan na (uur)",
+  standaard 2 uur): één melding met de oorzaak als een plan niets verwerkt terwijl de
+  AV1-wachtrij leeg is.
+
 ## 1.4.7
 
 - **Inklapbare lijsten voor een overzichtelijke web-UI, in Peil-stijl.** Lange lijsten staan in een

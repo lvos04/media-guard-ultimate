@@ -3,6 +3,7 @@ resultaat met bewijs opslaan. Geen netwerkcalls (veilig voor hooks)."""
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from mediaguard.db import dumps, loads, utcnow
@@ -80,6 +81,83 @@ def grabbed_for_download(ctx: AppContext, instance_id: str, download_id: str | N
     return (refs, row["release_title"]) if refs else None
 
 
+def _lib_rows(ctx: AppContext, instance_id: str, where: str, args: tuple[Any, ...]
+              ) -> list[dict[str, Any]]:
+    return ctx.db.fetch_dicts(  # noqa: S608 - vaste voorwaarde
+        "SELECT provider_id, series_provider_id, season_number, episode_number, "
+        "absolute_episode_number, scene_season_number, scene_episode_number, title FROM "
+        f"lib_episodes WHERE instance_id=? AND {where}", (instance_id, *args))
+
+
+def _merge(ref: EpisodeRef, row: dict[str, Any] | None) -> EpisodeRef:
+    """Vul ontbrekende titel/absolute/scene-nummering aan uit de bibliotheek-cache."""
+    if row is None:
+        return ref
+    return replace(
+        ref, absolute=ref.absolute if ref.absolute is not None else
+        row["absolute_episode_number"],
+        title=ref.title or (str(row["title"]).strip() or None if row["title"] else None),
+        scene_season=ref.scene_season if ref.scene_season is not None else
+        row["scene_season_number"],
+        scene_episode=ref.scene_episode if ref.scene_episode is not None else
+        row["scene_episode_number"])
+
+
+def episode_refs(ctx: AppContext, instance_id: str, episodes: list[dict[str, Any]]
+                 ) -> list[EpisodeRef]:
+    """EpisodeRefs uit hook-afleveringen (met ``id``), aangevuld uit ``lib_episodes``."""
+    refs = [EpisodeRef.from_dict(e) for e in episodes or []]
+    ids = [int(e["id"]) for e in episodes or [] if str(e.get("id") or "").isdigit()]
+    if not ids or all(r.title and r.absolute is not None for r in refs):
+        return refs
+    rows = {int(r["provider_id"]): r for r in _lib_rows(
+        ctx, instance_id, f"provider_id IN ({','.join('?' * len(ids))})", tuple(ids))}
+    return [_merge(r, rows.get(int(e["id"])) if str(e.get("id") or "").isdigit() else None)
+            for r, e in zip(refs, episodes, strict=True)]
+
+
+def _enrich(ctx: AppContext, instance_id: str, series_id: Any,
+            expected: list[EpisodeRef]) -> list[EpisodeRef]:
+    """Zelfde aanvulling op seizoen + aflevering binnen de serie (geen aflevering-ID)."""
+    pairs = [(r.season, r.episode) for r in expected
+             if r.season is not None and r.episode is not None]
+    if not str(series_id or "").isdigit() or not pairs or all(
+            r.title and r.absolute is not None for r in expected):
+        return expected
+    where = "series_provider_id=? AND (" + " OR ".join(
+        "(season_number=? AND episode_number=?)" for _ in pairs) + ")"
+    rows = {(int(r["season_number"]), int(r["episode_number"])): r for r in _lib_rows(
+        ctx, instance_id, where, (int(series_id), *(n for pair in pairs for n in pair)))}
+    return [_merge(r, rows.get((r.season, r.episode))) for r in expected]
+
+
+def episode_titles(ctx: AppContext, instance_id: str, series_id: Any,
+                   refs: list[EpisodeRef]) -> dict[tuple[int, int], str]:
+    """Titels uit ``lib_episodes`` per (seizoen, aflevering) binnen de serie, voor de
+    afleveringen die een naam, grab of hash noemt (titel+nummer-regel, H2)."""
+    pairs = sorted({(r.season, r.episode) for r in refs
+                    if r.season is not None and r.episode is not None})
+    if not str(series_id or "").isdigit() or not pairs:
+        return {}
+    where = "series_provider_id=? AND (" + " OR ".join(
+        "(season_number=? AND episode_number=?)" for _ in pairs) + ")"
+    return {(int(r["season_number"]), int(r["episode_number"])): str(r["title"])
+            for r in _lib_rows(ctx, instance_id, where,
+                               (int(series_id), *(n for pair in pairs for n in pair)))
+            if r["title"]}
+
+
+def name_refs(*names: str | None) -> list[EpisodeRef]:
+    """(seizoen, aflevering) die de namen zelf noemen."""
+    out: list[EpisodeRef] = []
+    for name in names:
+        if name:
+            parsed = parse_release(name)
+            if parsed.season is not None:
+                out += [EpisodeRef(parsed.season, e) for e in parsed.episodes]
+    return out
+
+
 def evaluate(
     ctx: AppContext,
     *,
@@ -110,6 +188,8 @@ def evaluate(
     threshold = int(ctx.config.value("identity.mismatch_min_weight", chain))
     tolerance = float(ctx.config.value("identity.duration_tolerance_percent", chain))
 
+    if not is_movie:
+        expected = _enrich(ctx, instance_id, series_id, expected)
     obs = Observation(path=path, release_title=release_title, is_movie=is_movie,
                       duration_seconds=duration_seconds,
                       expected_runtime_minutes=expected_runtime_minutes,
@@ -122,6 +202,7 @@ def evaluate(
     if series:
         obs.series_ids_expected = {k: series.get(k) for k in ("tvdb_id", "tmdb_id", "imdb_id")
                                    if series.get(k)}
+        obs.series_title = None if is_movie else (str(series.get("title") or "") or None)
     grabbed = grabbed_for_download(ctx, instance_id, download_id)
     if grabbed:
         obs.grabbed_episodes, obs.grabbed_release_title = grabbed
@@ -146,6 +227,10 @@ def evaluate(
                 if mapped:
                     obs.mapped_episodes = mapped
                     break
+    if not is_movie:
+        obs.episode_titles = episode_titles(
+            ctx, instance_id, series_id, name_refs(path, release_title)
+            + list(obs.grabbed_episodes or []) + list(obs.hash_episodes or []))
     # handmatige beslissing (laatste) telt als sterkste bewijs
     manual = ctx.db.fetch_one(
         "SELECT status, actual_json FROM identity_results WHERE instance_id=? AND kind=? AND "

@@ -205,7 +205,7 @@ async def test_stuck_import_removed_blocklisted_after_grace(b1ctx):  # noqa: F81
          "trackedDownloadState": "downloading"},
     ]
     first = await stuck.check_instance(b1ctx, "sonarr-series")
-    assert first == {"checked": 1, "fixed": 0}  # nog binnen de wachttijd
+    assert first == {"checked": 1, "fixed": 0, "retargeted": 0}  # nog binnen de wachttijd
     b1ctx.db.execute("UPDATE stuck_import_actions SET first_seen_at=?",
                      ((datetime.now(UTC) - timedelta(hours=7)).isoformat(timespec="seconds"),))
     second = await stuck.check_instance(b1ctx, "sonarr-series")

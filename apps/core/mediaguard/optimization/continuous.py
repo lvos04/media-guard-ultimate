@@ -114,11 +114,15 @@ def round_once(ctx: AppContext, now: datetime | None = None) -> dict[str, Any]:
             or planner.plan_valid(ctx, p)]
     if keep:  # geen dubbel plan; een gepauzeerd plan is een keuze van de gebruiker
         return {"waiting": "plan loopt", "plan_id": int(keep[-1]["id"])}
-    for p in active:  # verlopen: vervangen, zodat nieuwe items erbij komen
-        if p.get("run_job_id"):
-            jobs.cancel(ctx.db, int(p["run_job_id"]))
+    from mediaguard.optimization.api import plan_jobs
+    from mediaguard.optimization.runner import clear_progress
+
+    for p in active:  # verlopen: vervangen, zodat nieuwe items erbij komen (beide banen)
+        for jid in plan_jobs(ctx, int(p["id"]), p.get("run_job_id")):
+            jobs.cancel(ctx.db, jid)
         ctx.db.execute("UPDATE optimization_plans SET status='expired', updated_at=? "
                        "WHERE id=? AND status='running'", (utcnow(), int(p["id"])))
+        clear_progress(ctx, int(p["id"]))
     if st.get("plan_id") and not st.get("evaluated"):
         empty = 0 if _useful(ctx, int(st["plan_id"])) else int(st.get("empty_rounds") or 0) + 1
         started = _at(st.get("started_at")) or now
@@ -173,9 +177,10 @@ async def _loop(ctx: AppContext) -> None:
     await asyncio.sleep(START_DELAY_S)
     while True:
         try:
-            from mediaguard.optimization.runner import sync_items
+            from mediaguard.optimization.runner import sync_items, watchdog_tick
 
             await asyncio.to_thread(sync_items, ctx)  # ook vastgelopen oude plannen
+            await asyncio.to_thread(watchdog_tick, ctx)  # stilstaand plan melden (MG-148)
             result = await asyncio.to_thread(round_once, ctx)
             if "started" in result:
                 await asyncio.to_thread(ctx.state_set, f"{STATE}_last",

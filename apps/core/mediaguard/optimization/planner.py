@@ -64,6 +64,13 @@ def setting_defs() -> list[SettingDef]:
         SettingDef("optimization.max_concurrent_encodes", "int", 1, CATEGORY,  # vervallen
                    "Max. gelijktijdige AV1-encodes (CPU/GPU)", "Max concurrent encodes",
                    minimum=0, maximum=16),
+        SettingDef("optimization.stall_watchdog_hours", "int", 2, CATEGORY,
+                   "Melding bij stilstaand optimalisatieplan na (uur)",
+                   "Notify on stalled optimization plan after (hours)", minimum=1, maximum=48,
+                   unit="uur", advanced=True,
+                   help_nl="Verwerkt een lopend optimalisatieplan langer dan dit aantal uren "
+                           "niets terwijl de AV1-wachtrij leeg is, dan stuurt MediaGuard één "
+                           "melding met de oorzaak."),
         SettingDef("optimization.staging_reserve_gb", "int", 100, CATEGORY,
                    "Stagingreserve (GB)", "Staging reserve (GB)", minimum=0, maximum=100000,
                    unit="GB"),

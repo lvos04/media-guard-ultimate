@@ -79,6 +79,7 @@ export function LibraryOptimize({ params }: { params: URLSearchParams }) {
                 </InlineState>
               ) : null}
               {Object.keys(disp?.progress_nl ?? data.progress).length ? <p className="t-2" style={{ fontSize: 14 }}>{t("migration.progress")}: {Object.entries(disp?.progress_nl ?? data.progress).map(([k, v]) => `${disp?.progress_nl ? k : codeLabel(k, locale)} ${num(v)}`).join(" · ")}</p> : null}
+              {data.limits ? <PlanLanes limits={data.limits} live={data.status === "running" || data.status === "paused"} paused={data.status === "paused"} /> : null}
             </div>
           )}
         </ResourceView>
@@ -115,6 +116,37 @@ export function LibraryOptimize({ params }: { params: URLSearchParams }) {
           </label>
         ) : null}
       </DangerDialog>
+    </div>
+  );
+}
+
+/** Actieve downloadgrens, AV1-encoderbanen en per baan waarom die wacht (AV1 wacht nooit op downloads). */
+function PlanLanes({ limits: l, live, paused }: { limits: NonNullable<OptimizationPlan["limits"]>; live: boolean; paused: boolean }) {
+  const { t, num } = useI18n();
+  // gepauzeerd: geen oude wachtredenen en geen "AV1 loopt door" (er loopt niets)
+  const waiting = !paused && (l.waiting_downloads || l.waiting_av1 || l.waiting_reason);
+  if (!live && !waiting) return null;
+  const lanes = [
+    l.encodes_gpu_cap !== undefined ? `GPU ${num(l.encodes_gpu_busy ?? 0)} / ${num(l.encodes_gpu_cap)}` : null,
+    l.encodes_cpu_cap !== undefined ? `CPU ${num(l.encodes_cpu_busy ?? 0)} / ${num(l.encodes_cpu_cap)}` : null,
+  ].filter(Boolean).join(" · ");
+  return (
+    <div className="stack" data-testid="plan-lanes">
+      <p className="row t-2" style={{ fontSize: 14, flexWrap: "wrap" }} data-testid="plan-lanes-downloads">
+        <span>{l.max_active_downloads !== undefined ? t("plan.lanes.downloads", { active: num(l.active_downloads), max: num(l.max_active_downloads) }) : t("plan.lanes.downloadsNoMax", { active: num(l.active_downloads) })}</span>
+        {(l.stuck_imports ?? 0) > 0 ? <StatusChip tone="warning">{t("plan.lanes.stuck", { count: num(l.stuck_imports ?? 0) })}</StatusChip> : null}
+      </p>
+      {lanes ? <p className="t-2" style={{ fontSize: 14 }} data-testid="plan-lanes-av1">{t("plan.lanes.av1", { lanes })} <span className="t-3">({t("plan.lanes.av1Separate")})</span></p> : null}
+      {waiting ? (
+        <div data-testid="plan-lanes-wait">
+          <InlineState tone="warning" role="status">
+            {l.waiting_downloads ? <span style={{ display: "block" }} data-testid="plan-wait-downloads"><strong>{t("plan.lanes.waitDownloads")}</strong> {l.waiting_downloads}</span> : null}
+            {l.waiting_av1 ? <span style={{ display: "block" }} data-testid="plan-wait-av1"><strong>{t("plan.lanes.waitAv1")}</strong> {l.waiting_av1}</span>
+              : l.waiting_downloads && lanes ? <span style={{ display: "block" }} data-testid="plan-av1-continues">{t("plan.lanes.av1Continues")}</span> : null}
+            {!l.waiting_downloads && !l.waiting_av1 && l.waiting_reason ? <span style={{ display: "block" }}><strong>{t("plan.lanes.waiting")}</strong> {l.waiting_reason}</span> : null}
+          </InlineState>
+        </div>
+      ) : null}
     </div>
   );
 }

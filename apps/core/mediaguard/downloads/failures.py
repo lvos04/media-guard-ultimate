@@ -342,10 +342,13 @@ def refused_titles(ctx: AppContext, instance_id: str) -> list[str]:
     return [r["title"] for r in rows if (_parse_dt(r.get("at")) or cutoff) >= cutoff]
 
 
-async def refuse_release(ctx: AppContext, d: dict[str, Any], reason: str) -> None:
+async def refuse_release(ctx: AppContext, d: dict[str, Any], reason: str, *,
+                         hold: bool = True) -> None:
     """Blokkeert de RELEASE (titel, alle indexers) i.p.v. alleen het download-ID, en pauzeert
     upgrade-zoeken voor dit item. Radarr/Sonarr's eigen blokkadelijst matcht per indexer, dus
-    dezelfde release via een andere indexer werd elke ronde opnieuw gegrabd."""
+    dezelfde release via een andere indexer werd elke ronde opnieuw gegrabd.
+    ``hold=False``: alleen de release blokkeren; het item mag meteen opnieuw gezocht worden
+    (vastgelopen import, wanted/stuck.py)."""
     from mediaguard.downloads import holds
 
     title = str(d.get("release") or "").strip()
@@ -363,7 +366,7 @@ async def refuse_release(ctx: AppContext, d: dict[str, Any], reason: str) -> Non
     ref = d.get("movie_id") or d.get("movieId")
     kind = "movie" if ref else "episode"
     ref = ref or d.get("episode_id") or d.get("episodeId")
-    if ref:
+    if ref and hold:
         holds.set_hold(ctx, holds.item_key(iid, kind, ref), hours=24 * holds.REFUSED_HOLD_DAYS,
                        reason_nl=f"Upgrade geweigerd ({reason}); niet opnieuw zoeken tot er "
                                  "iets beters kan zijn", kind="refused")
@@ -444,6 +447,34 @@ def record_outcomes(ctx: AppContext, events: list[dict[str, Any]]) -> int:
     data = {k: v for k, v in data.items() if (_parse_dt(v.get("at")) or cutoff) >= cutoff}
     ctx.state_set(OUTCOME_KEY, data)
     return changed
+
+
+PREFER_USENET_KEY = "prefer_usenet_items"
+PREFER_USENET_HOURS = 48
+
+
+def prefer_usenet(ctx: AppContext, instance_id: str, kind: str, ref: Any) -> None:
+    """Na een dode torrent zonder seeders: ``PREFER_USENET_HOURS`` lang voorkeur voor Usenet
+    bij dit item (``hooks.service.pre_grab``)."""
+    data = {k: v for k, v in (ctx.state_get(PREFER_USENET_KEY, {}) or {}).items()
+            if (_parse_dt(v) or datetime.min.replace(tzinfo=UTC)) > datetime.now(UTC)}
+    until = datetime.now(UTC) + timedelta(hours=PREFER_USENET_HOURS)
+    data[f"{instance_id}|{kind}|{ref}"] = until.isoformat(timespec="seconds")
+    ctx.state_set(PREFER_USENET_KEY, data)
+
+
+def prefers_usenet(ctx: AppContext, instance_id: str, body: dict[str, Any]) -> bool:
+    """Geldt er voor dit pre-grab-item (film of een van de afleveringen) een Usenet-voorkeur?"""
+    data = ctx.state_get(PREFER_USENET_KEY, {}) or {}
+    if not data:
+        return False
+    keys = [f"{instance_id}|episode|{e.get('id')}" for e in body.get("episodes") or []
+            if e.get("id") is not None]
+    movie = (body.get("movie") or {}).get("id")
+    if movie is not None:
+        keys.append(f"{instance_id}|movie|{movie}")
+    now = datetime.now(UTC)
+    return any((_parse_dt(data.get(k)) or now) > now for k in keys)
 
 
 def mark_outcome_failed(ctx: AppContext, download_id: str | None) -> None:
