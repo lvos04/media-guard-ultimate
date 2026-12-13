@@ -43,10 +43,10 @@ STAPPEN_P6.md, onderdeel N-P6-05.
     voordat je overgaat. Houd cache en staging op dezelfde werkdataset.
 - Voor een draaiende installatie volg je eerst [Een bestaande MediaGuard bijwerken](BIJWERKEN.md).
   Dat draaiboek bevat de inventaris, nulmeting, de eenmalige omzetting naar PostgreSQL 18 en de terugweg.
-- Gebruik de AIO van MediaGuard 1.4.9 (`1.4.9-aio@sha256:3fd643873f38d5b4a114a1edb9de45fff663754f16d1636a4bc503d93dbd1957`,
-  gelijk aan `digests.json` van release `v1.4.9`) en lees `upgradebewijs.md` voor de overgang vanaf 1.2.2, 1.3.6 en 1.3.8.
+- Gebruik de AIO van MediaGuard 1.4.10 (`1.4.10-aio@sha256:96ea19563afd5e92ed489accba213fd3809888b1499cb13141c483cda1fa234e`,
+  gelijk aan `digests.json` van release `v1.4.10`) en lees `upgradebewijs.md` voor de overgang vanaf 1.2.2, 1.3.6 en 1.3.8.
   Laat RPO en RTO (D16) open tot de beheerder de hersteldoelen heeft vastgesteld.
-  [Release v1.4.9](https://github.com/lvos04/media-guard-ultimate/releases/tag/v1.4.9) · [Installatiemanifest](../manifest/mediaguard.manifest.yaml)
+  [Release v1.4.10](https://github.com/lvos04/media-guard-ultimate/releases/tag/v1.4.10) · [Installatiemanifest](../manifest/mediaguard.manifest.yaml)
 
 ## Formulier
 
@@ -65,7 +65,7 @@ De oude app blijft als terugval gestopt zodra de vervangende app de datasets geb
 | Application Name | | `mediaguard` bij een eerste installatie. |
 | General | Notes | Optioneel. Leg hier geen aanmeldgegevens vast. |
 | Image Configuration | Repository | `ghcr.io/lvos04/mediaguard-core` |
-| | Tag | `1.4.9-aio`. Controleer de opgehaalde digest bij **Na het opslaan**: `sha256:3fd643873f38d5b4a114a1edb9de45fff663754f16d1636a4bc503d93dbd1957` (gelijk aan `digests.json`). |
+| | Tag | `1.4.10-aio`. Controleer de opgehaalde digest bij **Na het opslaan**: `sha256:96ea19563afd5e92ed489accba213fd3809888b1499cb13141c483cda1fa234e` (gelijk aan `digests.json`). |
 | | Pull Policy | *Pull the image if it is not already present on host*. |
 | Container Configuration | Hostname / Entrypoint / Command | Leeg bij een eerste installatie. |
 | | Timezone | De bevestigde tijdzone. |
