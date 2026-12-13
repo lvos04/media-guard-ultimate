@@ -212,6 +212,7 @@ export const en: Record<keyof typeof nl, string> = {
   "av1.backoff.requeued": "{count} offered again, {skipped} skipped",
   "av1.backoff.select": "Select {title}",
   "av1.backoff.truncated": "{shown} of {total} shown",
+  "av1.backoff.loadError": "List unavailable: {message}",
   "av1.job.title": "Job #{id}",
   "av1.job.status": "Status",
   "av1.job.phase": "Phase",

@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import logging
 import re
+import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -25,6 +27,7 @@ from mediaguard.audit import audit
 from mediaguard.auth import Principal, require_operator, require_viewer
 from mediaguard.context import AppContext, get_app_context
 from mediaguard.db import utcnow
+from mediaguard.downloads import paths as P
 from mediaguard.encoding import lanes
 from mediaguard.encoding import service as enc
 from mediaguard.settings_registry import REGISTRY, SettingDef
@@ -161,6 +164,8 @@ BACKOFF_MAX_HOURS = 24 * 7
 # verstoord zijn (noodstop, andere zware taken); later opnieuw met dezelfde backoff.
 SLOW_MARKER = "te traag voor de cpu"
 USER_CANCEL = "door gebruiker geannuleerd"
+# Annulering door MediaGuard zelf (service.cancel met een svc:-actor): een onderbreking, geen keuze.
+SYSTEM_CANCEL = "geannuleerd door MediaGuard"
 # Alleen een bewuste afkeuring op kwaliteit of winst is definitief (teksten van de encoder:
 # uitvoerder.quality_rejection, bitrate-ondergrens, besparing). 'Kwaliteitsmeting mislukt'
 # is een meetfout en valt hier bewust niet onder.
@@ -177,8 +182,15 @@ PERMANENT_KINDS = {
                            "of te weinig besparing)"),
     "not_worth": ("NOT_WORTH", "Definitief overgeslagen door encoder of beleid (geen winst of "
                                "niet toegestaan)"),
-    "declined": ("DECLINED", "Bewust afgewezen ('Origineel houden')"),
+    "declined": ("DECLINED", "Bewust afgewezen of afgebroken ('Origineel houden' of "
+                             "'Afbreken')"),
+    # na ROLLED_BACK_FINAL keer achter elkaar terugzetten na activatie (zie retry_states)
+    "rolled_back_final": ("ROLLED_BACK_FINAL", "Definitief: na activatie herhaaldelijk "
+                                               "teruggezet (AV1-versie bleef onvolledig)"),
 }
+# Zoveel keer achter elkaar 'na activatie teruggezet' en het bestand is definitief (tot
+# 'Opnieuw aanbieden'): een deterministische afkeuring herhaalt zich anders elke 7 dagen stil.
+ROLLED_BACK_FINAL = 3
 # Eindige backoff: (code, reden).
 BACKOFF_KINDS = {
     "transient": ("INTERRUPTED", "Onderbroken (herstart, time-out of encoder even weg)"),
@@ -186,6 +198,7 @@ BACKOFF_KINDS = {
     "deterministic": ("ENCODE_FAILED", "Encode of controle mislukt"),
     "rolled_back": ("ROLLED_BACK", "Na activatie teruggezet (AV1-versie was niet compleet)"),
     "slow": ("TOO_SLOW", "Te traag voor de CPU"),
+    "source_gone": ("SOURCE_GONE", "Bron was niet meer aanwezig (verplaatst of verwijderd)"),
 }
 # Deze tellen als AV1-fout in Problemen; teruggezet en te traag niet (rapport 4, S7; vp 28).
 ERROR_KINDS = ("environment", "transient", "deterministic")
@@ -205,10 +218,17 @@ def classify_failure(status: str, error: str | None) -> str | None:
     if status == "skipped":
         if SLOW_MARKER in low:
             return "slow"
+        if "bron niet meer aanwezig" in low:  # encoder: BronNietBeschikbaar
+            return "source_gone"
         return "transient" if any(h in low for h in TRANSIENT_HINTS) else "not_worth"
     if status == "cancelled":
-        # 'Origineel houden' is een keuze; elke andere annulering is een onderbreking
-        return "declined" if USER_CANCEL in text else "transient"
+        # Alleen een aantoonbare systeemonderbreking wordt herkanst. Een lege reden, 'Afbreken'
+        # in de wachtrij ('door gebruiker afgebroken'), 'Annuleren gevraagd' en 'Origineel
+        # houden' zijn een keuze: definitief, tot 'Opnieuw aanbieden'.
+        if USER_CANCEL not in text and (SYSTEM_CANCEL.lower() in low
+                                        or any(h in low for h in TRANSIENT_HINTS)):
+            return "transient"
+        return "declined"
     if status not in ("failed", "rejected"):
         return None
     if "origineel teruggezet" in low:
@@ -265,9 +285,16 @@ def retry_states(ctx: AppContext) -> dict[str, dict[str, Any]]:
     Jobs van vóór 'Opnieuw aanbieden' (``REQUEUE_KEY``) tellen niet mee."""
     statuses = (*DONE_OR_BLOCKED, "cancelled")
     marks = ",".join("?" for _ in statuses)
+    busy = (*IN_FLIGHT, "conflict_review")
+    busy_marks = ",".join("?" for _ in busy)
+    # Een handmatige proefkopie of DV-test telt alleen zolang hij loopt: mislukt hij, dan nooit
+    # via _resubmit_due een productie-encode met vervanging (N7). Een proefkopie die de
+    # autopilot of het plan zelf indiende (DV-beleid) is wél een eigen poging met backoff.
     rows = ctx.db.fetch_dicts(
-        f"SELECT id, source_path, status, COALESCE(error, skip_reason) AS error, updated_at "
-        f"FROM encoding_jobs WHERE status IN ({marks}) ORDER BY id", statuses)
+        f"SELECT id, source_path, status, COALESCE(error, skip_reason) AS error, updated_at "  # noqa: S608
+        f"FROM encoding_jobs WHERE status IN ({marks}) AND (status IN ({busy_marks}) OR "
+        f"(trial_only=0 AND dv_test_id IS NULL) OR COALESCE(created_by,'') LIKE ?) "
+        f"ORDER BY id", (*statuses, *busy, "svc:%"))
     requeued = ctx.state_get(REQUEUE_KEY, {}) or {}
     by_path: dict[str, list[dict[str, Any]]] = {}
     for r in rows:
@@ -282,10 +309,11 @@ def retry_states(ctx: AppContext) -> dict[str, dict[str, Any]]:
     probe_roots = _passing_probe_roots(ctx)
     for path, jobs in by_path.items():
         last = jobs[-1]
-        busy = [j for j in jobs if j["status"] in IN_FLIGHT or j["status"] == "conflict_review"]
-        if busy:
-            job = busy[-1]
+        running = [j for j in jobs if j["status"] in busy]
+        if running:
+            job = running[-1]
             out[path] = {"state": "busy", "code": "BUSY", "job_id": job["id"],
+                         "job_status": job["status"],
                          "reason_nl": f"Bezig of wacht op plaatsing ({job['status']})",
                          "attempts": 0, "permanent": False, "disposition": "bezig",
                          "error": job["error"]}
@@ -299,8 +327,15 @@ def retry_states(ctx: AppContext) -> dict[str, dict[str, Any]]:
         # pogingen sinds de laatste geplaatste versie
         tail = jobs[max((i for i, j in enumerate(jobs) if j["status"] == "committed"),
                         default=-1) + 1:]
-        attempts = max(1, sum(1 for j in tail if classify_failure(
-            str(j["status"]), j["error"]) in BACKOFF_KINDS))
+        kinds = [classify_failure(str(j["status"]), j["error"]) for j in tail]
+        attempts = max(1, sum(1 for k in kinds if k in BACKOFF_KINDS))
+        rolled = 0  # achter elkaar teruggezet, vanaf de laatste poging
+        for k in reversed(kinds):
+            if k != "rolled_back":
+                break
+            rolled += 1
+        if rolled >= ROLLED_BACK_FINAL:
+            kind = "rolled_back_final"
         if kind in PERMANENT_KINDS:
             code, label = PERMANENT_KINDS[kind]
             out[path] = {"state": "permanent", "kind": kind, "code": code,
@@ -383,7 +418,8 @@ def skip_attempts(reason: Any) -> int:
     return int(m.group(1)) if m else 1
 
 
-def _remember_skip(ctx: AppContext, path: str, code: str, reason: str) -> None:
+def _remember_skip(ctx: AppContext, path: str, code: str, reason: str) -> str:
+    """Poortweigering vastleggen; geeft het tijdstip tot wanneer ze geldt."""
     hours = float(SKIP_HOURS.get(code, BACKOFF_BASE_HOURS))
     suffix = ""
     if code in DOUBLING_CODES:
@@ -401,15 +437,31 @@ def _remember_skip(ctx: AppContext, path: str, code: str, reason: str) -> None:
         "VALUES (?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET code=excluded.code, "
         "reason_nl=excluded.reason_nl, retry_after=excluded.retry_after, "
         "updated_at=excluded.updated_at", (path, code, text, until, utcnow()))
+    return until
 
 
-# Begrensde diagnose van een onleesbaar bestand (1.4.11): hooguit zoveel per ronde.
+# Begrensde diagnose van een onleesbaar bestand: hooguit zoveel per ronde, elk in een eigen
+# werkdraad met een harde wachttijd (downloads.paths.run) en samen binnen een rondebudget.
 DIAG_PER_ROUND = 10
-DIAG_TIMEOUT_S = 20
+DIAG_TIMEOUT_S = 20                   # ffprobe in core
+DIAG_FILE_S = DIAG_TIMEOUT_S + 5      # hard per bestand (stat + ffprobe), ook bij D-state
+DIAG_ROUND_S = 60                     # alle diagnoses van één ronde samen
+# Zoveel onleesbare bestanden achter elkaar zonder dat core een defect bevestigt: encoderbreed
+UNREADABLE_STREAK = 3
+ENCODER_SIDE = "De encoder kan dit bestand niet lezen, MediaGuard wel"
 
 
-def diagnose_source(path: str) -> str:
-    """Bestaat het bestand, hoe groot is het en wat zegt ffprobe (kort, met tijdslimiet)."""
+def diag_budget() -> dict[str, Any]:
+    """Diagnosebudget voor één ronde (aantal, tijd, reeks onbevestigd onleesbaar)."""
+    return {"left": DIAG_PER_ROUND, "deadline": time.monotonic() + DIAG_ROUND_S,
+            "streak": [], "since": utcnow(), "stop": False}
+
+
+def diagnose_source(path: str) -> tuple[str, str]:
+    """Bestaat het bestand, hoe groot is het en wat zegt ffprobe (kort, met tijdslimiet).
+
+    Oordeel: 'healthy' (bestaat en ffprobe in core leest een videostroom: het ligt aan de
+    encoder), 'defect' (bestaat niet of ffprobe faalt: het ligt aan het bestand) of 'unknown'."""
     import os
     import shutil
     import subprocess
@@ -417,39 +469,124 @@ def diagnose_source(path: str) -> str:
     try:
         size = os.stat(path).st_size
     except FileNotFoundError:
-        return "bestand bestaat niet (meer)"
+        return "bestand bestaat niet (meer)", "defect"
     except OSError as exc:
-        return f"bestand niet te openen: {exc.strerror or exc}"
+        return f"bestand niet te openen: {exc.strerror or exc}", "unknown"
     parts = [f"bestaat, {size / 1024**3:.1f} GB ({size} bytes)"]
     if not shutil.which("ffprobe"):
-        return "; ".join([*parts, "ffprobe niet beschikbaar in core"])
+        return "; ".join([*parts, "ffprobe niet beschikbaar in core"]), "unknown"
     try:
         # 'file:' zodat een pad nooit als optie of protocol wordt gelezen
         run = subprocess.run(  # noqa: S603 - vaste argumenten, geen shell
-            ["ffprobe", "-v", "error", "-show_entries", "format=format_name,duration",
-             "-of", "compact=p=0", f"file:{path}"],
+            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+             "format=format_name,duration:stream=codec_type", "-of", "compact=p=0",
+             f"file:{path}"],
             capture_output=True, text=True, timeout=DIAG_TIMEOUT_S, check=False)
-        said = " | ".join((run.stderr or run.stdout or "").split("\n")).strip(" |")
-        parts.append(f"ffprobe (code {run.returncode}): {said[-300:] or 'geen uitvoer'}")
     except subprocess.TimeoutExpired:
-        parts.append(f"ffprobe gaf na {DIAG_TIMEOUT_S} s geen antwoord")
+        return "; ".join([*parts, f"ffprobe gaf na {DIAG_TIMEOUT_S} s geen antwoord"]), "unknown"
     except OSError as exc:
-        parts.append(f"ffprobe niet te starten: {exc}")
-    return "; ".join(parts)
+        return "; ".join([*parts, f"ffprobe niet te starten: {exc}"]), "unknown"
+    said = " | ".join((run.stderr or run.stdout or "").split("\n")).strip(" |")
+    parts.append(f"ffprobe (code {run.returncode}): {said[-300:] or 'geen uitvoer'}")
+    healthy = run.returncode == 0 and "video" in (run.stdout or "")
+    return "; ".join(parts), "healthy" if healthy else "defect"
+
+
+async def _diagnose(path: str, diag: dict[str, Any] | None) -> tuple[str, str | None]:
+    """Diagnose met harde wachttijd per bestand en per ronde; nooit op de event loop en
+    nooit onbeperkt in de gedeelde threadpool (een hangende share houdt hooguit één eigen
+    daemon-draad vast). Oordeel None: niet gediagnosticeerd (budget op)."""
+    if diag is not None:
+        if diag["left"] <= 0:
+            return "diagnose volgt in een volgende ronde", None
+        diag["left"] -= 1
+    try:
+        text, verdict = await P.run_async(
+            diagnose_source, path, timeout=DIAG_FILE_S,
+            deadline=None if diag is None else diag["deadline"], key=path)
+    except P.RoundLimit:
+        return "diagnose volgt in een volgende ronde (tijdbudget van deze ronde op)", None
+    except P.PathTimeout:
+        return f"diagnose: geen antwoord binnen {DIAG_FILE_S:g} s (share hangt?)", "unknown"
+    except OSError as exc:
+        return f"diagnose mislukt: {exc}", "unknown"
+    return f"diagnose: {text}", verdict
+
+
+def _encoder_read_since(ctx: AppContext, since: str | None) -> bool:
+    """Kwam er sinds ``since`` een job bij de encoder aan (dan leest de encoder wél bestanden)?"""
+    if not since:
+        return False
+    return ctx.db.fetch_one(
+        "SELECT 1 AS x FROM encoding_jobs WHERE COALESCE(encoder_job_id,'')<>'' AND "
+        "created_at>=? LIMIT 1", (since,)) is not None
+
+
+def skip_plan_items(ctx: AppContext, path: str, reason: str) -> int:
+    """Per-bestand-weigering: open items van lopende plannen op 'encode_skipped' met de
+    actuele reden (niet stil op een oude 'blocked'-tekst)."""
+    from mediaguard.db import dumps
+
+    marks = ",".join("?" for _ in PLAN_OPEN)
+    return ctx.db.execute(
+        f"UPDATE optimization_items SET status='encode_skipped', result_json=?, "  # noqa: S608
+        f"finished_at=? WHERE action='av1' AND path=? AND status IN ({marks}) AND "
+        f"{_RUNNING_PLAN}", (dumps({"reason": reason[:500], "by": "svc:av1-autopilot"}),
+                             utcnow(), path, *PLAN_OPEN))
+
+
+def _skip_for_file(ctx: AppContext, path: str, code: str, reason: str) -> None:
+    from mediaguard.textfmt import time_nl
+
+    until = _remember_skip(ctx, path, code, reason)
+    skip_plan_items(ctx, path, f"Wacht tot {time_nl(until)}: {reason}")
 
 
 async def remember_gate_skip(ctx: AppContext, path: str, exc: Any,
-                             diag_left: list[int] | None = None) -> None:
-    """Poortweigering onthouden; een onleesbaar bestand krijgt er een diagnose bij."""
-    reason = str(exc.message)
-    if exc.code == "UNREADABLE_SOURCE" and path:
-        if diag_left is None or diag_left[0] > 0:
-            if diag_left is not None:
-                diag_left[0] -= 1
-            reason = f"{reason} — diagnose: {await asyncio.to_thread(diagnose_source, path)}"
+                             diag: dict[str, Any] | None = None) -> bool:
+    """Poortweigering onthouden; een onleesbaar bestand krijgt er een diagnose bij.
+
+    True: dit lijkt een encoderbreed probleem (kapotte ffprobe of ontbrekende mount in de
+    encoder); de aanroeper stopt de ronde. Zo'n bestand krijgt een korte wachttijd zonder
+    verdubbeling, zodat AV1 vanzelf verdergaat zodra de encoder hersteld is."""
+    code, reason = str(exc.code), str(exc.message)
+    streak: list[str] = [] if diag is None else diag["streak"]
+    if code != "UNREADABLE_SOURCE" or not path:
+        streak.clear()
+        if code in GLOBAL_SKIPS or not path:
+            _remember_skip(ctx, path, code, reason)
         else:
-            reason = f"{reason} — diagnose volgt in een volgende ronde"
-    _remember_skip(ctx, path, exc.code, reason)
+            _skip_for_file(ctx, path, code, reason)
+        return False
+    text, verdict = await _diagnose(path, diag)
+    if verdict == "healthy":
+        streak.clear()
+        prev = ctx.db.fetch_one("SELECT code, reason_nl, updated_at FROM "
+                                "encoding_autopilot_skips WHERE path=?", (path,))
+        # al eerder zo beoordeeld en de encoder las intussen andere bestanden: alleen dit
+        # bestand (bv. één map zonder mount in de encoder); dan niet steeds de ronde stoppen
+        earlier = prev is not None and prev["code"] == "ENCODER_UNAVAILABLE" \
+            and ENCODER_SIDE in str(prev["reason_nl"])
+        since = prev["updated_at"] if earlier and prev is not None else \
+            (None if diag is None else diag["since"])
+        _remember_skip(ctx, path, "ENCODER_UNAVAILABLE",
+                       f"{ENCODER_SIDE} (ffprobe of mount in de encoder; geen defect bestand): "
+                       f"{reason} — {text}")
+        return not _encoder_read_since(ctx, since)
+    if verdict == "defect":
+        streak.clear()
+    elif verdict == "unknown":
+        streak.append(path)
+    if len(streak) >= UNREADABLE_STREAK:
+        why = (f"{len(streak)} bestanden achter elkaar onleesbaar voor de encoder zonder dat "
+               "MediaGuard een defect ziet: waarschijnlijk een encoderprobleem")
+        for p in streak:
+            _remember_skip(ctx, p, "ENCODER_UNAVAILABLE",
+                           f"{why}: {reason} — {text}" if p == path else why)
+        streak.clear()
+        return True
+    _skip_for_file(ctx, path, code, f"{reason} — {text}")
+    return False
 
 
 def queue_depth(ctx: AppContext) -> int:
@@ -616,10 +753,16 @@ def sync_plan_items(ctx: AppContext, states: dict[str, dict[str, Any]]) -> int:
     from mediaguard.optimization.runner import sync_items
 
     changed = 0
-    for path in {str(r["path"]) for r in _plan_rows(ctx)}:
+    items: dict[str, set[str]] = {}
+    for r in _plan_rows(ctx):
+        items.setdefault(str(r["path"]), set()).add(str(r["status"]))
+    for path, item_states in items.items():
         st = states.get(path)
-        if st and st["state"] in ("busy", "done"):
-            changed += link_plan_items(ctx, path, {"id": st["job_id"]})
+        if not st or st["state"] not in ("busy", "done"):
+            continue
+        if st.get("job_status") == "conflict_review" and item_states == {"encode_rejected"}:
+            continue  # al op zijn eindstatus (sync_items); niet elke ronde heen en weer
+        changed += link_plan_items(ctx, path, {"id": st["job_id"]})
     if changed:
         sync_items(ctx)
     return changed
@@ -642,11 +785,11 @@ async def tick(ctx: AppContext) -> dict[str, Any]:
         return {"submitted": 0, "waiting": f"{awaiting} omgezette bestanden wachten op "
                                            "plaatsing; nieuwe pas als die geplaatst zijn"}
     sync_plan_items(ctx, retry_states(ctx))
-    diag_left = [DIAG_PER_ROUND]
+    diag = diag_budget()
     # Eerst bestanden die nu opnieuw mogen (bv. PermissionError en de schrijftest slaagt
     # weer): niet wachten tot de bibliotheekscan ze toevallig weer tegenkomt (rapport 5, T8).
-    retried, skipped = await _resubmit_due(ctx, budget, diag_left)
-    if not budget.has_room():
+    retried, skipped = await _resubmit_due(ctx, budget, diag)
+    if not budget.has_room() or diag["stop"]:
         _note_submit(ctx, retried)
         return {"submitted": retried, "retried": retried, "skipped": skipped,
                 "candidates": 0, "lanes": budget.view()}
@@ -655,6 +798,7 @@ async def tick(ctx: AppContext) -> dict[str, Any]:
     candidates = await asyncio.to_thread(_pick_candidates, ctx, budget.free_total(),
                                          "cpu" in budget.full_lanes())
     submitted = tried = 0
+    complete = False
     for c in candidates:
         if not budget.has_room() or budget.refusals() >= lanes.MAX_LANE_FULL_PER_ROUND:
             break
@@ -671,25 +815,32 @@ async def tick(ctx: AppContext) -> dict[str, Any]:
                 media_type=it.media_type, actor="svc:av1-autopilot", refresh=refresh,
                 avoid_lanes=budget.full_lanes())
         except enc.GateError as exc:
-            await remember_gate_skip(ctx, it.path or "", exc, diag_left)
+            wide = await remember_gate_skip(ctx, it.path or "", exc, diag)
             skipped += 1
             if exc.code == "LANE_FULL":
                 budget.refused(exc.lane)
                 continue  # zoek door naar werk voor de baan met ruimte
-            if exc.code in ("ENCODER_UNAVAILABLE", "EMERGENCY_STOP", "QUARANTINE_FULL"):
-                break  # geldt voor alles: deze ronde stoppen (onleesbaar bestand niet)
+            if wide or exc.code in STOP_CODES:
+                break  # geldt voor alles: deze ronde stoppen (een defect bestand niet)
             continue
+        diag["streak"].clear()
         link_plan_items(ctx, it.path or "", job)
         if job.get("status") != "skipped":
             submitted += 1
             budget.take(job.get("lane"))
+    else:
+        complete = True
     _note_submit(ctx, submitted + retried)
     # Kandidaten die waarschijnlijk naar de GPU kunnen maar deze ronde niet aan de beurt
     # kwamen. Alleen die maken een stilstaande GPU een probleem; zijn ze er niet, dan is
     # al het gevonden werk CPU-werk (bv. Dolby Vision) en volgt geen pushmelding.
     gpu_left = sum(1 for c in candidates[tried:] if not lanes.likely_cpu(c.item))
+    # 'complete': de ronde zag alle kandidaten of stopte alleen omdat de banen vol zijn (niet
+    # door een encoderstoring); pas dan mag de melding over onleesbare bestanden weg (K7)
     return {"submitted": submitted + retried, "retried": retried, "skipped": skipped,
-            "candidates": len(candidates), "gpu_left": gpu_left, "lanes": budget.view()}
+            "candidates": len(candidates), "gpu_left": gpu_left, "lanes": budget.view(),
+            "complete": complete or not budget.has_room()
+            or budget.refusals() >= lanes.MAX_LANE_FULL_PER_ROUND}
 
 
 def _note_submit(ctx: AppContext, submitted: int) -> None:
@@ -700,15 +851,18 @@ def _note_submit(ctx: AppContext, submitted: int) -> None:
 
 
 RETRY_ORDER = {"environment": 0, "transient": 1, "deterministic": 2, "rolled_back": 3,
-               "slow": 4}
+               "slow": 4, "source_gone": 5}
+EXISTS_TIMEOUT_S = 5.0  # bestaat het bestand nog (eigen werkdraad, harde wachttijd)
+# Gelden voor alles: de ronde stopt (een onleesbaar bestand niet).
+STOP_CODES = ("ENCODER_UNAVAILABLE", "EMERGENCY_STOP", "QUARANTINE_FULL")
 
 
 async def _resubmit_due(ctx: AppContext, budget: lanes.LaneBudget | int,
-                        diag_left: list[int] | None = None) -> tuple[int, int]:
+                        diag: dict[str, Any] | None = None) -> tuple[int, int]:
     """Paden met retry-status direct opnieuw indienen, met de gegevens van de vorige job.
-    Houdt de ruimte per baan aan (een getal = alleen een totaal, voor oude aanroepers)."""
-    from pathlib import Path
-
+    Houdt de ruimte per baan aan (een getal = alleen een totaal, voor oude aanroepers).
+    Zet ``diag['stop']`` als de ronde moet stoppen (encoder weg, noodstop, quarantaine)."""
+    diag = diag_budget() if diag is None else diag
     if isinstance(budget, int):
         budget = lanes.LaneBudget(caps={"cpu": budget, "gpu": budget},
                                   busy={"cpu": 0, "gpu": 0}, depth=budget)
@@ -720,9 +874,16 @@ async def _resubmit_due(ctx: AppContext, budget: lanes.LaneBudget | int,
     for path, st in due:
         if not budget.has_room() or budget.refusals() >= lanes.MAX_LANE_FULL_PER_ROUND:
             break
-        if path in skips or not Path(path).is_file():
+        if path in skips:
             continue
         last = enc.get_job(ctx, int(st["job_id"])) or {}
+        if last.get("lane") in budget.full_lanes():
+            continue  # vorige keer op een baan die nu vol zit: eerst werk voor de andere (K8)
+        try:  # nooit een stat op de event loop: een hangende share bevriest anders de kern
+            if not await asyncio.to_thread(P.exists, path, timeout=EXISTS_TIMEOUT_S):
+                continue
+        except OSError:
+            continue  # hangt of onbereikbaar: deze ronde niet
         meta = last.get("decision") or {}
         try:
             job = await enc.submit(
@@ -732,14 +893,16 @@ async def _resubmit_due(ctx: AppContext, budget: lanes.LaneBudget | int,
                 actor="svc:av1-autopilot", refresh=meta.get("refresh") or None,
                 avoid_lanes=budget.full_lanes())
         except enc.GateError as exc:
-            await remember_gate_skip(ctx, path, exc, diag_left)
+            wide = await remember_gate_skip(ctx, path, exc, diag)
             skipped += 1
             if exc.code == "LANE_FULL":
                 budget.refused(exc.lane)
                 continue
-            if exc.code in ("ENCODER_UNAVAILABLE", "EMERGENCY_STOP", "QUARANTINE_FULL"):
+            if wide or exc.code in STOP_CODES:
+                diag["stop"] = True
                 break
             continue
+        diag["streak"].clear()
         link_plan_items(ctx, path, job)
         if job.get("status") != "skipped":
             done += 1
@@ -759,26 +922,40 @@ EMPTY_STATE = "encoding_autopilot_empty_rounds"
 GLOBAL_SKIPS = ("LANE_FULL", "EMERGENCY_STOP", "QUARANTINE_FULL", "ENCODER_UNAVAILABLE")
 
 
+ROUND_BUSY = "er loopt al een autopilotronde"
+
+
 async def run_round(ctx: AppContext) -> dict[str, Any]:
-    """Eén ronde plus de meldingen die erbij horen (onleesbare bestanden, lege rondes)."""
-    result = await tick(ctx)
-    try:
-        notify_unreadable(ctx)
-        watch_empty_rounds(ctx, result)
-    except Exception:  # noqa: BLE001 - een melding mag de ronde nooit laten mislukken
-        LOGGER.exception("autopilotmeldingen mislukt")
-    return result
+    """Eén ronde plus de meldingen die erbij horen (onleesbare bestanden, lege rondes).
+    Nooit twee rondes tegelijk (lus, 'Nu proberen', 'Opnieuw aanbieden'): de baangrenzen
+    gelden per ronde."""
+    lock = ctx.services.setdefault("encoding_autopilot_round_lock", asyncio.Lock())
+    if lock.locked():
+        return {"submitted": 0, "waiting": ROUND_BUSY}
+    async with lock:
+        result = await tick(ctx)
+        try:
+            notify_unreadable(ctx, result)
+            watch_empty_rounds(ctx, result)
+        except Exception:  # noqa: BLE001 - een melding mag de ronde nooit laten mislukken
+            LOGGER.exception("autopilotmeldingen mislukt")
+        return result
 
 
-def notify_unreadable(ctx: AppContext) -> int:
+def notify_unreadable(ctx: AppContext, result: dict[str, Any] | None = None) -> int:
     """Eén gegroepeerde melding met alle onleesbare bestanden en hun diagnose; bijgewerkt als
-    de lijst verandert, vanzelf opgelost als de lijst leeg is."""
+    de lijst verandert, vanzelf opgelost als de lijst leeg is. Stopte de ronde vroeg
+    (``result`` zonder 'complete'), dan zijn verlopen paden niet opnieuw geprobeerd: de
+    melding blijft dan staan."""
     from mediaguard.api.system import notify, resolve_notifications
 
     rows = sorted((r for r in _active_skips(ctx) if r["code"] == "UNREADABLE_SOURCE"),
                   key=lambda r: str(r["path"]))
     state_key = "encoding_autopilot_unreadable"
     paths = [str(r["path"]) for r in rows]
+    if not rows and result is not None and not result.get("complete") \
+            and (ctx.state_get(state_key, {}) or {}).get("paths"):
+        return 0
     if not rows:
         resolve_notifications(ctx, UNREADABLE_KEY)
         ctx.state_set(state_key, {"paths": []})
@@ -809,14 +986,19 @@ def plan_breakdown(ctx: AppContext) -> dict[str, Any]:
     skips = {str(r["path"]): r for r in _active_skips(ctx)}
     watched = watched_paths(ctx)
     failing = [str(r["path"]) for r in probe.status(ctx)["failing"]]
-    counts = dict.fromkeys(("klaar", "afgekeurd", "bezig", "backoff", "onleesbaar", "poort",
-                            "bekeken", "schrijftest", "kandidaat"), 0)
+    counts: dict[str, int] = dict.fromkeys(
+        ("klaar", "afgekeurd", "bezig", "baan_vol", "backoff", "onleesbaar", "poort",
+         "bekeken", "schrijftest", "kandidaat"), 0)
     earliest: str | None = None
     for path in {str(r["path"]) for r in _plan_rows(ctx)}:
         st = states.get(path) or {}
         state, skip, when = st.get("state"), skips.get(path), None
         if state in ("done", "permanent", "busy"):
             counts[{"done": "klaar", "permanent": "afgekeurd", "busy": "bezig"}[state]] += 1
+            continue
+        if skip is not None and skip["code"] in GLOBAL_SKIPS:
+            # baan vol, encoder weg of noodstop: wacht op ruimte, geen blokkade van het bestand
+            counts["baan_vol"] += 1
             continue
         if skip is not None:
             counts["onleesbaar" if skip["code"] == "UNREADABLE_SOURCE" else "poort"] += 1
@@ -832,7 +1014,8 @@ def plan_breakdown(ctx: AppContext) -> dict[str, Any]:
             counts["kandidaat"] += 1
         if when and (earliest is None or when < earliest):
             earliest = when
-    open_ = sum(v for k, v in counts.items() if k not in ("klaar", "afgekeurd", "bezig"))
+    open_ = sum(v for k, v in counts.items()
+                if k not in ("klaar", "afgekeurd", "bezig", "baan_vol"))
     return {"open": open_, "counts": counts, "earliest_retry_after": earliest}
 
 
@@ -855,6 +1038,8 @@ def _cause_nl(info: dict[str, Any]) -> str:
         parts.append(f"{c['kandidaat']} zonder bekende reden")
     if c["afgekeurd"]:
         parts.append(f"daarnaast {c['afgekeurd']} definitief afgekeurd")
+    if c.get("baan_vol"):
+        parts.append(f"daarnaast {c['baan_vol']} wachten op een volle baan of de encoder")
     text = "; ".join(parts) or "geen open items"
     if info.get("earliest_retry_after"):
         text += f". Vroegste volgende poging: {time_nl(info['earliest_retry_after'])}"
@@ -868,6 +1053,9 @@ def watch_empty_rounds(ctx: AppContext, result: dict[str, Any]) -> bool:
 
     found = sum(int(result.get(k) or 0) for k in ("candidates", "submitted", "retried"))
     if result.get("waiting") and not found:
+        if result["waiting"] == "uitgeschakeld":  # zie blocked_reason: oude melding weg
+            ctx.state_set(EMPTY_STATE, {"rounds": 0})
+            resolve_notifications(ctx, EMPTY_KEY)
         return False  # uitgeschakeld, noodstop, encoder vol: geen lege ronde
     info = plan_breakdown(ctx) if not found else {"open": 0}
     if found or not info["open"]:
@@ -926,6 +1114,11 @@ def overview(ctx: AppContext, limit: int = 500) -> dict[str, Any]:
 def requeue_paths(ctx: AppContext, paths: list[str], *, actor: str) -> dict[str, Any]:
     """'Opnieuw aanbieden': backoff, definitieve afkeuring en poortweigering vergeten en open
     planitems weer op 'planned'. De eerstvolgende ronde (of het plan) biedt ze aan."""
+    with ctx.db.transaction():  # alles of niets: markering, skips, planitems en audit samen
+        return _requeue(ctx, paths, actor)
+
+
+def _requeue(ctx: AppContext, paths: list[str], actor: str) -> dict[str, Any]:
     from mediaguard.db import dumps
 
     states = retry_states(ctx)
@@ -958,6 +1151,11 @@ def requeue_paths(ctx: AppContext, paths: list[str], *, actor: str) -> dict[str,
                          "attempts": st.get("attempts")},
               new_value={"plan_items": reopened})
         done.append({"path": path, "previous_code": st.get("code"), "plan_items": reopened})
+    # opschonen (K4): een markering zonder jobs meer op of onder haar id telt nergens meer
+    for path, mark in list(marks.items()):
+        if ctx.db.fetch_one("SELECT 1 AS x FROM encoding_jobs WHERE source_path=? AND id<=? "
+                            "LIMIT 1", (path, int(mark or 0))) is None:
+            del marks[path]
     ctx.state_set(REQUEUE_KEY, marks)
     return {"requeued": len(done), "items": done, "skipped": skipped}
 
@@ -972,7 +1170,9 @@ async def _loop(ctx: AppContext) -> None:
         next_at = (datetime.now(UTC) + timedelta(minutes=minutes)).isoformat(timespec="seconds")
         try:
             result = await run_round(ctx)
-            ctx.state_set("encoding_autopilot", {**result, "at": utcnow(), "next_at": next_at})
+            if result.get("waiting") != ROUND_BUSY:  # de lopende ronde legt zelf vast
+                ctx.state_set("encoding_autopilot",
+                              {**result, "at": utcnow(), "next_at": next_at})
             taskwatch.ok(ctx, "av1_autopilot")
         except Exception as exc:  # noqa: BLE001 - lus nooit laten sterven
             LOGGER.exception("AV1-autopilot mislukt")
@@ -1003,9 +1203,10 @@ async def shutdown(ctx: AppContext) -> None:
 @router.get("")
 def status(_: Principal = Depends(require_viewer),
            ctx: AppContext = Depends(get_app_context)) -> dict[str, Any]:
-    skips = ctx.db.fetch_dicts(
-        "SELECT path, code, reason_nl, retry_after FROM encoding_autopilot_skips WHERE "
-        "retry_after>? ORDER BY updated_at DESC LIMIT 100", (utcnow(),))
+    # zelfde grens als de autopilot: oude 30-dagenrijen (1.4.9) tellen niet meer (K5)
+    skips = [{k: r[k] for k in ("path", "code", "reason_nl", "retry_after")}
+             for r in sorted(_active_skips(ctx), key=lambda r: str(r["updated_at"]),
+                             reverse=True)[:100]]
     budget = lanes.LaneBudget.load(ctx)
     return {"enabled": bool(ctx.config.value("encoding.autopilot_enabled")),
             "blocked": blocked_reason(ctx), "in_flight": _in_flight(ctx),
@@ -1020,7 +1221,8 @@ def status(_: Principal = Depends(require_viewer),
 async def run_now(principal: Principal = Depends(require_operator),
                   ctx: AppContext = Depends(get_app_context)) -> dict[str, Any]:
     result = await run_round(ctx)
-    ctx.state_set("encoding_autopilot", {**result, "at": utcnow(), "by": principal.actor})
+    if result.get("waiting") != ROUND_BUSY:
+        ctx.state_set("encoding_autopilot", {**result, "at": utcnow(), "by": principal.actor})
     return result
 
 
@@ -1041,9 +1243,13 @@ def backoff(limit: int = Query(500, ge=1, le=5000), _: Principal = Depends(requi
 async def requeue(body: RequeueBody, principal: Principal = Depends(require_operator),
                   ctx: AppContext = Depends(get_app_context)) -> dict[str, Any]:
     """Eén of meer bestanden opnieuw aanbieden; met ``run_now`` meteen een ronde."""
-    result = requeue_paths(ctx, body.paths, actor=principal.actor)
+    # tot 500 paden: buiten de event loop (eigen transactie, gewone wachttijden van de facade)
+    result = await taskwatch.off_loop(functools.partial(
+        requeue_paths, ctx, body.paths, actor=principal.actor))
     if body.run_now and result["requeued"]:
         round_ = await run_round(ctx)
-        ctx.state_set("encoding_autopilot", {**round_, "at": utcnow(), "by": principal.actor})
+        if round_.get("waiting") != ROUND_BUSY:
+            ctx.state_set("encoding_autopilot",
+                          {**round_, "at": utcnow(), "by": principal.actor})
         result["round"] = round_
     return result

@@ -4,7 +4,7 @@ import { RotateCcw } from "lucide-react";
 import { useState } from "react";
 
 import { folderOf } from "@/components/av1/use-encoder";
-import { Button, Card, StatusChip } from "@/components/mg/primitives";
+import { Button, Card, InlineState, StatusChip } from "@/components/mg/primitives";
 import { useToast } from "@/components/mg/toast";
 import { api } from "@/lib/api/client";
 import type { AutopilotBackoff, AutopilotBackoffItem, AutopilotRequeueResult } from "@/lib/api/contracts";
@@ -22,7 +22,16 @@ export function AutopilotBackoffCard() {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [pending, setPending] = useState<string | null>(null);
   const data = res.data;
+  if (!data && res.error) {
+    return (
+      <Card title={t("av1.backoff.title")} id="autopilot-backoff">
+        <InlineState tone="unknown" role="alert">{t("av1.backoff.loadError", { message: res.error.message })}</InlineState>
+      </Card>
+    );
+  }
   if (!data || data.total === 0) return null;
+  // één actie tegelijk: elke knop en keuze is vergrendeld zolang er een verzoek loopt (N5)
+  const busy = pending !== null;
   const operator = can("operator");
   const rows = data.items;
   const allChosen = rows.length > 0 && rows.every((i) => selected.has(i.path));
@@ -57,14 +66,14 @@ export function AutopilotBackoffCard() {
       {selected.size && operator ? (
         <div className="bulkbar" role="toolbar" aria-label={t("av1.queue.selected", { count: selected.size })}>
           <strong>{t("av1.queue.selected", { count: selected.size })}</strong>
-          <Button size="sm" icon={RotateCcw} pending={pending === "bulk"} onClick={() => void requeue("bulk", [...selected])}>{t("av1.backoff.requeueMany", { count: selected.size })}</Button>
+          <Button size="sm" icon={RotateCcw} pending={pending === "bulk"} disabled={busy} onClick={() => void requeue("bulk", [...selected])}>{t("av1.backoff.requeueMany", { count: selected.size })}</Button>
         </div>
       ) : null}
       <div className="table-wrap">
         <table className="table">
           <thead>
             <tr>
-              <th style={{ width: 52 }}>{operator ? <label className="check-hit"><input type="checkbox" className="check" aria-label={t("av1.queue.selectAll")} checked={allChosen} onChange={() => setSelected(allChosen ? new Set() : new Set(rows.map((i) => i.path)))} /></label> : null}</th>
+              <th style={{ width: 52 }}>{operator ? <label className="check-hit"><input type="checkbox" className="check" aria-label={t("av1.queue.selectAll")} disabled={busy} checked={allChosen} onChange={() => setSelected(allChosen ? new Set() : new Set(rows.map((i) => i.path)))} /></label> : null}</th>
               <th>{t("av1.queue.file")}</th>
               <th className="hide-md">{t("av1.queue.reason")}</th>
               <th className="num hide-md">{t("av1.backoff.attempts")}</th>
@@ -75,12 +84,12 @@ export function AutopilotBackoffCard() {
           <tbody>
             {rows.map((i) => (
               <tr key={i.path} aria-selected={selected.has(i.path)}>
-                <td>{operator ? <label className="check-hit"><input type="checkbox" className="check" aria-label={t("av1.backoff.select", { title: i.title })} checked={selected.has(i.path)} onChange={() => toggle(i.path)} /></label> : null}</td>
+                <td>{operator ? <label className="check-hit"><input type="checkbox" className="check" aria-label={t("av1.backoff.select", { title: i.title })} disabled={busy} checked={selected.has(i.path)} onChange={() => toggle(i.path)} /></label> : null}</td>
                 <td><div className="cell-file"><strong title={i.path}>{i.title}</strong><span title={folderOf(i.path)}>{folderOf(i.path)}</span><div className="show-md" style={{ marginTop: 6 }}>{chip(i)} <span className="t-3" style={{ fontSize: 14 }}>{i.reason_nl}</span></div></div></td>
                 <td className="hide-md" style={{ maxWidth: 420 }}><div className="stack-sm" style={{ gap: 4 }}>{chip(i)}<span className="t-2" style={{ fontSize: 14 }} title={i.code}>{i.reason_nl}</span></div></td>
                 <td className="num hide-md">{num(i.attempts)}</td>
                 <td className="hide-md">{i.permanent ? t("av1.backoff.never") : dateTime(i.retry_after)}</td>
-                <td>{operator ? <Button size="sm" variant="ghost" icon={RotateCcw} pending={pending === i.path} onClick={() => void requeue(i.path, [i.path])}>{t("av1.backoff.requeue")}</Button> : null}</td>
+                <td>{operator ? <Button size="sm" variant="ghost" icon={RotateCcw} pending={pending === i.path} disabled={busy} onClick={() => void requeue(i.path, [i.path])}>{t("av1.backoff.requeue")}</Button> : null}</td>
               </tr>
             ))}
           </tbody>

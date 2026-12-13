@@ -654,6 +654,9 @@ async def submit(ctx: AppContext, *, path: str, instance_id: str | None = None,
     _update(ctx, job_id, encoder_job_id=str(resp.get("job_id")), status="queued",
             correlation_id=f"mg-enc-{job_id}",
             lane=lane if lane in lanes.LANES else None)
+    if not trial:
+        # ingediend: een eerdere poortweigering (en haar verdubbelende teller) geldt niet meer
+        ctx.db.execute("DELETE FROM encoding_autopilot_skips WHERE path=?", (path,))
     audit(ctx.db, actor=actor, action="encoding.submit", target_type=media_kind or "file",
           target_id=provider_id, instance_id=instance_id,
           new_value={"job_id": job_id, "trial_only": trial, "dv_mode": pol.get("dv_mode")})
@@ -680,14 +683,16 @@ async def cancel(ctx: AppContext, job_id: int, actor: str) -> dict[str, Any]:
             enc = {"status": "cancelled"}
         if str(enc.get("status") or "") not in ("cancelled", "failed", "rejected",
                                                 "skipped"):
-            _update(ctx, job_id, error="Annuleren gevraagd; de encoder stopt de lopende stap")
+            asked = "Annuleren gevraagd door MediaGuard" if actor.startswith("svc:") \
+                else "Annuleren gevraagd"
+            _update(ctx, job_id, error=f"{asked}; de encoder stopt de lopende stap")
             audit(ctx.db, actor=actor, action="encoding.cancel_requested",
                   target_type="encoding_job", target_id=job_id,
                   instance_id=job["instance_id"])
             return get_job(ctx, job_id) or {}
-    from mediaguard.encoding.autopilot import USER_CANCEL
+    from mediaguard.encoding.autopilot import SYSTEM_CANCEL, USER_CANCEL
 
-    reason = USER_CANCEL if not actor.startswith("svc:") else "geannuleerd door MediaGuard"
+    reason = USER_CANCEL if not actor.startswith("svc:") else SYSTEM_CANCEL
     _update(ctx, job_id, status="cancelled", error=reason)
     audit(ctx.db, actor=actor, action="encoding.cancel", target_type="encoding_job",
           target_id=job_id, instance_id=job["instance_id"])
@@ -825,6 +830,15 @@ async def sync_job(ctx: AppContext, job_id: int) -> dict[str, Any]:
     if est in ("failed", "skipped", "cancelled", "rejected", "committed"):
         # MG-146: een eindtoestand van de engine; anders bleef de job op 'queued' een
         # baanplek bezetten.
+        if est == "cancelled" and not fields["error"]:
+            # de engine geeft bij 'afgebroken' geen reden: de lokale niet wissen, en een
+            # gevraagde annulering is een keuze van de gebruiker (nooit automatisch herkansen)
+            from mediaguard.encoding.autopilot import SYSTEM_CANCEL, USER_CANCEL
+
+            local = str(job.get("error") or "")
+            fields["error"] = (SYSTEM_CANCEL if local.startswith("Annuleren gevraagd door")
+                               else USER_CANCEL if local.startswith("Annuleren gevraagd")
+                               else local or None)
         _update(ctx, job_id, status=est, **fields)
         return get_job(ctx, job_id) or {}
     if est != "awaiting_commit":

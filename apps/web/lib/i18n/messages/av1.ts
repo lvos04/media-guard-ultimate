@@ -224,6 +224,7 @@ export const nl = {
   "av1.backoff.requeued": "{count} opnieuw aangeboden, {skipped} overgeslagen",
   "av1.backoff.select": "{title} selecteren",
   "av1.backoff.truncated": "{shown} van {total} getoond",
+  "av1.backoff.loadError": "Lijst niet beschikbaar: {message}",
 
   // job-detail
   "av1.job.title": "Job #{id}",
