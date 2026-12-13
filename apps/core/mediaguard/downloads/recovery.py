@@ -26,8 +26,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import time
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from mediaguard import emergency, taskwatch
@@ -45,6 +45,9 @@ SETTLE = timedelta(hours=1)          # Sonarr/Radarr eerst zelf laten importeren
 HISTORY_DAYS = 30
 MAX_ATTEMPTS = 2
 FINAL = ("imported", "not_recoverable")
+# hele ronde hooguit zo lang (overschrijfbaar via ctx.services voor tests); daarna stopt de
+# ronde netjes en bewaart de tussenstand
+RECOVERY_ROUND_TIMEOUT_S = 120.0
 
 
 class _All(set[str]):
@@ -180,15 +183,27 @@ async def _owner(ctx: AppContext, item: ClientItem, by_id: dict[str, dict[str, A
     return chosen, f"gekozen door {dec.by}: {dec.reason_nl}"
 
 
-def _from_trash(ctx: AppContext, path: str) -> tuple[bool, str]:
-    """Download die de opruimer al in de prullenbak zette: terugzetten."""
+def _trash_row(ctx: AppContext, path: str) -> dict[str, Any] | None:
     from mediaguard.downloads import janitor
 
-    row = next(janitor.stored_trash(ctx, original_path=path), None)
+    return next(janitor.stored_trash(ctx, original_path=path), None)
+
+
+async def _from_trash(ctx: AppContext, path: str, *, timeout_s: float | None = None,
+                      deadline: float | None = None) -> tuple[bool, str]:
+    """Download die de opruimer al in de prullenbak zette: terugzetten. Hangt of faalt de
+    prullenbak, dan ``OSError``/``PathTimeout`` (overslaan, niets vastleggen)."""
+    from mediaguard.downloads import janitor
+    from mediaguard.downloads import paths as P
+
+    row = await asyncio.to_thread(P.run, _trash_row, ctx, path, timeout=timeout_s,
+                                  deadline=deadline)
     if row is None:
         return False, "bestanden bestaan niet meer"
+    # eerst een begrensde blik; het terugzetten zelf (slot + verplaatsen) nooit loslaten
+    await asyncio.to_thread(P.exists, row["trash_path"], timeout=timeout_s, deadline=deadline)
     try:
-        janitor.restore(ctx, int(row["id"]), actor=ACTOR)
+        await asyncio.to_thread(janitor.restore, ctx, int(row["id"]), actor=ACTOR)
     except (ValueError, OSError, KeyError) as exc:
         return False, f"terugzetten uit de prullenbak mislukt: {exc}"
     return True, "uit de prullenbak teruggezet"
@@ -250,26 +265,34 @@ async def run_once(ctx: AppContext) -> dict[str, Any]:
     from mediaguard.api.system import notify
     from mediaguard.audit import audit
     from mediaguard.downloads import janitor
+    from mediaguard.downloads import paths as P
     from mediaguard.wanted.stuck import permanently_refused
 
     if not bool(ctx.config.value("downloads.recovery_enabled")):
         return {"skipped": "uitgeschakeld"}
     if emergency.skip(ctx, "downloadherstel"):
         return emergency.skipped("downloadherstel")
-    snap, _clients = await janitor.gather(ctx, managed_override=_All())
-    with contextlib.suppress(Exception):
-        for c in ctx.services.pop("_janitor_open", []) or []:
-            await c.__aexit__(None, None, None)
+    timeout_s = ctx.services.get("download_path_timeout_s")
+    snap, clients = await janitor.gather(ctx, managed_override=_All())
+    await janitor.close_clients(clients)  # eigen clients, op deze (ronde)loop; niet meer nodig
     by_id, by_title, imported, queued = await _grabs(ctx)
+    # de itemdeadline start pas na het netwerkwerk: een trage historie verdringt de items niet
+    deadline = time.monotonic() + float(ctx.services.get("download_recovery_round_timeout_s")
+                                        or RECOVERY_ROUND_TIMEOUT_S)
     refused = refused_ids(ctx)  # één keer per ronde, niet per item
     state = _state(ctx)
     items: dict[str, Any] = dict(state.get("items") or {})
     now = datetime.now(UTC)
     newly_imported: list[str] = []
     newly_failed: list[str] = []
+    item_issues: list[dict[str, str]] = []
+    round_timed_out = False
     for it in snap.items:
         if emergency.active(ctx):
             break  # noodstop tijdens de ronde: niets meer terugzetten of importeren
+        if time.monotonic() >= deadline:
+            round_timed_out = True
+            break
         key = it.id.upper()
         entry = dict(items.get(key) or {})
         if key in imported:
@@ -312,8 +335,20 @@ async def run_once(ctx: AppContext) -> dict[str, Any]:
             newly_failed.append(f"{it.name} (Sonarr/Radarr weigert)")
             items[key] = entry
             continue
-        if not it.path or not Path(it.path).exists():
-            ok, why = _from_trash(ctx, it.path or "")
+        if any(P.under(it.path, r) for r in snap.skipped_roots):
+            continue  # downloadmap hing of was onbereikbaar: volgende ronde opnieuw
+        try:
+            present = bool(it.path) and await asyncio.to_thread(
+                P.exists, it.path or "", timeout=timeout_s, deadline=deadline)
+            ok, why = (True, "") if present else await _from_trash(
+                ctx, it.path or "", timeout_s=timeout_s, deadline=deadline)
+        except P.RoundLimit:
+            round_timed_out = True  # rest volgende ronde
+            break
+        except OSError as exc:  # hangt/onbereikbaar (EACCES, ESTALE, EIO): niets vastleggen
+            P.note(item_issues, it.path or "", exc)
+            continue
+        if not present:
             if not ok:
                 entry.update(status="not_recoverable", reason_nl=why, name=it.name, at=utcnow())
                 newly_failed.append(f"{it.name} ({why})")
@@ -343,8 +378,20 @@ async def run_once(ctx: AppContext) -> dict[str, Any]:
     # beperken in omvang: nieuwste 2000
     if len(items) > 2000:
         items = dict(sorted(items.items(), key=lambda kv: kv[1].get("at") or "")[-2000:])
+    errors = list(snap.errors)
+    for i in item_issues:
+        snap.unrecognized.append(i)
+        errors.append(f"Download {i['path']} overgeslagen: {i['reason']}")
+    if round_timed_out:
+        limit = ctx.services.get("download_recovery_round_timeout_s") or RECOVERY_ROUND_TIMEOUT_S
+        LOGGER.warning("downloadherstel: rondemaximum van %ss bereikt; rest volgende ronde", limit)
+        errors.append(f"Rondemaximum van {float(limit):g} s bereikt; de overige downloads "
+                      "volgen in de volgende ronde")
+    if item_issues:
+        janitor._notify_path_issues(ctx, janitor.Snapshot([], [], [], unrecognized=item_issues))
     result = {"checked_at": utcnow(), "imported": newly_imported, "not_recoverable": newly_failed,
-              "path_issues": snap.unrecognized, "errors": snap.errors[:20]}
+              "path_issues": snap.unrecognized, "errors": errors[:20],
+              "round_timed_out": round_timed_out}
     ctx.state_set(STATE_KEY, {**state, "items": items, "last": result})
     if newly_imported or newly_failed:
         parts = []
@@ -403,7 +450,8 @@ def recovery_status(_: Principal = Depends(require_viewer),
 async def recovery_run(_: Principal = Depends(require_operator),
                        ctx: AppContext = Depends(get_app_context)) -> dict[str, Any]:
     emergency.require_clear(ctx, "downloadherstel")
-    return await run_once(ctx)
+    result: dict[str, Any] = await taskwatch.off_loop(run_once, ctx)
+    return result
 
 
 # -- achtergrond -----------------------------------------------------------------------------
@@ -420,7 +468,8 @@ async def _loop(ctx: AppContext) -> None:
     await asyncio.sleep(120)
     while True:
         try:
-            await run_once(ctx)
+            # rondewerk nooit op de event loop van de kern (incident 12 dec: API bevroren)
+            await taskwatch.off_loop(run_once, ctx)
             taskwatch.ok(ctx, "download_recovery")
         except Exception as exc:  # noqa: BLE001 - achtergrondtaak mag nooit stoppen
             LOGGER.exception("downloadherstel mislukt")

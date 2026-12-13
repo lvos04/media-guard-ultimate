@@ -257,6 +257,9 @@ class SchemaRecovery:
                             else JSONResponse({"detail": BUSY_NL}, status_code=503))
                     await busy(scope, receive, send)
                     return
+            elif scope["path"].rstrip("/") in ("/healthz", "/readyz"):
+                # gezondheid: geen I/O hier; /readyz controleert het schema zelf binnen zijn budget
+                recovery = self.database.read_only
             else:
                 recovery = await run_in_threadpool(self.database.check_schema)
         except (sqlite3.OperationalError, DbError) as exc:

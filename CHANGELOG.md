@@ -1,5 +1,44 @@
 # Changelog
 
+## 1.4.10 — 2026-12-12
+
+- **Een hangende downloadmap bevriest MediaGuard niet meer.** Op 12 december hing de kern ruim
+  40 s: het downloadherstel doorzocht `/data` synchroon op de event loop terwijl een share niet
+  reageerde, waardoor alle `/api/v1/*`-verzoeken 502 gaven en de webinterface overal "Onbekend"
+  toonde. Elke blik op het bestandssysteem bij het vertalen van downloadpaden (map bestaat?,
+  maplijst, items tellen, download aanwezig?, prullenbak aanwezig?) draait nu in een eigen
+  werkdraad met een harde wachttijd van 5 s per pad (gemeten vanaf het moment dat de draad
+  start) en 30 s per vertaalronde. Het terugzetten uit de prullenbak zelf draait daarna in een
+  werkdraad waarop de ronde wacht, zodat een verplaatsing nooit half wordt losgelaten. De
+  downloads van één herstelronde worden hooguit 120 s verwerkt (gerekend vanaf na het ophalen van
+  de Sonarr/Radarr-historie); de tussenstand blijft bewaard. Hooguit 8 werkdraden tegelijk, en
+  per hangende mount (NFS/SMB-share uit `/proc/self/mountinfo`) hooguit één: zolang die draad
+  niet terug is, worden alle paden op die share direct overgeslagen, zodat gezonde shares en
+  downloads gewoon doorgaan. Het zoeken onder `/data` slaat de bibliotheekmappen over (een
+  downloadmap daarin wordt toch geweigerd; een basismap zelf wordt nooit overgeslagen, en vindt
+  het zoeken niets, dan volgt één poging zonder overslaan) en stopt na 5000 mappen; dat staat dan
+  ook in de melding. Een losse submap zonder leesrecht wordt tijdens het zoeken stil
+  overgeslagen.
+- **Overslaan en melden in plaats van wachten.** Een pad dat niet op tijd antwoordt of
+  onbereikbaar is (gestopte app, hangende NFS/SMB-share, rechtenfout `EACCES`, verlopen
+  NFS-handle `ESTALE`, `EIO`) wordt overgeslagen; de overige downloads gaan gewoon door. Alleen
+  een pad dat echt niet bestaat telt als "bestaat niet". Een share met een time-out wordt
+  5 minuten direct overgeslagen. Het pad en de reden staan in het logboek, bij het downloadherstel
+  (`path_issues`, `errors`) en in het opruimrapport, en er komt één samengevoegde melding
+  "Downloadmap reageert niet". Paden die alleen door het rondemaximum niet meer aan de beurt
+  kwamen, krijgen de soort `round_limit` en geven die melding niet. Downloads onder een
+  overgeslagen map (zowel het pad van de downloadclient als het vertaalde lokale pad) worden die
+  ronde niet aangeraakt: niet weggegooid en niet als "niet te herstellen" vastgelegd.
+- **Herstelronde buiten de event loop.** De achtergrondlus en de handmatige start
+  (`POST /api/v1/downloads/recovery/run`) draaien de ronde via de vaste rondedraad
+  (`taskwatch.off_loop`). Opruimer en herstel sluiten elk hun eigen qBittorrent-verbindingen op
+  hun eigen event loop. Het plannen van de opruimer wacht hooguit 10 minuten op de downloadmappen
+  en haalt dan niets weg.
+- **Gezondheidscontrole los van achtergrondtaken.** `/healthz` doet geen I/O: het leest alleen de
+  bekende alleen-lezen-stand en antwoordt direct op de event loop. `/readyz` leest de
+  meegeleverde migraties één keer en doet de schemacontrole en de migratiecontrole samen op een
+  eigen minipool van twee draden binnen één grens van 2 s, los van de gewone threadpool.
+
 ## 1.4.9 — 2026-12-12
 
 - **Geen vals conflict meer na een herstart of stroomstoring.** ZFS geeft een dataset na elke
