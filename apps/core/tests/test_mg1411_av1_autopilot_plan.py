@@ -52,8 +52,8 @@ def setup(client, ctx, tmp_path):
     return fake, tmp_path
 
 
-def _file(fake, tmp_path, name, *, readable=True):
-    p = tmp_path / "films" / f"{name}.mkv"
+def _file(fake, tmp_path, name, *, readable=True, folder="films"):
+    p = tmp_path / folder / f"{name}.mkv"
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_bytes(SRC)
     if readable:
@@ -666,7 +666,7 @@ async def test_n2_resubmit_never_stats_on_the_event_loop(ctx, setup, monkeypatch
     assert not fake.jobs  # deze ronde niet; geen fout, geen skip
 
 
-async def test_n1_encoder_wide_probe_failure_is_not_a_broken_file(ctx, setup, monkeypatch):
+async def test_n1_encoder_only_unreadable_is_not_a_broken_file(ctx, setup, monkeypatch):
     fake, tmp = setup
     _fake_ffprobe(monkeypatch, tmp, 0, "video")  # core leest de bestanden prima
     plan = _plan(ctx)
@@ -676,14 +676,17 @@ async def test_n1_encoder_wide_probe_failure_is_not_a_broken_file(ctx, setup, mo
     result = await autopilot.run_round(ctx)
     rows = ctx.db.fetch_dicts("SELECT path, code, reason_nl, retry_after, updated_at FROM "
                               "encoding_autopilot_skips")
-    # de ronde stopte bij het eerste bestand: geen reeks bestanden met 24 u → 7 d backoff
-    assert len(rows) == 1 and rows[0]["code"] == "ENCODER_UNAVAILABLE"
+    # één bestand gediagnosticeerd, de rest van die map deze ronde overgeslagen; geen reeks
+    # bestanden met 24 u → 7 d backoff en geen stop van de hele ronde
+    assert len(rows) == 1 and rows[0]["code"] == autopilot.ENCODER_UNREADABLE
     assert autopilot.ENCODER_SIDE in rows[0]["reason_nl"] and "(poging" not in rows[0]["reason_nl"]
     wait = (datetime.fromisoformat(rows[0]["retry_after"])
             - datetime.fromisoformat(rows[0]["updated_at"]))
-    assert wait <= timedelta(minutes=15)
-    assert result["submitted"] == 0 and not result.get("complete")
-    assert autopilot.overview(ctx)["unreadable"] == 0  # geen melding over 'kapotte' bestanden
+    assert wait <= timedelta(hours=1)
+    assert result["submitted"] == 0 and result["complete"]
+    # zichtbaar als onleesbaar (voor de encoder), niet als 'baan vol'
+    assert autopilot.overview(ctx)["unreadable"] == 1
+    assert autopilot.plan_breakdown(ctx)["counts"]["encoder_onleesbaar"] == 1
     # encoder hersteld: na de korte wachttijd gaat alles gewoon door (en de skip verdwijnt, K9)
     for p in paths:
         fake.add_source(Path(p), codec="hevc", height=2160)
@@ -696,7 +699,9 @@ async def test_n1_encoder_wide_probe_failure_is_not_a_broken_file(ctx, setup, mo
 async def test_n1_streak_of_undiagnosable_unreadables_stops_the_round(ctx, setup, monkeypatch):
     fake, tmp = setup
     plan = _plan(ctx)
-    bad = [_file(fake, tmp, f"onbekend{i}-gpu", readable=False) for i in range(5)]
+    # drie mappen; uit één map telt een reeks niet als encoderbreed (B3)
+    bad = [_file(fake, tmp, f"onbekend{i}-gpu", readable=False, folder=f"map{i % 3}")
+           for i in range(5)]
     for i, p in enumerate(bad):
         _item(ctx, plan, p, n=i + 1)
     good = _file(fake, tmp, "achteraan-gpu")
@@ -711,6 +716,100 @@ async def test_n1_streak_of_undiagnosable_unreadables_stops_the_round(ctx, setup
     assert {r["code"] for r in rows} == {"ENCODER_UNAVAILABLE"}
     assert not any("(poging" in r["reason_nl"] for r in rows)
     assert not fake.jobs  # gestopt: niet doorgegaan alsof de encoder werkt
+
+
+def _shift(ctx, minutes):
+    """Tijd laten verstrijken: alle poortweigeringen ``minutes`` naar het verleden."""
+    for r in ctx.db.fetch_dicts("SELECT path, retry_after, updated_at FROM "
+                                "encoding_autopilot_skips"):
+        back = [(datetime.fromisoformat(r[k]) - timedelta(minutes=minutes))
+                .isoformat(timespec="seconds") for k in ("retry_after", "updated_at")]
+        ctx.db.execute("UPDATE encoding_autopilot_skips SET retry_after=?, updated_at=? "
+                       "WHERE path=?", (*back, r["path"]))
+
+
+def _map_a_first(ctx, fake, tmp, monkeypatch, n_a):
+    """Map A vooraan (encoder leest hem niet, core wel), map B gewoon leesbaar."""
+    _fake_ffprobe(monkeypatch, tmp, 0, "codec_type=video")
+    plan = _plan(ctx)
+    a = [_file(fake, tmp, f"a{i}-gpu", readable=False, folder="mapA") for i in range(n_a)]
+    b = [_file(fake, tmp, f"b{i}-gpu", folder="mapB") for i in range(3)]
+    for i, p in enumerate(a):
+        _item(ctx, plan, p, n=i + 1)
+    for i, p in enumerate(b):
+        _item(ctx, plan, p, n=100 + i)
+    ctx.db.execute("UPDATE optimization_items SET est_saving_bytes=est_saving_bytes+10000000000 "
+                   "WHERE path LIKE '%mapA%'")
+    return a, b
+
+
+async def test_b3_one_map_unreadable_for_encoder_never_stalls_other_maps(client, ctx, setup,
+                                                                          monkeypatch):
+    fake, tmp = setup
+    a, b = _map_a_first(ctx, fake, tmp, monkeypatch, 3)
+    result = await autopilot.run_round(ctx)  # ronde 1 (interval 10 min)
+    assert {j["request"]["source_path"] for j in fake.jobs.values()} == set(b)
+    assert result["submitted"] == 3 and result["complete"]
+    skip = ctx.db.fetch_dicts("SELECT path, code FROM encoding_autopilot_skips")
+    assert skip == [{"path": a[0], "code": autopilot.ENCODER_UNREADABLE}]
+    # zichtbaar: melding, backofflijst en planitem met de actuele reden
+    note = ctx.db.fetch_one("SELECT body, resolved_at FROM notifications WHERE dedupe_key=?",
+                            (autopilot.UNREADABLE_KEY,))
+    assert note["resolved_at"] is None
+    assert "onleesbaar voor de encoder, wel voor MediaGuard (mount, mediaroots of rechten van " \
+        "de encoder controleren)" in note["body"] and "a0-gpu.mkv" in note["body"]
+    view = client.get("/api/v1/encoding/autopilot/backoff").json()
+    assert view["unreadable"] == 1 and view["items"][0]["path"] == a[0]
+    assert view["items"][0]["code"] == autopilot.ENCODER_UNREADABLE
+    item = ctx.db.fetch_one("SELECT status, result_json FROM optimization_items WHERE path=?",
+                            (a[0],))
+    assert item["status"] == "encode_skipped"
+    assert "Wacht tot" in item["result_json"] and autopilot.ENCODER_SIDE in item["result_json"]
+    # volgende rondes: per ronde één bestand uit map A erbij, nooit een stop of baan_vol
+    for _ in range(2):
+        _shift(ctx, 10)
+        result = await autopilot.run_round(ctx)
+        assert result["complete"]
+    codes = {r["path"]: r["code"] for r in ctx.db.fetch_dicts(
+        "SELECT path, code FROM encoding_autopilot_skips")}
+    assert codes == dict.fromkeys(a, autopilot.ENCODER_UNREADABLE)
+    info = autopilot.plan_breakdown(ctx)
+    assert info["counts"]["encoder_onleesbaar"] == 3 and info["counts"]["baan_vol"] == 0
+    assert "onleesbaar voor de encoder" in autopilot._cause_nl(info)
+
+
+async def test_b3_single_file_with_20min_interval_does_not_stall(ctx, setup, monkeypatch):
+    fake, tmp = setup
+    a, b = _map_a_first(ctx, fake, tmp, monkeypatch, 1)
+    for _ in range(5):  # interval 20 min, 100 minuten
+        await autopilot.run_round(ctx)
+        _shift(ctx, 20)
+    assert {j["request"]["source_path"] for j in fake.jobs.values()} == set(b)
+    # na de wachttijd (1 u) opnieuw geprobeerd (rij vernieuwd), zonder verdubbeling
+    row = ctx.db.fetch_one("SELECT code, reason_nl, updated_at FROM encoding_autopilot_skips "
+                           "WHERE path=?", (a[0],))
+    assert row["code"] == autopilot.ENCODER_UNREADABLE and "(poging" not in row["reason_nl"]
+    assert row["updated_at"] > _ago(0.75)
+
+
+async def test_b3_encoder_wide_failure_over_three_maps_stops_the_round(ctx, setup, monkeypatch):
+    fake, tmp = setup
+    _fake_ffprobe(monkeypatch, tmp, 0, "codec_type=video")
+    plan = _plan(ctx)
+    bad = [_file(fake, tmp, f"x{i}-gpu", readable=False, folder=f"map{i}") for i in range(4)]
+    for i, p in enumerate(bad):
+        _item(ctx, plan, p, n=i + 1)
+    later = _file(fake, tmp, "later-gpu", readable=False, folder="mapZ")
+    _item(ctx, plan, later, n=90)
+    result = await autopilot.run_round(ctx)
+    rows = ctx.db.fetch_dicts("SELECT path, code, reason_nl, retry_after, updated_at FROM "
+                              "encoding_autopilot_skips")
+    assert {r["path"] for r in rows} == set(bad[:3])  # gestopt na de derde map
+    assert {r["code"] for r in rows} == {"ENCODER_UNAVAILABLE"}
+    assert not any("(poging" in r["reason_nl"] for r in rows)
+    assert all(datetime.fromisoformat(r["retry_after"]) - datetime.fromisoformat(
+        r["updated_at"]) <= timedelta(minutes=15) for r in rows)
+    assert result["submitted"] == 0 and not result["complete"] and not fake.jobs
 
 
 async def test_n4_lane_full_is_not_a_gate_and_disabling_resolves_the_alert(ctx, setup):

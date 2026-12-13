@@ -17,6 +17,7 @@ import logging
 import re
 import time
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query
@@ -44,7 +45,8 @@ DONE_OR_BLOCKED = IN_FLIGHT + ("committed", "rejected", "failed", "skipped",
 SKIP_HOURS = {"DUPLICATE": 6, "ALREADY_AV1": 24 * 7,
               "IDENTITY": 24, "LOCKED": 1, "ENCODER_UNAVAILABLE": 0.25,
               "ENCODER_ERROR": 6, "QUARANTINE_FULL": 1, "EMERGENCY_STOP": 0.25,
-              "LANE_FULL": lanes.LANE_FULL_SKIP_HOURS, "UNREADABLE_SOURCE": 24}
+              "LANE_FULL": lanes.LANE_FULL_SKIP_HOURS, "UNREADABLE_SOURCE": 24,
+              "ENCODER_UNREADABLE": 1}
 
 
 def register_settings() -> None:
@@ -446,15 +448,26 @@ DIAG_PER_ROUND = 10
 DIAG_TIMEOUT_S = 20                   # ffprobe in core
 DIAG_FILE_S = DIAG_TIMEOUT_S + 5      # hard per bestand (stat + ffprobe), ook bij D-state
 DIAG_ROUND_S = 60                     # alle diagnoses van één ronde samen
-# Zoveel onleesbare bestanden achter elkaar zonder dat core een defect bevestigt: encoderbreed
+# Onleesbaar zonder dat core een defect bevestigt, achter elkaar uit zoveel verschillende
+# mappen: encoderbreed (één map zonder mount in de encoder legt de rest niet stil)
 UNREADABLE_STREAK = 3
 ENCODER_SIDE = "De encoder kan dit bestand niet lezen, MediaGuard wel"
+# Eigen code (per bestand, korte wachttijd zonder verdubbeling): de encoder leest het bestand
+# niet, core wel; geen baan_vol/encoderstoring, wel zichtbaar in melding, backoff en plan
+ENCODER_UNREADABLE = "ENCODER_UNREADABLE"
+ENCODER_HINT = "mount, mediaroots of rechten van de encoder controleren"
+UNREADABLE_CODES = ("UNREADABLE_SOURCE", ENCODER_UNREADABLE)
 
 
 def diag_budget() -> dict[str, Any]:
     """Diagnosebudget voor één ronde (aantal, tijd, reeks onbevestigd onleesbaar)."""
     return {"left": DIAG_PER_ROUND, "deadline": time.monotonic() + DIAG_ROUND_S,
-            "streak": [], "since": utcnow(), "stop": False}
+            "streak": [], "dirs": set(), "stop": False}
+
+
+def dir_skipped(diag: dict[str, Any], path: str) -> bool:
+    """Deze ronde al een bestand uit deze map dat alleen de encoder niet leest: rest overslaan."""
+    return bool(path) and str(Path(path).parent) in diag["dirs"]
 
 
 def diagnose_source(path: str) -> tuple[str, str]:
@@ -513,15 +526,6 @@ async def _diagnose(path: str, diag: dict[str, Any] | None) -> tuple[str, str | 
     return f"diagnose: {text}", verdict
 
 
-def _encoder_read_since(ctx: AppContext, since: str | None) -> bool:
-    """Kwam er sinds ``since`` een job bij de encoder aan (dan leest de encoder wél bestanden)?"""
-    if not since:
-        return False
-    return ctx.db.fetch_one(
-        "SELECT 1 AS x FROM encoding_jobs WHERE COALESCE(encoder_job_id,'')<>'' AND "
-        "created_at>=? LIMIT 1", (since,)) is not None
-
-
 def skip_plan_items(ctx: AppContext, path: str, reason: str) -> int:
     """Per-bestand-weigering: open items van lopende plannen op 'encode_skipped' met de
     actuele reden (niet stil op een oude 'blocked'-tekst)."""
@@ -546,9 +550,11 @@ async def remember_gate_skip(ctx: AppContext, path: str, exc: Any,
                              diag: dict[str, Any] | None = None) -> bool:
     """Poortweigering onthouden; een onleesbaar bestand krijgt er een diagnose bij.
 
-    True: dit lijkt een encoderbreed probleem (kapotte ffprobe of ontbrekende mount in de
-    encoder); de aanroeper stopt de ronde. Zo'n bestand krijgt een korte wachttijd zonder
-    verdubbeling, zodat AV1 vanzelf verdergaat zodra de encoder hersteld is."""
+    Leest core het bestand wel (oordeel 'healthy'), dan krijgt alleen dat bestand een korte
+    wachttijd zonder verdubbeling (``ENCODER_UNREADABLE``) en slaat de ronde de rest van die
+    map over (``dir_skipped``). True: bestanden uit minstens ``UNREADABLE_STREAK``
+    verschillende mappen achter elkaar onleesbaar zonder defect in core; dat is encoderbreed
+    (kapotte ffprobe), de aanroeper stopt de ronde."""
     code, reason = str(exc.code), str(exc.message)
     streak: list[str] = [] if diag is None else diag["streak"]
     if code != "UNREADABLE_SOURCE" or not path:
@@ -559,32 +565,25 @@ async def remember_gate_skip(ctx: AppContext, path: str, exc: Any,
             _skip_for_file(ctx, path, code, reason)
         return False
     text, verdict = await _diagnose(path, diag)
-    if verdict == "healthy":
-        streak.clear()
-        prev = ctx.db.fetch_one("SELECT code, reason_nl, updated_at FROM "
-                                "encoding_autopilot_skips WHERE path=?", (path,))
-        # al eerder zo beoordeeld en de encoder las intussen andere bestanden: alleen dit
-        # bestand (bv. één map zonder mount in de encoder); dan niet steeds de ronde stoppen
-        earlier = prev is not None and prev["code"] == "ENCODER_UNAVAILABLE" \
-            and ENCODER_SIDE in str(prev["reason_nl"])
-        since = prev["updated_at"] if earlier and prev is not None else \
-            (None if diag is None else diag["since"])
-        _remember_skip(ctx, path, "ENCODER_UNAVAILABLE",
-                       f"{ENCODER_SIDE} (ffprobe of mount in de encoder; geen defect bestand): "
-                       f"{reason} — {text}")
-        return not _encoder_read_since(ctx, since)
     if verdict == "defect":
         streak.clear()
-    elif verdict == "unknown":
+    elif verdict in ("healthy", "unknown"):
         streak.append(path)
-    if len(streak) >= UNREADABLE_STREAK:
-        why = (f"{len(streak)} bestanden achter elkaar onleesbaar voor de encoder zonder dat "
-               "MediaGuard een defect ziet: waarschijnlijk een encoderprobleem")
+    if len({str(Path(p).parent) for p in streak}) >= UNREADABLE_STREAK:
+        why = (f"{len(streak)} bestanden uit verschillende mappen achter elkaar onleesbaar voor "
+               "de encoder zonder dat MediaGuard een defect ziet: waarschijnlijk een "
+               "encoderprobleem")
         for p in streak:
             _remember_skip(ctx, p, "ENCODER_UNAVAILABLE",
                            f"{why}: {reason} — {text}" if p == path else why)
         streak.clear()
         return True
+    if verdict == "healthy":
+        if diag is not None:
+            diag["dirs"].add(str(Path(path).parent))
+        _skip_for_file(ctx, path, ENCODER_UNREADABLE,
+                       f"{ENCODER_SIDE} ({ENCODER_HINT}; geen defect bestand): {reason} — {text}")
+        return False
     _skip_for_file(ctx, path, code, f"{reason} — {text}")
     return False
 
@@ -804,6 +803,8 @@ async def tick(ctx: AppContext) -> dict[str, Any]:
             break
         tried += 1
         it = c.item
+        if dir_skipped(diag, it.path or ""):
+            continue  # map onleesbaar voor de encoder: andere mappen gaan voor
         refresh = ({"command": "RefreshMovie", "movieIds": [it.movie_id],
                     "movie_id": it.movie_id} if it.movie_id else
                    {"command": "RescanSeries", "seriesId": it.series_id,
@@ -874,7 +875,7 @@ async def _resubmit_due(ctx: AppContext, budget: lanes.LaneBudget | int,
     for path, st in due:
         if not budget.has_room() or budget.refusals() >= lanes.MAX_LANE_FULL_PER_ROUND:
             break
-        if path in skips:
+        if path in skips or dir_skipped(diag, path):
             continue
         last = enc.get_job(ctx, int(st["job_id"])) or {}
         if last.get("lane") in budget.full_lanes():
@@ -949,8 +950,8 @@ def notify_unreadable(ctx: AppContext, result: dict[str, Any] | None = None) -> 
     melding blijft dan staan."""
     from mediaguard.api.system import notify, resolve_notifications
 
-    rows = sorted((r for r in _active_skips(ctx) if r["code"] == "UNREADABLE_SOURCE"),
-                  key=lambda r: str(r["path"]))
+    rows = sorted((r for r in _active_skips(ctx) if r["code"] in UNREADABLE_CODES),
+                  key=lambda r: (r["code"] != ENCODER_UNREADABLE, str(r["path"])))
     state_key = "encoding_autopilot_unreadable"
     paths = [str(r["path"]) for r in rows]
     if not rows and result is not None and not result.get("complete") \
@@ -962,16 +963,20 @@ def notify_unreadable(ctx: AppContext, result: dict[str, Any] | None = None) -> 
         return 0
     if (ctx.state_get(state_key, {}) or {}).get("paths") == paths:
         return len(rows)
-    from pathlib import Path
-
     lines = [f"- {Path(r['path']).name} ({r['path']}): {str(r['reason_nl'])[:400]}"
              for r in rows[:50]]
     if len(rows) > 50:
         lines.append(f"- en nog {len(rows) - 50} bestand(en); zie Ruimte > Wachtrij")
+    side = sum(1 for r in rows if r["code"] == ENCODER_UNREADABLE)
+    intro = (f"{side} bestand(en) zijn onleesbaar voor de encoder, wel voor MediaGuard "
+             f"({ENCODER_HINT}); MediaGuard probeert ze over een uur opnieuw en gaat intussen "
+             "door met andere mappen. " if side else "")
+    if len(rows) > side:
+        intro += (f"{len(rows) - side} bestand(en) kan de encoder niet lezen met ffprobe. "
+                  "MediaGuard slaat ze over met een oplopende wachttijd en zet de rest gewoon "
+                  "om. Controleer of de bestanden heel zijn. ")
     notify(ctx, "warning", f"{len(rows)} bestand(en) onleesbaar voor AV1",
-           "De encoder werkt, maar kan deze bestanden niet lezen met ffprobe. MediaGuard slaat "
-           "ze over met een oplopende wachttijd en zet de rest gewoon om. Controleer of de "
-           "bestanden heel zijn:\n" + "\n".join(lines),
+           intro + "Bestanden:\n" + "\n".join(lines),
            link="/av1/wachtrij", dedupe_key=UNREADABLE_KEY)
     ctx.state_set(state_key, {"paths": paths})
     return len(rows)
@@ -987,8 +992,8 @@ def plan_breakdown(ctx: AppContext) -> dict[str, Any]:
     watched = watched_paths(ctx)
     failing = [str(r["path"]) for r in probe.status(ctx)["failing"]]
     counts: dict[str, int] = dict.fromkeys(
-        ("klaar", "afgekeurd", "bezig", "baan_vol", "backoff", "onleesbaar", "poort",
-         "bekeken", "schrijftest", "kandidaat"), 0)
+        ("klaar", "afgekeurd", "bezig", "baan_vol", "backoff", "onleesbaar",
+         "encoder_onleesbaar", "poort", "bekeken", "schrijftest", "kandidaat"), 0)
     earliest: str | None = None
     for path in {str(r["path"]) for r in _plan_rows(ctx)}:
         st = states.get(path) or {}
@@ -1001,7 +1006,8 @@ def plan_breakdown(ctx: AppContext) -> dict[str, Any]:
             counts["baan_vol"] += 1
             continue
         if skip is not None:
-            counts["onleesbaar" if skip["code"] == "UNREADABLE_SOURCE" else "poort"] += 1
+            counts[{"UNREADABLE_SOURCE": "onleesbaar", ENCODER_UNREADABLE: "encoder_onleesbaar"}
+                   .get(skip["code"], "poort")] += 1
             when = str(skip["retry_after"])
         elif state == "wait":
             counts["backoff"] += 1
@@ -1028,6 +1034,9 @@ def _cause_nl(info: dict[str, Any]) -> str:
         parts.append(f"{c['backoff']} wachten op backoff")
     if c["onleesbaar"]:
         parts.append(f"{c['onleesbaar']} onleesbaar (zie de melding over onleesbare bestanden)")
+    if c.get("encoder_onleesbaar"):
+        parts.append(f"{c['encoder_onleesbaar']} onleesbaar voor de encoder, wel voor "
+                     f"MediaGuard ({ENCODER_HINT})")
     if c["poort"]:
         parts.append(f"{c['poort']} tegengehouden door een poort (identiteit, slot, encoderfout)")
     if c["bekeken"]:
@@ -1081,8 +1090,6 @@ def watch_empty_rounds(ctx: AppContext, result: dict[str, Any]) -> bool:
 def overview(ctx: AppContext, limit: int = 500) -> dict[str, Any]:
     """Per bestand: wacht op backoff of definitief afgekeurd, met code, reden, pogingen en
     volgende poging. Eén lijst uit dezelfde bron als de autopilot."""
-    from pathlib import Path
-
     items: dict[str, dict[str, Any]] = {}
     for path, st in retry_states(ctx).items():
         if st["state"] in ("wait", "permanent"):
@@ -1099,7 +1106,7 @@ def overview(ctx: AppContext, limit: int = 500) -> dict[str, Any]:
         items[path] = {"path": path, "title": Path(path).name, "code": r["code"],
                        "reason_nl": r["reason_nl"], "attempts": skip_attempts(r["reason_nl"]),
                        "retry_after": r["retry_after"], "permanent": False,
-                       "disposition": "onleesbaar" if r["code"] == "UNREADABLE_SOURCE"
+                       "disposition": "onleesbaar" if r["code"] in UNREADABLE_CODES
                        else "backoff", "source": "poort", "job_id": None}
     rows = sorted(items.values(), key=lambda i: (i["permanent"], str(i["retry_after"] or ""),
                                                   i["path"]))

@@ -527,7 +527,7 @@ async def run_batch(ctx: AppContext, plan_id: int, track: str = "all") -> dict[s
     watched: set[str] = set()
     known: dict[str, str] = {}
     states: dict[str, dict[str, Any]] = {}
-    from mediaguard.encoding.autopilot import diag_budget
+    from mediaguard.encoding.autopilot import diag_budget, dir_skipped
 
     if any(r["action"] == "av1" for r in rows):
         from mediaguard.encoding.autopilot import known_reasons, retry_states
@@ -617,6 +617,9 @@ async def run_batch(ctx: AppContext, plan_id: int, track: str = "all") -> dict[s
         elif action == "av1":
             if encoder_down:
                 deferred.append("encoder onbereikbaar")
+                continue
+            if dir_skipped(diag, item["path"] or ""):
+                deferred.append("map onleesbaar voor de encoder")  # andere mappen gaan voor
                 continue
             if not write_ok:
                 deferred.append("bibliotheek nog vergrendeld")

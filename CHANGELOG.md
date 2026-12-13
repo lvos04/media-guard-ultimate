@@ -46,9 +46,15 @@
   een diagnose (bestaat het, grootte, ffprobe-uitvoer). Elke diagnose draait in een eigen
   werkdraad met een harde wachttijd van 25 s per bestand en 60 s voor de hele ronde; een
   hangende share geeft "geen antwoord binnen 25 s (share hangt?)" en bevriest niets. Leest
-  MediaGuard het bestand zelf wél, of zijn drie bestanden achter elkaar onleesbaar zonder dat
-  MediaGuard een defect ziet, dan ligt het aan de encoder (kapotte ffprobe, ontbrekende mount):
-  korte wachttijd zonder verdubbeling en de ronde stopt, zodat AV1 vanzelf verdergaat zodra de
+  MediaGuard het bestand zelf wél (ontbrekende mount, pad buiten de mediaroots of rechten van
+  de encoder), dan krijgt alleen dat bestand code `ENCODER_UNREADABLE`: een wachttijd van 1 uur
+  zonder verdubbeling. De rest van die map slaat de ronde over, en bestanden uit andere mappen
+  gaan gewoon door. Zo legt één map nooit de hele AV1-autopilot stil. Het geval is zichtbaar in
+  de melding ("onleesbaar voor de encoder, wel voor MediaGuard"), in de backofflijst, in het
+  open planitem en in de oorzaak van de waakhond. Het telt niet als "baan vol". Pas als
+  bestanden uit drie verschillende mappen achter elkaar onleesbaar zijn zonder dat MediaGuard
+  een defect ziet, ligt het aan de encoder zelf (kapotte ffprobe). Dan krijgen ze een korte
+  wachttijd zonder verdubbeling en stopt de ronde, zodat AV1 vanzelf verdergaat zodra de
   encoder hersteld is. Er komt één gegroepeerde melding, bijgewerkt als de lijst verandert en
   pas opgelost na een volledige ronde. Is de encoder echt weg, dan blijft het planitem gepland
   en stopt de ronde zoals voorheen. Een gelukte indiening wist de poortweigering van dat
