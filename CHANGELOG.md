@@ -50,9 +50,10 @@
   de encoder), dan krijgt alleen dat bestand code `ENCODER_UNREADABLE`: een wachttijd van 1 uur
   zonder verdubbeling. Bestanden worden daarvoor gegroepeerd per bibliotheekwortel (hoofdmap
   uit Sonarr/Radarr of `MG_LIBRARY_ROOTS`), anders per mount met de eerste map eronder, anders
-  per map. Eén map per film (Radarr) op een mount die de encoder mist, is zo één groep. De rest
-  van die groep slaat de ronde over, en zolang de rij van dat bestand geldt, biedt de autopilot
-  geen bestanden uit die groep aan: hooguit één poging per groep per uur, en een grote map
+  per map. Eén map per film (Radarr) op een mount die de encoder mist, is zo één groep. Eén
+  vreemd bestand legt zijn groep niet stil; vanaf twee zulke bestanden in dezelfde groep slaat
+  de ronde de rest van die groep over, en zolang die rijen gelden, biedt de autopilot geen
+  bestanden uit die groep aan: hooguit twee pogingen per groep per uur, en een grote map
   vooraan vult nooit het kandidatenvenster. Bestanden uit andere groepen gaan gewoon door, ook
   met één vrije plek. Zo legt één map of mount nooit de hele AV1-autopilot stil. Het geval is
   zichtbaar in de melding ("onleesbaar voor de encoder, wel voor MediaGuard"), in de

@@ -681,17 +681,19 @@ async def test_n1_encoder_only_unreadable_is_not_a_broken_file(ctx, setup, monke
     result = await autopilot.run_round(ctx)
     rows = ctx.db.fetch_dicts("SELECT path, code, reason_nl, retry_after, updated_at FROM "
                               "encoding_autopilot_skips")
-    # één bestand gediagnosticeerd, de rest van die map deze ronde overgeslagen; geen reeks
-    # bestanden met 24 u → 7 d backoff en geen stop van de hele ronde
-    assert len(rows) == 1 and rows[0]["code"] == autopilot.ENCODER_UNREADABLE
-    assert autopilot.ENCODER_SIDE in rows[0]["reason_nl"] and "(poging" not in rows[0]["reason_nl"]
-    wait = (datetime.fromisoformat(rows[0]["retry_after"])
-            - datetime.fromisoformat(rows[0]["updated_at"]))
-    assert wait <= timedelta(hours=1)
+    # twee bestanden gediagnosticeerd (drempel), de rest van die map deze ronde overgeslagen;
+    # geen reeks bestanden met 24 u → 7 d backoff en geen stop van de hele ronde
+    assert len(rows) == autopilot.ENCODER_GROUP_THRESHOLD == 2
+    for row in rows:
+        assert row["code"] == autopilot.ENCODER_UNREADABLE
+        assert autopilot.ENCODER_SIDE in row["reason_nl"] and "(poging" not in row["reason_nl"]
+        wait = (datetime.fromisoformat(row["retry_after"])
+                - datetime.fromisoformat(row["updated_at"]))
+        assert wait <= timedelta(hours=1)
     assert result["submitted"] == 0 and result["complete"]
     # zichtbaar als onleesbaar (voor de encoder), niet als 'baan vol'
-    assert autopilot.overview(ctx)["unreadable"] == 1
-    # het gediagnosticeerde bestand plus de 3 uit dezelfde map die zijn uur afwachten (N8)
+    assert autopilot.overview(ctx)["unreadable"] == 2
+    # de 2 gediagnosticeerde bestanden plus de 2 uit dezelfde map die hun uur afwachten (N8)
     assert autopilot.plan_breakdown(ctx)["counts"]["encoder_onleesbaar"] == 4
     # encoder hersteld: na de korte wachttijd gaat alles gewoon door (en de skip verdwijnt, K9)
     for p in paths:
@@ -757,7 +759,7 @@ async def test_b3_one_map_unreadable_for_encoder_never_stalls_other_maps(client,
     assert {j["request"]["source_path"] for j in fake.jobs.values()} == set(b)
     assert result["submitted"] == 3 and result["complete"]
     skip = ctx.db.fetch_dicts("SELECT path, code FROM encoding_autopilot_skips")
-    assert skip == [{"path": a[0], "code": autopilot.ENCODER_UNREADABLE}]
+    assert skip == [{"path": p, "code": autopilot.ENCODER_UNREADABLE} for p in a[:2]]
     # zichtbaar: melding, backofflijst en planitem met de actuele reden
     note = ctx.db.fetch_one("SELECT body, resolved_at FROM notifications WHERE dedupe_key=?",
                             (autopilot.UNREADABLE_KEY,))
@@ -765,13 +767,13 @@ async def test_b3_one_map_unreadable_for_encoder_never_stalls_other_maps(client,
     assert "onleesbaar voor de encoder, wel voor MediaGuard (mount, mediaroots of rechten van " \
         "de encoder controleren)" in note["body"] and "a0-gpu.mkv" in note["body"]
     view = client.get("/api/v1/encoding/autopilot/backoff").json()
-    assert view["unreadable"] == 1 and view["items"][0]["path"] == a[0]
+    assert view["unreadable"] == 2 and view["items"][0]["path"] == a[0]
     assert view["items"][0]["code"] == autopilot.ENCODER_UNREADABLE
     item = ctx.db.fetch_one("SELECT status, result_json FROM optimization_items WHERE path=?",
                             (a[0],))
     assert item["status"] == "encode_skipped"
     assert "Wacht tot" in item["result_json"] and autopilot.ENCODER_SIDE in item["result_json"]
-    # volgende rondes: map A wacht het uur van a0 af (N8: geen nieuwe probe, het venster blijft
+    # volgende rondes: map A wacht het uur van a0/a1 af (N8: geen nieuwe probe, het venster blijft
     # vrij), nooit een stop of baan_vol; de rest van map A telt wel als onleesbaar voor de encoder
     for _ in range(2):
         _shift(ctx, 10)
@@ -779,7 +781,7 @@ async def test_b3_one_map_unreadable_for_encoder_never_stalls_other_maps(client,
         assert result["complete"]
     codes = {r["path"]: r["code"] for r in ctx.db.fetch_dicts(
         "SELECT path, code FROM encoding_autopilot_skips")}
-    assert codes == {a[0]: autopilot.ENCODER_UNREADABLE}
+    assert codes == {p: autopilot.ENCODER_UNREADABLE for p in a[:2]}
     info = autopilot.plan_breakdown(ctx)
     assert info["counts"]["encoder_onleesbaar"] == 3 and info["counts"]["baan_vol"] == 0
     assert "onleesbaar voor de encoder" in autopilot._cause_nl(info)
@@ -889,12 +891,12 @@ async def test_b4_missing_mount_with_one_folder_per_film_never_stalls(client, ct
     assert {j["request"]["source_path"] for j in fake.jobs.values()} == set(ok)
     assert result["complete"] and not result["encoder_wide"]
     skips = ctx.db.fetch_dicts("SELECT path, code FROM encoding_autopilot_skips")
-    assert skips == [{"path": uhd[0], "code": autopilot.ENCODER_UNREADABLE}]
+    assert skips == [{"path": p, "code": autopilot.ENCODER_UNREADABLE} for p in uhd[:2]]
     note = _note(ctx, autopilot.UNREADABLE_KEY)
     assert note["resolved_at"] is None and "films4k" in note["body"]
     assert _note(ctx, autopilot.WIDE_KEY) is None
     view = client.get("/api/v1/encoding/autopilot/backoff").json()
-    assert [i["path"] for i in view["items"]] == [uhd[0]]
+    assert [i["path"] for i in view["items"]] == uhd[:2]
     item = ctx.db.fetch_one("SELECT status, result_json FROM optimization_items WHERE path=?",
                             (uhd[0],))
     assert item["status"] == "encode_skipped" and autopilot.ENCODER_SIDE in item["result_json"]
@@ -925,9 +927,33 @@ async def test_n8_big_unreadable_folder_first_never_clogs_the_window(ctx, setup,
         await autopilot.run_round(ctx)
         _shift(ctx, 10)
     assert [j["request"]["source_path"] for j in fake.jobs.values()] == [b]
-    # één probe voor de hele map in dat uur
+    # twee probes (drempel) voor de hele map in dat uur
     assert [r["path"] for r in ctx.db.fetch_dicts(
-        "SELECT path FROM encoding_autopilot_skips")] == [eps[0]]
+        "SELECT path FROM encoding_autopilot_skips ORDER BY path")] == eps[:2]
+
+
+async def test_one_odd_file_atop_a_library_root_never_holds_the_root(ctx, setup, monkeypatch):
+    fake, tmp = setup
+    _fake_ffprobe(monkeypatch, tmp, 0, "codec_type=video")  # core leest alles
+    _roots(ctx, tmp / "Movies")
+    plan = _plan(ctx)
+    # één vreemd bestand bovenaan (bv. attached_pic: core leest het, de encoder niet)
+    odd = _file(fake, tmp, "movie", readable=False, folder="Movies/Vreemd")
+    ok = [_file(fake, tmp, "movie", folder=f"Movies/Film {i}") for i in range(3)]
+    _item(ctx, plan, odd, n=1)
+    for i, p in enumerate(ok):
+        _item(ctx, plan, p, n=10 + i)
+    ctx.db.execute("UPDATE optimization_items SET est_saving_bytes=est_saving_bytes+10000000000 "
+                   "WHERE path LIKE '%Vreemd%'")
+    result = await autopilot.run_round(ctx)
+    # alleen dat bestand wacht 1 u; de rest van de wortel gaat in dezelfde ronde door
+    assert ctx.db.fetch_dicts("SELECT path, code FROM encoding_autopilot_skips") == \
+        [{"path": odd, "code": autopilot.ENCODER_UNREADABLE}]
+    assert {j["request"]["source_path"] for j in fake.jobs.values()} == set(ok)
+    assert result["complete"] and not result["encoder_wide"]
+    # de wortel telt niet als geblokkeerd: niets anders wacht als 'onleesbaar voor de encoder'
+    assert autopilot._unreadable_groups(ctx, autopilot.library_roots(ctx)) == set()
+    assert autopilot.plan_breakdown(ctx)["counts"]["encoder_onleesbaar"] == 1
 
 
 async def test_n4_lane_full_is_not_a_gate_and_disabling_resolves_the_alert(ctx, setup):

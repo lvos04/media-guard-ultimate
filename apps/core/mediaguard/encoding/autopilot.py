@@ -16,6 +16,7 @@ import functools
 import logging
 import re
 import time
+from collections import Counter
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -452,6 +453,9 @@ DIAG_ROUND_S = 60                     # alle diagnoses van één ronde samen
 # groepen (source_group): encoderbreed (één wortel zonder mount in de encoder legt de rest
 # niet stil)
 UNREADABLE_STREAK = 3
+# Zoveel bestanden uit één groep onleesbaar voor de encoder voordat de groep wacht: één vreemd
+# bestand bovenaan een wortel legt de rest van die wortel niet stil (dat wacht via zijn eigen rij)
+ENCODER_GROUP_THRESHOLD = 2
 ENCODER_SIDE = "De encoder kan dit bestand niet lezen, MediaGuard wel"
 # Eigen code (per bestand, korte wachttijd zonder verdubbeling): de encoder leest het bestand
 # niet, core wel; geen baan_vol/encoderstoring, wel zichtbaar in melding, backoff en plan
@@ -484,23 +488,32 @@ def source_group(path: str, roots: list[str]) -> str:
 
 def diag_budget(ctx: AppContext | None = None) -> dict[str, Any]:
     """Diagnosebudget voor één ronde (aantal, tijd, reeks onbevestigd onleesbaar, groepen die
-    alleen de encoder niet leest, encoderbrede stop)."""
+    alleen de encoder niet leest met hun aantal, encoderbrede stop)."""
+    roots = [] if ctx is None else library_roots(ctx)
     return {"left": DIAG_PER_ROUND, "deadline": time.monotonic() + DIAG_ROUND_S,
-            "streak": [], "groups": set(), "stop": False, "wide": False,
-            "roots": [] if ctx is None else library_roots(ctx)}
+            "streak": [], "stop": False, "wide": False, "roots": roots,
+            "groups": Counter() if ctx is None else _unreadable_counts(ctx, roots)}
 
 
 def dir_skipped(diag: dict[str, Any], path: str) -> bool:
-    """Deze ronde al een bestand uit deze groep (``source_group``) dat alleen de encoder niet
-    leest: de rest van die groep overslaan."""
-    return bool(path and diag["groups"]) and source_group(path, diag["roots"]) in diag["groups"]
+    """Al ``ENCODER_GROUP_THRESHOLD`` bestanden uit deze groep (``source_group``) die alleen de
+    encoder niet leest (actieve rijen plus deze ronde): de rest van die groep overslaan."""
+    return bool(path and diag["groups"]) and \
+        diag["groups"][source_group(path, diag["roots"])] >= ENCODER_GROUP_THRESHOLD
+
+
+def _unreadable_counts(ctx: AppContext, roots: list[str]) -> Counter[str]:
+    """Aantal actieve ``ENCODER_UNREADABLE``-rijen per groep."""
+    return Counter(source_group(str(r["path"]), roots) for r in _active_skips(ctx)
+                   if r["code"] == ENCODER_UNREADABLE)
 
 
 def _unreadable_groups(ctx: AppContext, roots: list[str]) -> set[str]:
-    """Groepen met een actieve ``ENCODER_UNREADABLE``-rij (N8): die bieden we niet aan tot de
-    rij verloopt, dus hooguit één probe per groep per wachttijd."""
-    return {source_group(str(r["path"]), roots) for r in _active_skips(ctx)
-            if r["code"] == ENCODER_UNREADABLE}
+    """Groepen met minstens ``ENCODER_GROUP_THRESHOLD`` actieve ``ENCODER_UNREADABLE``-rijen
+    (N8): die bieden we niet aan tot de rijen verlopen, dus hooguit zoveel probes per groep per
+    wachttijd."""
+    return {g for g, n in _unreadable_counts(ctx, roots).items()
+            if n >= ENCODER_GROUP_THRESHOLD}
 
 
 def diagnose_source(path: str) -> tuple[str, str]:
@@ -584,10 +597,11 @@ async def remember_gate_skip(ctx: AppContext, path: str, exc: Any,
     """Poortweigering onthouden; een onleesbaar bestand krijgt er een diagnose bij.
 
     Leest core het bestand wel (oordeel 'healthy'), dan krijgt alleen dat bestand een korte
-    wachttijd zonder verdubbeling (``ENCODER_UNREADABLE``) en slaat de ronde de rest van die
-    groep over (``dir_skipped``). True: bestanden uit minstens ``UNREADABLE_STREAK``
-    verschillende groepen achter elkaar onleesbaar zonder defect in core; dat is encoderbreed
-    (kapotte ffprobe), de aanroeper stopt de ronde en ``diag['wide']`` wordt gezet."""
+    wachttijd zonder verdubbeling (``ENCODER_UNREADABLE``); vanaf het tweede zo'n bestand in
+    die groep slaat de ronde de rest van de groep over (``dir_skipped``). True: bestanden uit
+    minstens ``UNREADABLE_STREAK`` verschillende groepen achter elkaar onleesbaar zonder defect
+    in core; dat is encoderbreed (kapotte ffprobe), de aanroeper stopt de ronde en
+    ``diag['wide']`` wordt gezet."""
     code, reason = str(exc.code), str(exc.message)
     streak: list[str] = [] if diag is None else diag["streak"]
     roots: list[str] = [] if diag is None else diag["roots"]
@@ -617,7 +631,7 @@ async def remember_gate_skip(ctx: AppContext, path: str, exc: Any,
         return True
     if verdict == "healthy":
         if diag is not None:
-            diag["groups"].add(source_group(path, roots))
+            diag["groups"][source_group(path, roots)] += 1
         _skip_for_file(ctx, path, ENCODER_UNREADABLE,
                        f"{ENCODER_SIDE} ({ENCODER_HINT}; geen defect bestand): {reason} — {text}")
         return False
@@ -1082,7 +1096,7 @@ def plan_breakdown(ctx: AppContext) -> dict[str, Any]:
         elif failing and any(probe._under(path, root) for root in failing):
             counts["schrijftest"] += 1
         elif held_groups and source_group(path, roots) in held_groups:
-            counts["encoder_onleesbaar"] += 1  # groep wacht op de probe van dat ene bestand
+            counts["encoder_onleesbaar"] += 1  # groep wacht op de probes van die bestanden
         else:
             counts["kandidaat"] += 1
         if when and (earliest is None or when < earliest):
