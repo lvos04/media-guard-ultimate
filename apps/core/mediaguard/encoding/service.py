@@ -25,7 +25,7 @@ from mediaguard.db import dumps, loads, utcnow
 from mediaguard.dv import policy as dv_policy
 from mediaguard.dv import rules as dv_rules
 from mediaguard.dv.verify import verify_output
-from mediaguard.encoding.client import EncoderError, get_encoder_client
+from mediaguard.encoding.client import EncoderError, ProbeUnreadable, get_encoder_client
 from mediaguard.identity import service as identity_service
 from mediaguard.policy import profiles
 from mediaguard.policy.ports import instance_flags
@@ -589,6 +589,9 @@ async def submit(ctx: AppContext, *, path: str, instance_id: str | None = None,
     client = get_encoder_client(ctx)
     try:
         probe = await client.probe(path)
+    except ProbeUnreadable as exc:
+        # de encoder werkt; alleen dit bestand is onleesbaar (geldt niet voor de hele ronde)
+        raise GateError("UNREADABLE_SOURCE", str(exc)) from exc
     except EncoderError as exc:
         raise GateError("ENCODER_UNAVAILABLE", str(exc)) from exc
     if not trial_only and str(probe.get("codec", "")).lower() == "av1":

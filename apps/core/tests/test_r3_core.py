@@ -63,9 +63,11 @@ def test_vervangen_cpu_job_blokkeert_herkansing_van_de_gpu_job_niet(ctx):
     _job(ctx, "/m/v.mkv", "failed", engine=1, error="Kwaliteit te laag: VMAF 80")
     _job(ctx, "/m/v.mkv", "cancelled", engine=2,
          error="Vervangen door job 1 (naar de GPU); door MediaGuard geannuleerd, niets was gestart")
-    assert autopilot.retry_states(ctx)["/m/v.mkv"]["state"] in ("retry", "wait", "final")
+    # de vervangen job telt niet: de uitkomst komt van de GPU-job (kwaliteit: definitief)
+    st = autopilot.retry_states(ctx)["/m/v.mkv"]
+    assert st["state"] == "permanent" and st["code"] == "QUALITY" and st["attempts"] == 1
     _job(ctx, "/m/w.mkv", "cancelled", engine=3, error="door gebruiker geannuleerd")
-    assert autopilot.retry_states(ctx)["/m/w.mkv"]["state"] == "blocked"
+    assert autopilot.retry_states(ctx)["/m/w.mkv"]["code"] == "DECLINED"
 
 
 def test_resolve_endpoint(client, ctx):
@@ -242,20 +244,27 @@ def test_lookup_titles_uses_arr_lookup(ctx, monkeypatch):
 
 
 def test_r4_rollback_is_not_a_failure_and_probe_unlocks_env_retry(ctx):
+    from datetime import UTC, datetime, timedelta
+
     from mediaguard.encoding import autopilot as ap
     from mediaguard.recovery import probe
 
-    assert ap.classify_failure("rejected", "Afgekeurd na activatie, origineel teruggezet") is None
+    # 1.4.11: teruggezet is geen fout in Problemen, maar wel eindige backoff (geen eindstand)
+    assert ap.classify_failure("rejected",
+                               "Afgekeurd na activatie, origineel teruggezet") == "rolled_back"
+    assert "rolled_back" not in ap.ERROR_KINDS
     ins = ("INSERT INTO encoding_jobs(source_path,status,error,trial_only,policy_json,"
            "created_at,updated_at) VALUES (?,?,?,0,'{}',?,?)")
     path = "/data/Media/Films/Dromenvanger (2010)/Dromenvanger.mkv"
-    for _ in range(3):  # gewone pogingen op
+    failed_at = (datetime.now(UTC) - timedelta(hours=2)).isoformat(timespec="seconds")
+    for _ in range(3):  # drie pogingen: 96 u backoff
         ctx.db.execute_insert(ins, (path, "rejected",
                                     "PermissionError: [Errno 1] Operation not permitted",
-                                    "2026-11-04T10:00:00+00:00", "2026-11-04T10:00:00+00:00"))
-    assert ap.retry_states(ctx)[path]["state"] == "final"
-    ctx.state_set(probe.STATE_KEY, {"checked_at": "2026-11-05T09:00:00+00:00", "roots": [
-        {"path": "/data/Media/Films", "ok": True, "checked_at": "2026-11-05T09:00:00+00:00"}]})
+                                    failed_at, failed_at))
+    assert ap.retry_states(ctx)[path]["state"] == "wait"
+    passed_at = datetime.now(UTC).isoformat(timespec="seconds")
+    ctx.state_set(probe.STATE_KEY, {"checked_at": passed_at, "roots": [
+        {"path": "/data/Media/Films", "ok": True, "checked_at": passed_at}]})
     st = ap.retry_states(ctx)[path]
     assert st["state"] == "retry" and st["after_probe"]
 

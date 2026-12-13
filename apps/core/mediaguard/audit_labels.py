@@ -26,6 +26,7 @@ ACTIONS_NL: dict[str, str] = {
     "encoding.handoff": "AV1: overgedragen aan de bibliotheek",
     "encoding.autopilot": "AV1: autopilot-ronde",
     "encoding.retry": "AV1: opnieuw ingediend na een eerdere fout",
+    "encoding.autopilot_requeue": "AV1: bestand opnieuw aangeboden aan de autopilot",
     "apikey.created": "API-sleutel aangemaakt",
     "apikey.revoked": "API-sleutel ingetrokken",
     "apikey.rejected": "API-sleutel geweigerd",

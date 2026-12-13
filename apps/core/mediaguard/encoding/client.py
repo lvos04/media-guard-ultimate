@@ -31,6 +31,17 @@ class EncoderUnavailable(EncoderError):
     pass
 
 
+class ProbeUnreadable(EncoderError):
+    """De encoder werkt, maar kan dít bestand niet lezen (ffprobe faalt, bestand weg of buiten
+    de mediaroots). Geldt voor één bestand, nooit voor de hele ronde (1.4.11)."""
+
+
+def probe_file_error(exc: EncoderError) -> bool:
+    """404 bestand niet gevonden, 422 niet leesbaar met ffprobe, 403 alleen 'buiten de
+    mediaroots' (een andere 403 komt van de gateway en geldt voor alles)."""
+    return exc.status in (404, 422) or (exc.status == 403 and "mediaroot" in str(exc))
+
+
 # Velden die de encoder accepteert (services/encoder app/mediaguard/policy.py, extra=forbid).
 POLICY_KEYS = {"encoder", "crf", "cq", "preset", "film_grain", "target", "dv_mode",
                "dv_allowed_profiles", "hdr10plus", "audio_policy", "subtitle_policy",
@@ -111,7 +122,14 @@ class EncoderClient:
         omhulsel ``{path, probe: {...}, dv_route, dv_el_type, inventory, stat}``; zonder
         uitpakken zag core géén codec en géén audiosporen. Platte antwoorden (oudere
         encoder/tests) blijven werken; de extra velden komen ernaast."""
-        data = await self._request("POST", "/probe", {"path": path}, timeout=300.0)
+        try:
+            data = await self._request("POST", "/probe", {"path": path}, timeout=300.0)
+        except EncoderUnavailable:
+            raise
+        except EncoderError as exc:
+            if probe_file_error(exc):
+                raise ProbeUnreadable(str(exc), exc.status) from exc
+            raise
         inner = data.get("probe") if isinstance(data, dict) else None
         if isinstance(inner, dict):
             extra = {k: v for k, v in data.items() if k != "probe" and k not in inner}
@@ -119,7 +137,7 @@ class EncoderClient:
         # Een probe zonder videogegevens is geen meting (rapport 4, S18): nooit stil als
         # 'leeg bestand' doorgeven, anders lijkt een AV1-versie SDR zonder geluid.
         if not isinstance(data, dict) or not data.get("codec"):
-            raise EncoderError(f"probe van {path} gaf geen videogegevens terug", 502)
+            raise ProbeUnreadable(f"probe van {path} gaf geen videogegevens terug", 502)
         return data
 
     async def plan(self, path: str, policy: dict[str, Any]) -> dict[str, Any]:

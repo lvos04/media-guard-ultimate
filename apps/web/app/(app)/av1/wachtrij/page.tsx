@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useState } from "react";
 
+import { AutopilotBackoffCard } from "@/components/av1/autopilot-backoff";
 import { JobDrawer, JobStatusChip } from "@/components/av1/job-drawer";
 import { errorText, fileName, folderOf, useEncoder } from "@/components/av1/use-encoder";
 import { phaseOf, phaseLabel } from "@/components/av1/workers";
@@ -199,6 +200,8 @@ function QueuePage() {
           </div>
         </InlineState>
       ) : null}
+
+      <AutopilotBackoffCard />
 
       {status === "mislukt" && can("operator") ? (
         <Card title={t("av1.queue.rejectedTitle")} sub={t("av1.queue.rejectedSub")}

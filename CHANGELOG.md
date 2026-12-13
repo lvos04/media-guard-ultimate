@@ -1,5 +1,50 @@
 # Changelog
 
+## 1.4.11 — 2026-12-13
+
+- **AV1-autopilot en lopend plan weer één bron van waarheid.** Op 13 december stond plan 14
+  stil: 714 van de 735 AV1-items op `encode_skipped` ("Eerder al aangeboden…"), terwijl de
+  autopilot elke ronde 0 kandidaten vond met lege banen. Het plan liet deze bestanden aan de
+  autopilot over, maar de autopilot sloot ze voor altijd uit: elke afgekeurde, teruggezette,
+  afgebroken of te trage encode, elk ooit geplaatst of lopend resultaat in de geschiedenis en
+  elke opgebruikte reeks herkansingen gaf de status 'blocked' of 'final', die nooit verliep.
+  Nu leest de autopilot eerst de open AV1-items van lopende plannen (ook `encode_skipped`,
+  `blocked`, `encode_failed`) en biedt elk bestand aan dat niet bezig is, niet in backoff zit
+  en niet definitief is afgekeurd. Het planitem gaat mee naar `encode_submitted` en volgt de
+  job daarna tot `encode_done` of een eindstatus; het aantal `encode_skipped` daalt dus.
+- **Eindige exponentiële backoff.** Mislukt, afgebroken, door MediaGuard afgekeurd (ook de
+  oude `rejected`-jobs uit 1.4.3), teruggezet na activatie of te traag: opnieuw na 24 u, 48 u,
+  96 u en daarna elke 7 dagen. Een onderbroken encode krijgt eerst 15, 30 en 60 minuten, ook
+  begrensd op 7 dagen; een lock of een tijdelijk onbereikbare encoder houdt een bestand kort
+  tegen (1 uur, 15 minuten). Herhaalde poortweigeringen in `encoding_autopilot_skips`
+  (identiteit, encoderfout, onleesbaar) verdubbelen tot 7 dagen; oude rijen (bijvoorbeeld de 30
+  dagen voor "al AV1") gelden hooguit 7 dagen na hun laatste wijziging. Er is geen
+  schemawijziging: de PostgreSQL-export naar 1.3.8 blijft ongewijzigd werken.
+- **Definitief afgekeurd los van mislukt en bezig.** Alleen een bewuste afkeuring is
+  definitief: kwaliteit onder de grens (VMAF/SSIM, videobitrate onder de ondergrens), te
+  weinig besparing of door de gebruiker afgewezen. Een mislukte kwaliteitsmeting is geen
+  oordeel en krijgt backoff. Per bestand tonen API en webinterface `code`, `reason_nl`,
+  `attempts`, `retry_after`, `permanent` en `disposition`.
+- **Opnieuw aanbieden.** De AV1-wachtrij heeft een inklapbare kaart "Wacht op de autopilot"
+  met het aantal in backoff en het vroegste tijdstip, en per bestand pad, reden, pogingen,
+  volgende poging en of het backoff of definitief is. "Opnieuw aanbieden" werkt per bestand
+  en in bulk (selectie). Nieuw: `GET /api/v1/encoding/autopilot/backoff` (kijker) en
+  `POST /api/v1/encoding/autopilot/requeue` (operator, auditregel
+  `encoding.autopilot_requeue`, wist backoff, definitieve afkeuring, poortweigering en zet
+  open planitems terug op `planned`; met `run_now` meteen een ronde).
+- **Onleesbare bestanden.** Een ffprobe-fout van de encoder op één bestand (404, 422, buiten
+  de mediaroots) heet nu `UNREADABLE_SOURCE` in plaats van `ENCODER_UNAVAILABLE`. De ronde gaat
+  door met de overige bestanden, het planitem blijft open met backoff in plaats van stil op
+  `blocked`, en per ronde krijgen hooguit 10 bestanden een begrensde diagnose (bestaat het,
+  grootte, ffprobe-uitvoer). Er komt één gegroepeerde melding, bijgewerkt als de lijst
+  verandert en vanzelf opgelost als hij leeg is. Is de encoder echt weg, dan blijft het
+  planitem gepland en stopt de ronde zoals voorheen.
+- **Waakhond voor lege rondes.** Instelling `encoding.autopilot_empty_rounds_alert`
+  (standaard 3, minimaal 1): na zoveel rondes zonder kandidaten terwijl een lopend plan open
+  AV1-items heeft en de autopilot aan staat zonder blokkade, volgt één melding met de oorzaak
+  (aantal in backoff met het vroegste tijdstip, definitief afgekeurd, onleesbaar). Opgelost
+  zodra er weer kandidaten zijn of het plan geen open AV1-items meer heeft.
+
 ## 1.4.10 — 2026-12-12
 
 - **Een hangende downloadmap bevriest MediaGuard niet meer.** Op 12 december hing de kern ruim

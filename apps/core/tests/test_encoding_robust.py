@@ -27,7 +27,7 @@ def test_too_slow_is_retried_later_not_blocked_forever(ctx):
     from mediaguard import attention, health_summary
 
     assert autopilot.classify_failure("skipped", SLOW) == "slow"
-    assert autopilot.classify_failure("skipped", "Geen besparing") is None
+    assert autopilot.classify_failure("skipped", "Geen besparing") == "not_worth"
     _add(ctx, "/s/a.mkv", "skipped", skip=SLOW, hours_ago=2)
     st = autopilot.retry_states(ctx)["/s/a.mkv"]
     assert st["state"] == "wait" and st["kind"] == "slow"
@@ -36,14 +36,15 @@ def test_too_slow_is_retried_later_not_blocked_forever(ctx):
     assert "/s/b.mkv" not in autopilot._known_paths(ctx)  # mag weer worden aangeboden
     # ander overslaan (geen winst, HDR10+, …) blijft definitief
     _add(ctx, "/s/c.mkv", "skipped", skip="Geen besparing: origineel blijft")
-    assert autopilot.retry_states(ctx)["/s/c.mkv"]["state"] == "blocked"
+    assert autopilot.retry_states(ctx)["/s/c.mkv"]["state"] == "permanent"
     # 'te traag' telt niet als AV1-fout
     assert not health_summary.error_items(ctx, "av1_failed")
-    # na drie keer te traag: stil laten staan, geen 'lukt niet'-melding
+    # na drie keer te traag: eindige backoff (96 u), geen 'lukt niet'-melding
     for hours in (80, 60):
         _add(ctx, "/s/d.mkv", "skipped", skip=SLOW, hours_ago=hours)
     _add(ctx, "/s/d.mkv", "skipped", skip=SLOW, hours_ago=30)
-    assert autopilot.retry_states(ctx)["/s/d.mkv"]["state"] == "blocked"
+    st = autopilot.retry_states(ctx)["/s/d.mkv"]
+    assert st["state"] == "wait" and st["attempts"] == 3
     keys = {i["key"] for i in attention._encoding(ctx)}
     assert "encoding.failed_final" not in keys
 
