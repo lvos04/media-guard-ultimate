@@ -539,7 +539,7 @@ async def run_batch(ctx: AppContext, plan_id: int, track: str = "all") -> dict[s
             known = known_reasons(ctx, states)
     processed, deferred = 0, []
     encoder_down = False
-    diag = diag_budget()  # begrensde diagnose van onleesbare bestanden per batch
+    diag = diag_budget(ctx)  # begrensde diagnose van onleesbare bestanden per batch
     for item in rows:
         context = loads(item.get("context_json"), {}) or {}
         chain = {"instance": item["instance_id"]} if item["instance_id"] else None

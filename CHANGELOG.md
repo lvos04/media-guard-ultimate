@@ -48,15 +48,24 @@
   hangende share geeft "geen antwoord binnen 25 s (share hangt?)" en bevriest niets. Leest
   MediaGuard het bestand zelf wél (ontbrekende mount, pad buiten de mediaroots of rechten van
   de encoder), dan krijgt alleen dat bestand code `ENCODER_UNREADABLE`: een wachttijd van 1 uur
-  zonder verdubbeling. De rest van die map slaat de ronde over, en bestanden uit andere mappen
-  gaan gewoon door. Zo legt één map nooit de hele AV1-autopilot stil. Het geval is zichtbaar in
-  de melding ("onleesbaar voor de encoder, wel voor MediaGuard"), in de backofflijst, in het
-  open planitem en in de oorzaak van de waakhond. Het telt niet als "baan vol". Pas als
-  bestanden uit drie verschillende mappen achter elkaar onleesbaar zijn zonder dat MediaGuard
-  een defect ziet, ligt het aan de encoder zelf (kapotte ffprobe). Dan krijgen ze een korte
-  wachttijd zonder verdubbeling en stopt de ronde, zodat AV1 vanzelf verdergaat zodra de
-  encoder hersteld is. Er komt één gegroepeerde melding, bijgewerkt als de lijst verandert en
-  pas opgelost na een volledige ronde. Is de encoder echt weg, dan blijft het planitem gepland
+  zonder verdubbeling. Bestanden worden daarvoor gegroepeerd per bibliotheekwortel (hoofdmap
+  uit Sonarr/Radarr of `MG_LIBRARY_ROOTS`), anders per mount met de eerste map eronder, anders
+  per map. Eén map per film (Radarr) op een mount die de encoder mist, is zo één groep. De rest
+  van die groep slaat de ronde over, en zolang de rij van dat bestand geldt, biedt de autopilot
+  geen bestanden uit die groep aan: hooguit één poging per groep per uur, en een grote map
+  vooraan vult nooit het kandidatenvenster. Bestanden uit andere groepen gaan gewoon door, ook
+  met één vrije plek. Zo legt één map of mount nooit de hele AV1-autopilot stil. Het geval is
+  zichtbaar in de melding ("onleesbaar voor de encoder, wel voor MediaGuard"), in de
+  backofflijst, in het open planitem van dat bestand en in de oorzaak van de waakhond, die ook
+  de wachtende bestanden van die groep als "onleesbaar voor de encoder" telt. Het telt niet als
+  "baan vol". Pas als bestanden uit drie verschillende groepen achter elkaar onleesbaar zijn
+  zonder dat MediaGuard een defect ziet, ligt het aan de encoder zelf (kapotte ffprobe,
+  ontbrekende encoder-mounts). Dan krijgen ze een wachttijd van 15 minuten zonder
+  verdubbeling, stopt de ronde, en volgt een eigen melding ("De encoder leest geen enkel
+  bestand, terwijl MediaGuard ze wel kan lezen of er geen defect in ziet"). Die verdwijnt
+  vanzelf zodra er weer een encode is ingediend of een ronde zonder die stop volledig doorloopt.
+  Voor de onleesbare bestanden komt één gegroepeerde melding, bijgewerkt als de lijst verandert
+  en pas opgelost na een volledige ronde. Is de encoder echt weg, dan blijft het planitem gepland
   en stopt de ronde zoals voorheen. Een gelukte indiening wist de poortweigering van dat
   bestand, zodat een latere weigering weer bij de eerste wachttijd begint.
 - **Waakhond voor lege rondes.** Instelling `encoding.autopilot_empty_rounds_alert`

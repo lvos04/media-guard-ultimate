@@ -17,7 +17,7 @@ import logging
 import re
 import time
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query
@@ -449,7 +449,8 @@ DIAG_TIMEOUT_S = 20                   # ffprobe in core
 DIAG_FILE_S = DIAG_TIMEOUT_S + 5      # hard per bestand (stat + ffprobe), ook bij D-state
 DIAG_ROUND_S = 60                     # alle diagnoses van één ronde samen
 # Onleesbaar zonder dat core een defect bevestigt, achter elkaar uit zoveel verschillende
-# mappen: encoderbreed (één map zonder mount in de encoder legt de rest niet stil)
+# groepen (source_group): encoderbreed (één wortel zonder mount in de encoder legt de rest
+# niet stil)
 UNREADABLE_STREAK = 3
 ENCODER_SIDE = "De encoder kan dit bestand niet lezen, MediaGuard wel"
 # Eigen code (per bestand, korte wachttijd zonder verdubbeling): de encoder leest het bestand
@@ -459,15 +460,47 @@ ENCODER_HINT = "mount, mediaroots of rechten van de encoder controleren"
 UNREADABLE_CODES = ("UNREADABLE_SOURCE", ENCODER_UNREADABLE)
 
 
-def diag_budget() -> dict[str, Any]:
-    """Diagnosebudget voor één ronde (aantal, tijd, reeks onbevestigd onleesbaar)."""
+def library_roots(ctx: AppContext) -> list[str]:
+    """Bekende bibliotheekwortels (hoofdmappen uit Sonarr/Radarr, ``MG_LIBRARY_ROOTS``),
+    langste eerst. Alleen de database: geen I/O op shares."""
+    rows = ctx.db.fetch_all("SELECT DISTINCT root_folder_path AS p FROM lib_items WHERE "
+                            "COALESCE(root_folder_path,'')<>''")
+    roots = {str(r["p"]).rstrip("/") for r in rows} | \
+        {str(p).rstrip("/") for p in ctx.settings.library_roots}
+    return sorted(roots - {""}, key=len, reverse=True)
+
+
+def source_group(path: str, roots: list[str]) -> str:
+    """Groep voor 'onleesbaar voor de encoder': de bibliotheekwortel (één map per film blijft
+    zo één groep), anders de echte mount plus de eerste map eronder, anders de map zelf."""
+    root = next((r for r in roots if P.under(path, r)), None)
+    if root:
+        return root
+    mount, parent = P.mount_key(path), PurePosixPath(path).parent
+    if P.under(str(parent), mount):  # echte submount (niet / of /tmp)
+        return str(PurePosixPath(mount, *parent.relative_to(mount).parts[:1]))
+    return str(parent)
+
+
+def diag_budget(ctx: AppContext | None = None) -> dict[str, Any]:
+    """Diagnosebudget voor één ronde (aantal, tijd, reeks onbevestigd onleesbaar, groepen die
+    alleen de encoder niet leest, encoderbrede stop)."""
     return {"left": DIAG_PER_ROUND, "deadline": time.monotonic() + DIAG_ROUND_S,
-            "streak": [], "dirs": set(), "stop": False}
+            "streak": [], "groups": set(), "stop": False, "wide": False,
+            "roots": [] if ctx is None else library_roots(ctx)}
 
 
 def dir_skipped(diag: dict[str, Any], path: str) -> bool:
-    """Deze ronde al een bestand uit deze map dat alleen de encoder niet leest: rest overslaan."""
-    return bool(path) and str(Path(path).parent) in diag["dirs"]
+    """Deze ronde al een bestand uit deze groep (``source_group``) dat alleen de encoder niet
+    leest: de rest van die groep overslaan."""
+    return bool(path and diag["groups"]) and source_group(path, diag["roots"]) in diag["groups"]
+
+
+def _unreadable_groups(ctx: AppContext, roots: list[str]) -> set[str]:
+    """Groepen met een actieve ``ENCODER_UNREADABLE``-rij (N8): die bieden we niet aan tot de
+    rij verloopt, dus hooguit één probe per groep per wachttijd."""
+    return {source_group(str(r["path"]), roots) for r in _active_skips(ctx)
+            if r["code"] == ENCODER_UNREADABLE}
 
 
 def diagnose_source(path: str) -> tuple[str, str]:
@@ -552,11 +585,12 @@ async def remember_gate_skip(ctx: AppContext, path: str, exc: Any,
 
     Leest core het bestand wel (oordeel 'healthy'), dan krijgt alleen dat bestand een korte
     wachttijd zonder verdubbeling (``ENCODER_UNREADABLE``) en slaat de ronde de rest van die
-    map over (``dir_skipped``). True: bestanden uit minstens ``UNREADABLE_STREAK``
-    verschillende mappen achter elkaar onleesbaar zonder defect in core; dat is encoderbreed
-    (kapotte ffprobe), de aanroeper stopt de ronde."""
+    groep over (``dir_skipped``). True: bestanden uit minstens ``UNREADABLE_STREAK``
+    verschillende groepen achter elkaar onleesbaar zonder defect in core; dat is encoderbreed
+    (kapotte ffprobe), de aanroeper stopt de ronde en ``diag['wide']`` wordt gezet."""
     code, reason = str(exc.code), str(exc.message)
     streak: list[str] = [] if diag is None else diag["streak"]
+    roots: list[str] = [] if diag is None else diag["roots"]
     if code != "UNREADABLE_SOURCE" or not path:
         streak.clear()
         if code in GLOBAL_SKIPS or not path:
@@ -569,18 +603,21 @@ async def remember_gate_skip(ctx: AppContext, path: str, exc: Any,
         streak.clear()
     elif verdict in ("healthy", "unknown"):
         streak.append(path)
-    if len({str(Path(p).parent) for p in streak}) >= UNREADABLE_STREAK:
-        why = (f"{len(streak)} bestanden uit verschillende mappen achter elkaar onleesbaar voor "
+    if len({source_group(p, roots) for p in streak}) >= UNREADABLE_STREAK:
+        why = (f"{len(streak)} bestanden uit verschillende bibliotheekmappen achter elkaar "
+               "onleesbaar voor "
                "de encoder zonder dat MediaGuard een defect ziet: waarschijnlijk een "
                "encoderprobleem")
         for p in streak:
             _remember_skip(ctx, p, "ENCODER_UNAVAILABLE",
                            f"{why}: {reason} — {text}" if p == path else why)
         streak.clear()
+        if diag is not None:
+            diag["wide"] = True
         return True
     if verdict == "healthy":
         if diag is not None:
-            diag["dirs"].add(str(Path(path).parent))
+            diag["groups"].add(source_group(path, roots))
         _skip_for_file(ctx, path, ENCODER_UNREADABLE,
                        f"{ENCODER_SIDE} ({ENCODER_HINT}; geen defect bestand): {reason} — {text}")
         return False
@@ -628,9 +665,15 @@ def _pick_candidates(ctx: AppContext, free: int,
     known = _known_paths(ctx)
     failing = [str(r["path"]) for r in probe.status(ctx)["failing"]]
     want = max(free * 20, 20)
+    roots = library_roots(ctx)
+    held_groups = _unreadable_groups(ctx, roots)
+
+    def held(path: str) -> bool:  # N8: zo'n groep vult het venster niet
+        return bool(held_groups) and source_group(path, roots) in held_groups
+
     # 1.4.11: eerst de open AV1-items van lopende plannen (ook 'encode_skipped'), zodat plan en
     # autopilot hetzelfde werk zien, ongeacht waar de bibliotheekcursor staat.
-    candidates: list[Any] = _plan_candidates(ctx, known, failing, want)
+    candidates: list[Any] = _plan_candidates(ctx, known, failing, want, held)
     if len(candidates) >= want:
         return _order(candidates, cpu_full)
     known |= {c.item.path for c in candidates}
@@ -646,7 +689,7 @@ def _pick_candidates(ctx: AppContext, free: int,
                                           "limit": SCAN_BATCH, "offset": 0}))
     for item in batch:
         seen += 1
-        if not item.path or item.path in known or not item.has_file:
+        if not item.path or item.path in known or not item.has_file or held(item.path):
             continue
         if failing and any(probe._under(item.path, root) for root in failing):
             continue  # schrijftest van die map faalt: vervangen zou toch niet lukken
@@ -698,7 +741,7 @@ def _plan_rows(ctx: AppContext) -> list[dict[str, Any]]:
 
 
 def _plan_candidates(ctx: AppContext, known: set[str], failing: list[str],
-                     want: int) -> list[Any]:
+                     want: int, held: Any = lambda _p: False) -> list[Any]:
     from mediaguard.db import loads
     from mediaguard.optimization.planner import Classified
     from mediaguard.optimization.provider import LibraryItem
@@ -708,7 +751,7 @@ def _plan_candidates(ctx: AppContext, known: set[str], failing: list[str],
     seen: set[str] = set()
     for r in _plan_rows(ctx):
         path = str(r["path"])
-        if path in seen or path in known:
+        if path in seen or path in known or held(path):
             continue
         if failing and any(probe._under(path, root) for root in failing):
             continue  # schrijftest van die map faalt: vervangen zou toch niet lukken
@@ -784,14 +827,14 @@ async def tick(ctx: AppContext) -> dict[str, Any]:
         return {"submitted": 0, "waiting": f"{awaiting} omgezette bestanden wachten op "
                                            "plaatsing; nieuwe pas als die geplaatst zijn"}
     sync_plan_items(ctx, retry_states(ctx))
-    diag = diag_budget()
+    diag = diag_budget(ctx)
     # Eerst bestanden die nu opnieuw mogen (bv. PermissionError en de schrijftest slaagt
     # weer): niet wachten tot de bibliotheekscan ze toevallig weer tegenkomt (rapport 5, T8).
     retried, skipped = await _resubmit_due(ctx, budget, diag)
     if not budget.has_room() or diag["stop"]:
         _note_submit(ctx, retried)
         return {"submitted": retried, "retried": retried, "skipped": skipped,
-                "candidates": 0, "lanes": budget.view()}
+                "candidates": 0, "lanes": budget.view(), "encoder_wide": diag["wide"]}
     # De selectie leest de hele bibliotheek en draait daarom buiten de event loop (was:
     # ~17 s geblokkeerd per ronde bij 100k bestanden; hooks en UI stonden dan stil).
     candidates = await asyncio.to_thread(_pick_candidates, ctx, budget.free_total(),
@@ -840,7 +883,7 @@ async def tick(ctx: AppContext) -> dict[str, Any]:
     # door een encoderstoring); pas dan mag de melding over onleesbare bestanden weg (K7)
     return {"submitted": submitted + retried, "retried": retried, "skipped": skipped,
             "candidates": len(candidates), "gpu_left": gpu_left, "lanes": budget.view(),
-            "complete": complete or not budget.has_room()
+            "encoder_wide": diag["wide"], "complete": complete or not budget.has_room()
             or budget.refusals() >= lanes.MAX_LANE_FULL_PER_ROUND}
 
 
@@ -917,6 +960,7 @@ async def _resubmit_due(ctx: AppContext, budget: lanes.LaneBudget | int,
 
 
 UNREADABLE_KEY = "av1-autopilot-onleesbaar"
+WIDE_KEY = "av1-encoder-probe-wide"
 EMPTY_KEY = "av1-autopilot-lege-rondes"
 EMPTY_STATE = "encoding_autopilot_empty_rounds"
 # wereldwijde omstandigheden, geen eigenschap van het bestand: niet in het overzicht per bestand
@@ -937,6 +981,7 @@ async def run_round(ctx: AppContext) -> dict[str, Any]:
         result = await tick(ctx)
         try:
             notify_unreadable(ctx, result)
+            notify_encoder_wide(ctx, result)
             watch_empty_rounds(ctx, result)
         except Exception:  # noqa: BLE001 - een melding mag de ronde nooit laten mislukken
             LOGGER.exception("autopilotmeldingen mislukt")
@@ -982,6 +1027,24 @@ def notify_unreadable(ctx: AppContext, result: dict[str, Any] | None = None) -> 
     return len(rows)
 
 
+def notify_encoder_wide(ctx: AppContext, result: dict[str, Any]) -> bool:
+    """Encoderbrede stop zichtbaar maken (niet stil als 'baan vol'); vanzelf opgelost zodra
+    een encode is ingediend of een ronde zonder die stop volledig doorloopt."""
+    from mediaguard.api.system import notify, resolve_notifications
+
+    if result.get("encoder_wide"):
+        notify(ctx, "warning", "AV1 staat stil: de encoder leest geen enkel bestand",
+               "De encoder leest geen enkel bestand, terwijl MediaGuard ze wel kan lezen of er "
+               "geen defect in ziet (controleer encoder-mounts, mediaroots of ffprobe). Bestanden "
+               f"uit {UNREADABLE_STREAK} verschillende bibliotheekmappen waren achter elkaar "
+               "onleesbaar; MediaGuard probeert het over 15 minuten opnieuw.",
+               link="/av1/wachtrij", dedupe_key=WIDE_KEY)
+        return True
+    if result.get("submitted") or result.get("complete"):
+        resolve_notifications(ctx, WIDE_KEY)
+    return False
+
+
 def plan_breakdown(ctx: AppContext) -> dict[str, Any]:
     """Waarom de open AV1-items van lopende plannen nu niet worden aangeboden."""
     from mediaguard.mediaserver.service import watched_paths
@@ -991,6 +1054,8 @@ def plan_breakdown(ctx: AppContext) -> dict[str, Any]:
     skips = {str(r["path"]): r for r in _active_skips(ctx)}
     watched = watched_paths(ctx)
     failing = [str(r["path"]) for r in probe.status(ctx)["failing"]]
+    roots = library_roots(ctx)
+    held_groups = _unreadable_groups(ctx, roots)
     counts: dict[str, int] = dict.fromkeys(
         ("klaar", "afgekeurd", "bezig", "baan_vol", "backoff", "onleesbaar",
          "encoder_onleesbaar", "poort", "bekeken", "schrijftest", "kandidaat"), 0)
@@ -1016,6 +1081,8 @@ def plan_breakdown(ctx: AppContext) -> dict[str, Any]:
             counts["bekeken"] += 1
         elif failing and any(probe._under(path, root) for root in failing):
             counts["schrijftest"] += 1
+        elif held_groups and source_group(path, roots) in held_groups:
+            counts["encoder_onleesbaar"] += 1  # groep wacht op de probe van dat ene bestand
         else:
             counts["kandidaat"] += 1
         if when and (earliest is None or when < earliest):

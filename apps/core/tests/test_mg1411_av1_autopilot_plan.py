@@ -36,7 +36,12 @@ def _ago(hours: float) -> str:
 
 
 @pytest.fixture
-def setup(client, ctx, tmp_path):
+def setup(client, ctx, tmp_path, monkeypatch):
+    from mediaguard.downloads import paths as P
+
+    # deterministisch, waar tmp_path ook staat: geen echte mounts, de groep van een bestand
+    # (autopilot.source_group) is dan de bibliotheekwortel of anders de map zelf
+    monkeypatch.setattr(P, "_mountpoints", lambda: [])
     ctx.settings.staging_dir.mkdir(parents=True, exist_ok=True)
     fake = install(ctx, ctx.settings.staging_dir)
     recovery.mark_heartbeat(ctx)
@@ -686,7 +691,8 @@ async def test_n1_encoder_only_unreadable_is_not_a_broken_file(ctx, setup, monke
     assert result["submitted"] == 0 and result["complete"]
     # zichtbaar als onleesbaar (voor de encoder), niet als 'baan vol'
     assert autopilot.overview(ctx)["unreadable"] == 1
-    assert autopilot.plan_breakdown(ctx)["counts"]["encoder_onleesbaar"] == 1
+    # het gediagnosticeerde bestand plus de 3 uit dezelfde map die zijn uur afwachten (N8)
+    assert autopilot.plan_breakdown(ctx)["counts"]["encoder_onleesbaar"] == 4
     # encoder hersteld: na de korte wachttijd gaat alles gewoon door (en de skip verdwijnt, K9)
     for p in paths:
         fake.add_source(Path(p), codec="hevc", height=2160)
@@ -765,14 +771,15 @@ async def test_b3_one_map_unreadable_for_encoder_never_stalls_other_maps(client,
                             (a[0],))
     assert item["status"] == "encode_skipped"
     assert "Wacht tot" in item["result_json"] and autopilot.ENCODER_SIDE in item["result_json"]
-    # volgende rondes: per ronde één bestand uit map A erbij, nooit een stop of baan_vol
+    # volgende rondes: map A wacht het uur van a0 af (N8: geen nieuwe probe, het venster blijft
+    # vrij), nooit een stop of baan_vol; de rest van map A telt wel als onleesbaar voor de encoder
     for _ in range(2):
         _shift(ctx, 10)
         result = await autopilot.run_round(ctx)
         assert result["complete"]
     codes = {r["path"]: r["code"] for r in ctx.db.fetch_dicts(
         "SELECT path, code FROM encoding_autopilot_skips")}
-    assert codes == dict.fromkeys(a, autopilot.ENCODER_UNREADABLE)
+    assert codes == {a[0]: autopilot.ENCODER_UNREADABLE}
     info = autopilot.plan_breakdown(ctx)
     assert info["counts"]["encoder_onleesbaar"] == 3 and info["counts"]["baan_vol"] == 0
     assert "onleesbaar voor de encoder" in autopilot._cause_nl(info)
@@ -810,6 +817,117 @@ async def test_b3_encoder_wide_failure_over_three_maps_stops_the_round(ctx, setu
     assert all(datetime.fromisoformat(r["retry_after"]) - datetime.fromisoformat(
         r["updated_at"]) <= timedelta(minutes=15) for r in rows)
     assert result["submitted"] == 0 and not result["complete"] and not fake.jobs
+    # B4.2: zichtbaar met een eigen melding, niet stil als 'baan vol'
+    assert result["encoder_wide"]
+    note = _note(ctx, autopilot.WIDE_KEY)
+    assert note["resolved_at"] is None
+    assert "De encoder leest geen enkel bestand" in note["body"]
+    # encoder leest weer: na de korte wachttijd een ingediende encode, de melding is weg
+    for p in [*bad, later]:
+        fake.add_source(Path(p), codec="hevc", height=2160)
+    _shift(ctx, 16)
+    result = await autopilot.run_round(ctx)
+    assert result["submitted"] and not result["encoder_wide"]
+    assert _note(ctx, autopilot.WIDE_KEY)["resolved_at"] is not None
+
+
+def _note(ctx, key):
+    return ctx.db.fetch_one("SELECT body, resolved_at FROM notifications WHERE dedupe_key=? "
+                            "ORDER BY id DESC LIMIT 1", (key,))
+
+
+def _roots(ctx, *roots):
+    """Radarr-hoofdmappen zoals de bibliotheeksync ze vastlegt (lib_items.root_folder_path)."""
+    now = utcnow()
+    ctx.db.execute("INSERT INTO instances(id,app,media_type,name,url,created_at,updated_at) "
+                   "VALUES ('radarr-films','radarr','movie','Films','http://x',?,?) "
+                   "ON CONFLICT DO NOTHING", (now, now))
+    for i, root in enumerate(roots):
+        ctx.db.execute("INSERT INTO lib_items(instance_id,kind,provider_id,title,"
+                       "root_folder_path,synced_at) VALUES ('radarr-films','movie',?,?,?,?)",
+                       (9000 + i, f"Film {i}", f"{root}/", now))
+
+
+def test_b4_source_group_is_library_root_or_mount_not_title_folder(ctx, monkeypatch):
+    from mediaguard.downloads import paths as P
+
+    monkeypatch.setattr(P, "_mountpoints", lambda: ["/", "/tmp", "/data"])
+    group = autopilot.source_group
+    # één map per film onder een echte mount: mount + eerste map eronder
+    assert group("/data/films4k/Film4K 0/a.mkv", []) == "/data/films4k"
+    assert group("/data/films4k/Film4K 1/b.mkv", []) == "/data/films4k"
+    assert group("/data/films/Film 0/c.mkv", []) == "/data/films"
+    assert group("/data/los.mkv", []) == "/data"
+    # / en /tmp tellen niet als mount: dan de map zelf
+    assert {group(f"/tmp/t/root{i}/x.mkv", []) for i in range(3)} == \
+        {"/tmp/t/root0", "/tmp/t/root1", "/tmp/t/root2"}
+    # een bekende bibliotheekwortel gaat voor, de langste eerst
+    _roots(ctx, "/mnt/uhd", "/mnt/uhd/remux")
+    roots = autopilot.library_roots(ctx)
+    assert roots == ["/mnt/uhd/remux", "/mnt/uhd"]
+    assert group("/mnt/uhd/Film A (2020)/a.mkv", roots) == "/mnt/uhd"
+    assert group("/mnt/uhd/remux/Film B/b.mkv", roots) == "/mnt/uhd/remux"
+
+
+async def test_b4_missing_mount_with_one_folder_per_film_never_stalls(client, ctx, setup,
+                                                                      monkeypatch):
+    fake, tmp = setup
+    _fake_ffprobe(monkeypatch, tmp, 0, "codec_type=video")  # core leest alles
+    _roots(ctx, tmp / "films4k", tmp / "films")
+    plan = _plan(ctx)
+    uhd = [_file(fake, tmp, "movie", readable=False, folder=f"films4k/Film4K {i}")
+           for i in range(8)]
+    ok = [_file(fake, tmp, "movie", folder=f"films/Film {i}") for i in range(3)]
+    for i, p in enumerate(uhd):
+        _item(ctx, plan, p, n=i + 1)
+    for i, p in enumerate(ok):
+        _item(ctx, plan, p, n=100 + i)
+    ctx.db.execute("UPDATE optimization_items SET est_saving_bytes=est_saving_bytes+10000000000 "
+                   "WHERE path LIKE '%films4k%'")
+    result = await autopilot.run_round(ctx)
+    # ronde 1: de gezonde films gaan door; films4k is één groep, geen encoderbrede stop
+    assert {j["request"]["source_path"] for j in fake.jobs.values()} == set(ok)
+    assert result["complete"] and not result["encoder_wide"]
+    skips = ctx.db.fetch_dicts("SELECT path, code FROM encoding_autopilot_skips")
+    assert skips == [{"path": uhd[0], "code": autopilot.ENCODER_UNREADABLE}]
+    note = _note(ctx, autopilot.UNREADABLE_KEY)
+    assert note["resolved_at"] is None and "films4k" in note["body"]
+    assert _note(ctx, autopilot.WIDE_KEY) is None
+    view = client.get("/api/v1/encoding/autopilot/backoff").json()
+    assert [i["path"] for i in view["items"]] == [uhd[0]]
+    item = ctx.db.fetch_one("SELECT status, result_json FROM optimization_items WHERE path=?",
+                            (uhd[0],))
+    assert item["status"] == "encode_skipped" and autopilot.ENCODER_SIDE in item["result_json"]
+    # anderhalf uur rondes van 10 min: nooit ENCODER_UNAVAILABLE, nooit 'baan vol'
+    for _ in range(9):
+        _shift(ctx, 10)
+        result = await autopilot.run_round(ctx)
+        assert result["complete"] and not result["encoder_wide"]
+    codes = {r["code"] for r in ctx.db.fetch_dicts("SELECT code FROM encoding_autopilot_skips")}
+    assert codes == {autopilot.ENCODER_UNREADABLE}
+    info = autopilot.plan_breakdown(ctx)
+    assert info["counts"]["encoder_onleesbaar"] == 8 and info["counts"]["baan_vol"] == 0
+
+
+async def test_n8_big_unreadable_folder_first_never_clogs_the_window(ctx, setup, monkeypatch):
+    fake, tmp = setup
+    _fake_ffprobe(monkeypatch, tmp, 0, "codec_type=video")
+    ctx.config.set("global", "", "encoding.autopilot_queue_depth", 1, "t")  # vrij = 1
+    plan = _plan(ctx)
+    eps = [_file(fake, tmp, f"ep{i}-gpu", readable=False, folder="Serie A") for i in range(40)]
+    b = _file(fake, tmp, "b-gpu", folder="mapB")
+    for i, p in enumerate(eps):
+        _item(ctx, plan, p, n=i + 1)
+    _item(ctx, plan, b, n=100)
+    ctx.db.execute("UPDATE optimization_items SET est_saving_bytes=est_saving_bytes+10000000000 "
+                   "WHERE path LIKE '%Serie A%'")
+    for _ in range(2):  # ronde 1 en 2, interval 10 min
+        await autopilot.run_round(ctx)
+        _shift(ctx, 10)
+    assert [j["request"]["source_path"] for j in fake.jobs.values()] == [b]
+    # één probe voor de hele map in dat uur
+    assert [r["path"] for r in ctx.db.fetch_dicts(
+        "SELECT path FROM encoding_autopilot_skips")] == [eps[0]]
 
 
 async def test_n4_lane_full_is_not_a_gate_and_disabling_resolves_the_alert(ctx, setup):
