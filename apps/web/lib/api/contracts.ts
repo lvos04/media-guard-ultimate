@@ -425,3 +425,32 @@ export interface EncodingJob { id: number; instance_id: string | null; media_kin
 export interface ArrResource { id: number; name: string; enable?: boolean; implementation?: string; implementationName?: string; protocol?: string; priority?: number; [key: string]: unknown }
 export interface SeerrCheck { check: string; ok: boolean | null; expected: unknown; actual: unknown; message_nl: string }
 export interface SeerrRouteReport { ok?: boolean; checked_at?: string; unmapped_servers?: unknown[]; instances?: Array<{ instance_id: string; ok: boolean | null; checks: SeerrCheck[]; message_nl?: string; server?: { name?: string; id?: number } | null }>; [key: string]: unknown }
+/** AV1-autopilot (1.4.11): per bestand backoff of definitief afgekeurd (GET /encoding/autopilot/backoff). */
+export interface AutopilotBackoffItem {
+  path: string;
+  title: string;
+  code: string;
+  reason_nl: string;
+  attempts: number;
+  retry_after: string | null;
+  permanent: boolean;
+  disposition: "backoff" | "afgekeurd" | "onleesbaar";
+  source: "encode" | "poort";
+  job_id: number | null;
+}
+export interface AutopilotBackoff {
+  waiting: number;
+  permanent: number;
+  unreadable: number;
+  earliest_retry_after: string | null;
+  total: number;
+  items: AutopilotBackoffItem[];
+  truncated: boolean;
+}
+/** POST /encoding/autopilot/requeue (operator): backoff, afkeuring en poortweigering vergeten. */
+export interface AutopilotRequeueResult {
+  requeued: number;
+  items: Array<{ path: string; previous_code: string | null; plan_items: number }>;
+  skipped: Array<{ path: string; reason_nl: string }>;
+  round?: { candidates: number; submitted: number; retried: number; [key: string]: unknown };
+}

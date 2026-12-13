@@ -108,13 +108,15 @@ REAL_DEFERRAL = ("(j.error NOT LIKE 'Activatie uitgesteld:%' OR j.error LIKE '%e
 
 
 def _av1_problems(ctx: AppContext) -> dict[str, int]:
-    from mediaguard.encoding.autopilot import retry_states
+    from mediaguard.encoding.autopilot import ERROR_KINDS, retry_states
 
     states = retry_states(ctx)
-    # 'te traag' (kind slow) is een bewuste overslag die later opnieuw mag: geen fout
-    failed = sum(1 for st in states.values() if st["state"] in ("final", "wait", "retry")
-                 and st.get("kind") != "slow")
-    final = sum(1 for st in states.values() if st["state"] == "final")
+    # alleen echte fouten: 'te traag' en 'teruggezet' wachten gewoon op hun volgende poging
+    failed = sum(1 for st in states.values() if st["state"] in ("wait", "retry")
+                 and st.get("kind") in ERROR_KINDS)
+    # 1.4.11: geen eindstand meer; 'final' = backoff staat op de grens (7 dagen)
+    final = sum(1 for st in states.values() if st.get("exhausted")
+                and st.get("kind") in ERROR_KINDS)
     # niet meer meetellen zodra hetzelfde bestand later wél geplaatst is (rapport 3, R4)
     # rapport 6 / N5: een tijdelijk uitgestelde activatie (download loopt nog, noodstop,
     # slot) is een wachtstand die vanzelf verdergaat, geen fout. Alleen een uitstel door
@@ -309,11 +311,11 @@ def error_items(ctx: AppContext, key: str, limit: int = 200) -> list[dict[str, A
                  "href": (f"/av1/wachtrij?job={r['encoder_job_id']}" if r["encoder_job_id"]
                           else "/av1/wachtrij")} for r in rows]
     if key == "av1_failed":
-        from mediaguard.encoding.autopilot import retry_states
+        from mediaguard.encoding.autopilot import ERROR_KINDS, retry_states
 
         out = []
         for path, st in retry_states(ctx).items():
-            if st["state"] in ("final", "wait", "retry") and st.get("kind") != "slow":
+            if st["state"] in ("wait", "retry") and st.get("kind") in ERROR_KINDS:
                 out.append({"id": st.get("job_id"), "title": _name(path),
                             "reason_nl": st.get("error") or "", "state": st["state"],
                             "attempts": st.get("attempts"),

@@ -525,14 +525,21 @@ async def run_batch(ctx: AppContext, plan_id: int, track: str = "all") -> dict[s
     # zelfde overslaanregels als de AV1-autopilot: net bekeken altijd (het bestand wordt
     # anders tijdens het kijken vervangen); continu ook eerdere resultaten en backoff
     watched: set[str] = set()
-    known: set[str] = set()
+    known: dict[str, str] = {}
+    states: dict[str, dict[str, Any]] = {}
+    from mediaguard.encoding.autopilot import diag_budget, dir_skipped
+
     if any(r["action"] == "av1" for r in rows):
-        from mediaguard.encoding.autopilot import _known_paths
+        from mediaguard.encoding.autopilot import known_reasons, retry_states
         from mediaguard.mediaserver.service import watched_paths
 
         watched = watched_paths(ctx)
-        known = _known_paths(ctx) if continuous else set()
+        if continuous:
+            states = retry_states(ctx)
+            known = known_reasons(ctx, states)
     processed, deferred = 0, []
+    encoder_down = False
+    diag = diag_budget(ctx)  # begrensde diagnose van onleesbare bestanden per batch
     for item in rows:
         context = loads(item.get("context_json"), {}) or {}
         chain = {"instance": item["instance_id"]} if item["instance_id"] else None
@@ -599,10 +606,21 @@ async def run_batch(ctx: AppContext, plan_id: int, track: str = "all") -> dict[s
             result["reason"] = ("Kort geleden bekeken; MediaGuard zet het later naar AV1 om "
                                 "(autopilot of een volgende ronde)")
         elif action == "av1" and item["path"] in known:
+            # 1.4.11: blijft een open planitem; de autopilot neemt het mee zodra het mag
+            # (zelfde padstatus) en laat het item dan meebewegen
             status = "encode_skipped"
-            result["reason"] = ("Eerder al aangeboden (afgekeurd, mislukt, bezig of in backoff); "
-                                "de autopilot bepaalt of en wanneer het opnieuw mag")
+            # alleen bij backoff of poortweigering komt het vanzelf terug; niet bij klaar,
+            # bezig of definitief afgekeurd (K2)
+            again = (states.get(item["path"]) or {}).get("state") in (None, "wait")
+            result["reason"] = (f"{known[item['path']]}. De autopilot biedt het vanzelf opnieuw "
+                                "aan zodra dat mag" if again else known[item["path"]])[:500]
         elif action == "av1":
+            if encoder_down:
+                deferred.append("encoder onbereikbaar")
+                continue
+            if dir_skipped(diag, item["path"] or ""):
+                deferred.append("map onleesbaar voor de encoder")  # andere mappen gaan voor
+                continue
             if not write_ok:
                 deferred.append("bibliotheek nog vergrendeld")
                 continue
@@ -624,6 +642,7 @@ async def run_batch(ctx: AppContext, plan_id: int, track: str = "all") -> dict[s
                     media_type=context.get("media_type"), actor=f"svc:optimize:{plan_id}",
                     refresh=refresh, avoid_lanes=budget.full_lanes())
                 result["encoding_job_id"] = job.get("id")
+                diag["streak"].clear()
                 status = "encode_skipped" if job.get("status") == "skipped" else \
                     "encode_submitted"
                 if status == "encode_submitted":
@@ -632,15 +651,27 @@ async def run_batch(ctx: AppContext, plan_id: int, track: str = "all") -> dict[s
                 else:
                     result["reason"] = job.get("skip_reason")
             except enc.GateError as exc:
+                from mediaguard.encoding.autopilot import remember_gate_skip
+
+                wide = await remember_gate_skip(ctx, item["path"] or "", exc, diag)
                 if exc.code == "LANE_FULL":
                     # geen blokkade: blijft gepland en komt terug zodra die baan ruimte heeft
-                    from mediaguard.encoding.autopilot import _remember_skip
-
-                    _remember_skip(ctx, item["path"] or "", exc.code, exc.message)
                     budget.refused(exc.lane)
                     deferred.append(LANE_WAIT)
                     continue
-                status, result["error"] = "blocked", f"{exc.code}: {exc.message}"
+                if exc.code == "ENCODER_UNAVAILABLE" or wide:
+                    # de encoder zelf is weg (of leest geen enkel bestand meer): gepland laten,
+                    # niet elk item apart laten falen
+                    encoder_down = True
+                    deferred.append("encoder onbereikbaar")
+                    continue
+                if exc.code == "UNREADABLE_SOURCE":
+                    # alleen dit bestand: overslaan met backoff, de autopilot meldt en herkanst
+                    status = "encode_skipped"
+                    result["reason"] = (f"Onleesbaar voor de encoder ({exc.message}); "
+                                        "opnieuw na backoff")[:500]
+                else:
+                    status, result["error"] = "blocked", f"{exc.code}: {exc.message}"
         elif action == "verify":
             # Twijfel over de aflevering: de identiteitsautomatisering (opnieuw beoordelen,
             # AI-tiebreaker, bij zwak bewijs houden) handelt dit zelf af — geen gebruikerstaak.

@@ -426,14 +426,17 @@ def test_autopilot_retries_environment_rejections_once_a_day(ctx):
             (f"/m/{n}.mkv", "rejected", err, old, old))
     known = autopilot._known_paths(ctx)
     assert "/m/0.mkv" not in known  # opslagprobleem: mag opnieuw
-    assert "/m/1.mkv" not in known  # inhoudelijk: één keer opnieuw na een dag
-    # tweede inhoudelijke afwijzing: stoppen en tonen in Problemen
-    ctx.db.execute(
-        "INSERT INTO encoding_jobs(source_path,status,error,trial_only,policy_json,"
-        "created_at,updated_at) VALUES ('/m/1.mkv','rejected','Verificatie mislukt',0,'{}',?,?)",
-        (old, old))
-    assert "/m/1.mkv" in autopilot._known_paths(ctx)
-    assert autopilot.retry_states(ctx)["/m/1.mkv"]["state"] == "final"
+    assert "/m/1.mkv" not in known  # inhoudelijk: opnieuw na de backoff (lang verstreken)
+    # 1.4.11: geen eindstand meer; na vier inhoudelijke afwijzingen staat de backoff op de
+    # grens van 7 dagen en toont Problemen het bestand, maar het blijft herkansbaar
+    for _ in range(3):
+        ctx.db.execute(
+            "INSERT INTO encoding_jobs(source_path,status,error,trial_only,policy_json,"
+            "created_at,updated_at) VALUES ('/m/1.mkv','rejected','Verificatie mislukt',0,"
+            "'{}',?,?)", (old, old))
+    st = autopilot.retry_states(ctx)["/m/1.mkv"]
+    assert st["state"] == "retry" and st["attempts"] == 4 and st["exhausted"]
+    assert "/m/1.mkv" not in autopilot._known_paths(ctx)
     items = {i["key"]: i for i in attention._encoding(ctx)}
     assert items["encoding.failed_final"]["rows"][0]["title"] == "1.mkv"
 
@@ -454,14 +457,15 @@ def test_autopilot_retries_interrupted_encodes_with_backoff(ctx):
     assert autopilot.classify_failure("failed", "De encoder kent deze job niet meer") \
         == "transient"
     assert autopilot.classify_failure("failed", "bron onleesbaar") == "deterministic"
-    assert autopilot.classify_failure("cancelled", autopilot.USER_CANCEL) is None
+    assert autopilot.classify_failure("cancelled", autopilot.USER_CANCEL) == "declined"
     add("/u/a.mkv", "failed", "AV1-engine is niet bereikbaar", 5)
     assert autopilot.retry_states(ctx)["/u/a.mkv"]["state"] == "wait"  # eerst 15 min
     add("/u/b.mkv", "failed", "onderbroken door backendherstart", 20)
     assert "/u/b.mkv" not in autopilot._known_paths(ctx)
-    for minutes in (300, 200, 100, 90):  # 4 onderbrekingen = 3 keer opnieuw geprobeerd
+    for minutes in (300, 200, 100, 90):  # na 3 korte pogingen: de gewone reeks (24 u)
         add("/u/c.mkv", "failed", "time-out", minutes)
-    assert autopilot.retry_states(ctx)["/u/c.mkv"]["state"] == "final"
+    st = autopilot.retry_states(ctx)["/u/c.mkv"]
+    assert st["state"] == "wait" and st["attempts"] == 4 and not st["exhausted"]
     add("/u/d.mkv", "cancelled", autopilot.USER_CANCEL, 999)  # 'Origineel houden'
     add("/u/e.mkv", "failed", "time-out", 999)
     add("/u/e.mkv", "committed", None, 10)  # later wel gelukt: nooit opnieuw

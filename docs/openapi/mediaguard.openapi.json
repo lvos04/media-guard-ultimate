@@ -4558,6 +4558,29 @@
         "title": "RequestBody",
         "type": "object"
       },
+      "RequeueBody": {
+        "properties": {
+          "paths": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 500,
+            "minItems": 1,
+            "title": "Paths",
+            "type": "array"
+          },
+          "run_now": {
+            "default": false,
+            "title": "Run Now",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "paths"
+        ],
+        "title": "RequeueBody",
+        "type": "object"
+      },
       "RollbackPolicy": {
         "additionalProperties": false,
         "properties": {
@@ -6989,7 +7012,7 @@
   "info": {
     "description": "Rollen: viewer < operator < admin. API-sleutels (header X-Api-Key) hebben rol viewer of operator, nooit admin.",
     "title": "MediaGuard Ultimate API",
-    "version": "1.4.10"
+    "version": "1.4.11"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -10661,6 +10684,98 @@
           }
         },
         "summary": "Status",
+        "tags": [
+          "encoding"
+        ]
+      }
+    },
+    "/api/v1/encoding/autopilot/backoff": {
+      "get": {
+        "description": "Bestanden die op backoff wachten of definitief zijn afgekeurd (per bestand: code,\nreden, pogingen, volgende poging).",
+        "operationId": "backoff_api_v1_encoding_autopilot_backoff_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 500,
+              "maximum": 5000,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Backoff Api V1 Encoding Autopilot Backoff Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Backoff",
+        "tags": [
+          "encoding"
+        ]
+      }
+    },
+    "/api/v1/encoding/autopilot/requeue": {
+      "post": {
+        "description": "Eén of meer bestanden opnieuw aanbieden; met ``run_now`` meteen een ronde.",
+        "operationId": "requeue_api_v1_encoding_autopilot_requeue_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RequeueBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Requeue Api V1 Encoding Autopilot Requeue Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Requeue",
         "tags": [
           "encoding"
         ]

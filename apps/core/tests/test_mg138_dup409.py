@@ -18,8 +18,10 @@ async def test_engine_409_bewaakt_al_maakt_geen_mislukte_rij(ctx, monkeypatch, t
     path = str(p)
     ins = ("INSERT INTO encoding_jobs(source_path,status,error,trial_only,policy_json,"
            "created_at,updated_at) VALUES (?,?,?,0,'{}',?,?)")
-    # A: afgekeurd op kwaliteit, > 24 u oud; B: vervangen CPU-herkansing (gemarkeerd, telt niet)
-    ctx.db.execute_insert(ins, (path, "rejected", "Kwaliteit te laag", OLD, OLD))
+    # A: inhoudelijk afgekeurd, > 24 u oud (1.4.11: een kwaliteitsafkeuring is definitief, dus
+    # hier een controlefout); B: vervangen CPU-herkansing (gemarkeerd, telt niet)
+    ctx.db.execute_insert(ins, (path, "rejected", "Verificatie mislukt, bron behouden", OLD,
+                                OLD))
     ctx.db.execute_insert(ins, (path, "cancelled", "Geannuleerd: vervangen door job 7", OLD, OLD))
     assert autopilot.retry_states(ctx)[path]["state"] == "retry"
 

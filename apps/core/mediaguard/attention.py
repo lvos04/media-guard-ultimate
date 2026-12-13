@@ -193,14 +193,18 @@ def _encoding(ctx: AppContext) -> list[dict[str, Any]]:
             idle["detail_nl"], "/av1",
             actions=[] if idle["cpu_only"] else [
                 _act("Nu proberen", "/encoding/autopilot/run", primary=True)]))
-    final = [(p, st) for p, st in retry_states(ctx).items() if st["state"] == "final"]
+    from mediaguard.encoding.autopilot import ERROR_KINDS
+
+    final = [(p, st) for p, st in retry_states(ctx).items()
+             if st.get("exhausted") and st.get("kind") in ERROR_KINDS]
     if final:
         out.append(_item(
             "encoding.failed_final", "warning",
             f"{len(final)} bestand(en) lukken niet in AV1",
-            "MediaGuard heeft het automatisch opnieuw geprobeerd (onderbrekingen tot 3 keer, "
-            "inhoudelijke fouten één keer na een dag). Het origineel staat er nog; er is niets "
-            "veranderd.", "/av1", count=len(final),
+            "MediaGuard probeert het automatisch opnieuw met een oplopende wachttijd (24 uur, "
+            "daarna steeds het dubbele tot hooguit 7 dagen). Het origineel staat er nog; er is "
+            "niets veranderd. Via Ruimte > Wachtrij kun je een bestand meteen opnieuw "
+            "aanbieden.", "/av1/wachtrij", count=len(final),
             rows=[{"id": st["job_id"], "title": _base(p),
                    "href": engine_href(ctx, st["job_id"]),
                    "detail": plain_nl(f"{st['attempts']}× · "

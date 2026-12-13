@@ -1,6 +1,6 @@
 # UI Control Coverage Matrix (Q2.3)
 
-Gegenereerd op 2026-12-12 met `scripts/gen-coverage-matrix.py` uit het instellingenregister van core (234 instellingen; scopes: global, media_type, instance, library, profile, series, movie, season, episode, file, job).
+Gegenereerd op 2026-12-13 met `scripts/gen-coverage-matrix.py` uit het instellingenregister van core (235 instellingen; scopes: global, media_type, instance, library, profile, series, movie, season, episode, file, job).
 
 **Mechanisme.** Elke geregistreerde instelling krijgt automatisch een UI-control: `apps/web/app/(app)/instellingen/page.tsx`
 rendert het volledige schema (`SettingField` in `apps/web/components/mg/setting-field.tsx`) met naam, key, uitleg, effect,
@@ -43,6 +43,7 @@ geheimen gaan via Instellingen › Geheimen (`PUT/DELETE /settings/secrets/{name
 | `ai.task_models` | Model per taaktype | json | editor | global | Instellingen › AI Adviseur · /ai (via PATCH /ai/settings) | generiek: render+validatie via schema (E2E-pad gedekt door jobs.max_concurrency) |
 | `ai.task_types` | Doelcases voor AI | list | chips / komma-lijst | global | Instellingen › AI Adviseur · /ai (via PATCH /ai/settings) | generiek: render+validatie via schema (E2E-pad gedekt door jobs.max_concurrency) |
 | `ai.timeout_seconds` | Time-out per call | int | getalveld | global | Instellingen › AI Adviseur · /ai (via PATCH /ai/settings) | generiek: render+validatie via schema (E2E-pad gedekt door jobs.max_concurrency) |
+| `encoding.autopilot_empty_rounds_alert` | Melding na zoveel lege autopilotrondes | int | getalveld | global | Instellingen › AV1 | generiek: render+validatie via schema (E2E-pad gedekt door jobs.max_concurrency) |
 | `encoding.autopilot_enabled` | AV1-autopilot (MediaGuard kiest bestanden) | bool | schakelaar | global | Instellingen › AV1 | generiek: render+validatie via schema (E2E-pad gedekt door jobs.max_concurrency) |
 | `encoding.autopilot_interval_minutes` | Interval AV1-autopilot | int | getalveld | global | Instellingen › AV1 | generiek: render+validatie via schema (E2E-pad gedekt door jobs.max_concurrency) |
 | `encoding.autopilot_lane_buffer` | Voorraad per baan (CPU en GPU) | int | getalveld | global | Instellingen › AV1 | generiek: render+validatie via schema (E2E-pad gedekt door jobs.max_concurrency) |
